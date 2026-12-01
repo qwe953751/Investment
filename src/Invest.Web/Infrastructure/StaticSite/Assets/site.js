@@ -58,17 +58,6 @@ const EXCEPTION_NOTES_LOCAL_PREVIEW = LOCAL_HOSTNAMES.includes(window.location.h
 // 本機專用 Podcast UI 樣版入口：只影響本機預覽，來源草稿存於瀏覽器 localStorage。
 const PODCAST_NOTES_LOCAL_PREVIEW = ['localhost', '127.0.0.1'].includes(window.location.hostname)
     && PREVIEW_QUERY === 'podcast-notes-v1';
-// 本機專用 UI 原型：回答「一檔股票目前掛在哪些族群，怎麼分層編輯」；
-// 只在 localhost 顯示，不讀寫正式分類，也不帶進正式網站。
-const TOPIC_EDITOR_PROTOTYPE_V1 = ['localhost', '127.0.0.1'].includes(window.location.hostname)
-    && PREVIEW_QUERY === 'topic-editor-prototype-v1';
-const TOPIC_EDITOR_PROTOTYPE_V2 = ['localhost', '127.0.0.1'].includes(window.location.hostname)
-    && PREVIEW_QUERY === 'topic-editor-prototype-v2';
-const TOPIC_EDITOR_PROTOTYPE_V3 = ['localhost', '127.0.0.1'].includes(window.location.hostname)
-    && PREVIEW_QUERY === 'topic-editor-prototype-v3';
-const TOPIC_EDITOR_PROTOTYPE = TOPIC_EDITOR_PROTOTYPE_V1
-    || TOPIC_EDITOR_PROTOTYPE_V2
-    || TOPIC_EDITOR_PROTOTYPE_V3;
 // 本機專用：只檢查美／日／韓市場的「成交金額前 20」版面；示意列不會進正式資料。
 const MARKET_LEADERS_LOCAL_PREVIEW = LOCAL_HOSTNAMES.includes(window.location.hostname)
     && PREVIEW_QUERY === 'market-leaders-v1';
@@ -28649,10 +28638,6 @@ let topicLoading = false;
 async function loadTopics(force = false) {
     const panel = el('topic-panel');
 
-    if (TOPIC_EDITOR_PROTOTYPE) {
-        state.topicTab = 'edits';
-    }
-
     // 第一次進族群頁時，盤中熱度與 topics.json 同時下載，不必等大檔讀完才開始。
     let intradayHeat = null;
 
@@ -28998,11 +28983,6 @@ function renderTopicPanel() {
     const panel = el('topic-panel');
     panel.replaceChildren();
 
-    if (TOPIC_EDITOR_PROTOTYPE && state.topicTab === 'edits') {
-        renderTopicEditorPrototype(panel);
-        return;
-    }
-
     if (topicLoadError !== '') {
         const notice = makeTopicNotice(topicLoadError, true);
         notice.append(makeLoadRetryButton(() => { void loadTopics(true); }));
@@ -29051,1202 +29031,6 @@ function makeTopicWarnings(warnings) {
 
     box.append(list);
     return box;
-}
-
-// ── UI 原型：以單一標的檢視族群關聯 ─────────────────────────
-// 問題：使用者要先看懂「這檔現在在哪些族群」，再決定要加入或移出哪一層。
-// 這是只在 localhost 啟用的三種版型，不讀寫 topic_edits，也不代表正式資料。
-const TOPIC_EDITOR_PROTOTYPE_VARIANTS = [
-    { key: 'a', label: 'A｜樹狀對照', hint: '左邊看目前歸屬，右邊在完整層級樹編輯。' },
-    { key: 'b', label: 'B｜路徑分組', hint: '先列目前關聯，再依第一層族群收合編輯。' },
-    { key: 'c', label: 'C｜層級矩陣', hint: '用欄位對齊每一層，快速比較所有路徑。' }
-];
-
-const TOPIC_EDITOR_PROTOTYPE_GROUPS = [
-    { id: 'foundry', path: ['電子', '半導體', '晶圓代工'] },
-    { id: 'advanced-process', path: ['電子', '半導體', '先進製程'] },
-    { id: 'memory', path: ['電子', '半導體', '記憶體'] },
-    { id: 'packaging', path: ['電子', '半導體', '封裝測試'] },
-    { id: 'equipment', path: ['電子', '半導體設備', '晶圓製程設備'] },
-    { id: 'ai-chip', path: ['電子', 'AI 伺服器', 'AI 晶片'] },
-    { id: 'server-odm', path: ['電子', 'AI 伺服器', '伺服器 ODM'] },
-    { id: 'fabless', path: ['電子', 'IC 設計', '手機晶片'] },
-    { id: 'mobile', path: ['電子', 'IC 設計', '手機零組件'] },
-    { id: 'pcb', path: ['電子', 'PCB', '載板'] },
-    { id: 'cloud', path: ['資訊服務', '雲端運算', 'AI 應用'] },
-    { id: 'solar', path: ['綠能', '再生能源', '太陽能'] }
-];
-
-const TOPIC_EDITOR_PROTOTYPE_STOCKS = [
-    { ticker: '2330', name: '台積電', directGroups: ['foundry', 'advanced-process', 'ai-chip'] },
-    { ticker: '2303', name: '聯電', directGroups: ['foundry'] },
-    { ticker: '2454', name: '聯發科', directGroups: ['fabless', 'mobile', 'ai-chip'] }
-];
-
-const topicEditorPrototypeState = {
-    ticker: '2330',
-    selectedByTicker: new Map(TOPIC_EDITOR_PROTOTYPE_STOCKS.map(stock => [
-        stock.ticker,
-        new Set(stock.directGroups)
-    ])),
-    notice: ''
-};
-
-let topicEditorPrototypeKeyboardWired = false;
-
-function prototypeMakeElement(tag, className, text) {
-    const element = document.createElement(tag);
-
-    if (className) {
-        element.className = className;
-    }
-
-    if (text !== undefined) {
-        element.textContent = text;
-    }
-
-    return element;
-}
-
-function prototypeMakeButton(text, className, onClick) {
-    const button = prototypeMakeElement('button', className, text);
-    button.type = 'button';
-    button.addEventListener('click', onClick);
-    return button;
-}
-
-function topicEditorPrototypeStock() {
-    return TOPIC_EDITOR_PROTOTYPE_STOCKS.find(stock => stock.ticker === topicEditorPrototypeState.ticker)
-        ?? TOPIC_EDITOR_PROTOTYPE_STOCKS[0];
-}
-
-function topicEditorPrototypeSelected(stock = topicEditorPrototypeStock()) {
-    let selected = topicEditorPrototypeState.selectedByTicker.get(stock.ticker);
-
-    if (selected === undefined) {
-        selected = new Set(stock.directGroups);
-        topicEditorPrototypeState.selectedByTicker.set(stock.ticker, selected);
-    }
-
-    return selected;
-}
-
-function topicEditorPrototypeGroup(id) {
-    return TOPIC_EDITOR_PROTOTYPE_GROUPS.find(group => group.id === id) ?? null;
-}
-
-function topicEditorPrototypePathText(path) {
-    return path.join(' › ');
-}
-
-function topicEditorPrototypeInheritedPaths(selected) {
-    const paths = new Set();
-
-    for (const groupId of selected) {
-        const group = topicEditorPrototypeGroup(groupId);
-
-        if (!group) {
-            continue;
-        }
-
-        for (let length = 1; length < group.path.length; length += 1) {
-            paths.add(topicEditorPrototypePathText(group.path.slice(0, length)));
-        }
-    }
-
-    return [...paths].sort((left, right) => left.localeCompare(right));
-}
-
-function topicEditorPrototypeChange(groupId, checked) {
-    const selected = topicEditorPrototypeSelected();
-
-    if (checked) {
-        selected.add(groupId);
-    } else {
-        selected.delete(groupId);
-    }
-
-    const group = topicEditorPrototypeGroup(groupId);
-    topicEditorPrototypeState.notice = checked
-        ? `已在這個原型中加入「${topicEditorPrototypePathText(group.path)}」。`
-        : `已在這個原型中移除「${topicEditorPrototypePathText(group.path)}」。`;
-    renderTopicPanel();
-}
-
-function makeTopicEditorPrototypeHeader() {
-    const box = prototypeMakeElement('section', 'topic-editor-prototype-banner');
-    box.append(
-        prototypeMakeElement('strong', '', '版型提案：先看一檔，再編輯它的完整族群關聯'),
-        prototypeMakeElement(
-            'p',
-            '',
-            '示意資料只存在目前頁面記憶體；勾選或取消會即時更新下方關聯，但不會寫入正式分類。'));
-    return box;
-}
-
-function makeTopicEditorPrototypeTargetBar() {
-    const stock = topicEditorPrototypeStock();
-    const selected = topicEditorPrototypeSelected(stock);
-    const inherited = topicEditorPrototypeInheritedPaths(selected);
-    const box = prototypeMakeElement('section', 'topic-editor-prototype-target');
-
-    const title = prototypeMakeElement('div', 'topic-editor-prototype-target-title');
-    title.append(
-        prototypeMakeElement('span', 'topic-editor-prototype-eyebrow', '目前標的'),
-        prototypeMakeElement('strong', '', `${stock.ticker} ${stock.name}`));
-
-    const select = document.createElement('select');
-    select.setAttribute('aria-label', '選擇示意標的');
-
-    for (const optionStock of TOPIC_EDITOR_PROTOTYPE_STOCKS) {
-        const option = document.createElement('option');
-        option.value = optionStock.ticker;
-        option.textContent = `${optionStock.ticker} ${optionStock.name}`;
-        option.selected = optionStock.ticker === stock.ticker;
-        select.append(option);
-    }
-
-    select.addEventListener('change', () => {
-        topicEditorPrototypeState.ticker = select.value;
-        topicEditorPrototypeState.notice = '';
-        renderTopicPanel();
-    });
-
-    const counts = prototypeMakeElement('div', 'topic-editor-prototype-counts');
-    counts.append(
-        prototypeMakeElement('span', 'topic-editor-prototype-count is-direct', `直接掛入 ${selected.size}`),
-        prototypeMakeElement('span', 'topic-editor-prototype-count is-inherited', `上層帶入 ${inherited.length}`),
-        select);
-
-    box.append(title, counts);
-
-    if (topicEditorPrototypeState.notice) {
-        const notice = prototypeMakeElement('p', 'topic-editor-prototype-notice', topicEditorPrototypeState.notice);
-        notice.setAttribute('aria-live', 'polite');
-        box.append(notice);
-    }
-
-    return box;
-}
-
-function makeTopicEditorPrototypeActionBar() {
-    const stock = topicEditorPrototypeStock();
-    const selected = topicEditorPrototypeSelected(stock);
-    const bar = prototypeMakeElement('div', 'topic-editor-prototype-action-bar');
-    const text = prototypeMakeElement(
-        'span',
-        '',
-        `這個原型目前保留 ${selected.size} 個「直接掛入」族群；上層路徑會自動顯示為關聯。`);
-    const reset = prototypeMakeButton('恢復示意原始分類', 'topic-editor-prototype-reset', () => {
-        topicEditorPrototypeState.selectedByTicker.set(stock.ticker, new Set(stock.directGroups));
-        topicEditorPrototypeState.notice = '已恢復這檔示意標的的原始分類。';
-        renderTopicPanel();
-    });
-
-    bar.append(text, reset);
-    return bar;
-}
-
-function makeTopicEditorPrototypePath(path, className = '') {
-    const container = prototypeMakeElement('div', `topic-editor-prototype-path ${className}`.trim());
-
-    path.forEach((segment, index) => {
-        if (index > 0) {
-            container.append(prototypeMakeElement('span', 'topic-editor-prototype-chevron', '›'));
-        }
-
-        container.append(prototypeMakeElement(
-            'span',
-            index === path.length - 1
-                ? 'topic-editor-prototype-path-segment is-leaf'
-                : 'topic-editor-prototype-path-segment',
-            segment));
-    });
-
-    return container;
-}
-
-function makeTopicEditorPrototypeMembershipSummary() {
-    const stock = topicEditorPrototypeStock();
-    const selected = topicEditorPrototypeSelected(stock);
-    const directGroups = TOPIC_EDITOR_PROTOTYPE_GROUPS
-        .filter(group => selected.has(group.id));
-    const inheritedPaths = topicEditorPrototypeInheritedPaths(selected);
-    const box = prototypeMakeElement('section', 'topic-editor-prototype-membership');
-
-    box.append(
-        prototypeMakeElement('h3', '', '這檔目前存在於哪些族群？'),
-        prototypeMakeElement(
-            'p',
-            'topic-editor-prototype-subtitle',
-            `${stock.ticker} ${stock.name} 目前有 ${directGroups.length} 個直接關聯；下面列出完整路徑。`));
-
-    const directTitle = prototypeMakeElement('h4', 'topic-editor-prototype-mini-title', '直接掛入');
-    box.append(directTitle);
-
-    if (directGroups.length === 0) {
-        box.append(prototypeMakeElement('p', 'topic-editor-prototype-empty', '目前沒有直接掛入任何族群。'));
-    } else {
-        const list = prototypeMakeElement('div', 'topic-editor-prototype-current-list');
-
-        for (const group of directGroups) {
-            const row = prototypeMakeElement('div', 'topic-editor-prototype-current-row');
-            row.append(
-                makeTopicEditorPrototypePath(group.path),
-                prototypeMakeElement('span', 'topic-editor-prototype-state-pill is-direct', '直接掛入'));
-            list.append(row);
-        }
-
-        box.append(list);
-    }
-
-    const inheritedTitle = prototypeMakeElement('h4', 'topic-editor-prototype-mini-title', '由下層自動帶入的上層');
-    box.append(inheritedTitle);
-
-    if (inheritedPaths.length === 0) {
-        box.append(prototypeMakeElement('p', 'topic-editor-prototype-empty', '沒有上層路徑。'));
-    } else {
-        const list = prototypeMakeElement('div', 'topic-editor-prototype-inherited-list');
-
-        for (const path of inheritedPaths) {
-            const row = prototypeMakeElement('div', 'topic-editor-prototype-inherited-row');
-            row.append(
-                prototypeMakeElement('span', 'topic-editor-prototype-inherited-arrow', '↑'),
-                prototypeMakeElement('span', '', path),
-                prototypeMakeElement('span', 'topic-editor-prototype-state-pill is-inherited', '上層關聯'));
-            list.append(row);
-        }
-
-        box.append(list);
-    }
-
-    return box;
-}
-
-function topicEditorPrototypeTree() {
-    const root = { label: '', path: [], children: [], group: null };
-
-    for (const group of TOPIC_EDITOR_PROTOTYPE_GROUPS) {
-        let parent = root;
-
-        group.path.forEach(label => {
-            let child = parent.children.find(node => node.label === label);
-
-            if (!child) {
-                child = {
-                    label,
-                    path: [...parent.path, label],
-                    children: [],
-                    group: null
-                };
-                parent.children.push(child);
-            }
-
-            parent = child;
-        });
-
-        parent.group = group;
-    }
-
-    return root;
-}
-
-function topicEditorPrototypeHasSelectedDescendant(node, selected) {
-    return node.children.some(child =>
-        (child.group !== null && selected.has(child.group.id))
-        || topicEditorPrototypeHasSelectedDescendant(child, selected));
-}
-
-function renderTopicEditorPrototypeTree(container, selected) {
-    const root = topicEditorPrototypeTree();
-    const inheritedPaths = new Set(topicEditorPrototypeInheritedPaths(selected));
-
-    const renderNode = (node, depth) => {
-        const row = prototypeMakeElement('div', 'topic-editor-prototype-tree-row');
-        row.style.setProperty('--topic-editor-depth', String(depth));
-
-        const isDirect = node.group !== null && selected.has(node.group.id);
-        const hasSelectedDescendant = topicEditorPrototypeHasSelectedDescendant(node, selected);
-        const isInherited = inheritedPaths.has(topicEditorPrototypePathText(node.path));
-        const label = prototypeMakeElement('span', 'topic-editor-prototype-tree-label');
-
-        if (node.group !== null) {
-            const checkbox = document.createElement('input');
-            checkbox.type = 'checkbox';
-            checkbox.checked = isDirect;
-            checkbox.setAttribute('aria-label', `${topicEditorPrototypePathText(node.path)} 直接掛入`);
-            checkbox.addEventListener('change', () => topicEditorPrototypeChange(node.group.id, checkbox.checked));
-            label.append(checkbox);
-        } else {
-            label.append(prototypeMakeElement('span', 'topic-editor-prototype-tree-dot', '•'));
-        }
-
-        label.append(prototypeMakeElement('span', '', node.label));
-        row.append(label);
-
-        if (node.group !== null) {
-            row.append(prototypeMakeElement(
-                'span',
-                isDirect ? 'topic-editor-prototype-tree-state is-direct' : 'topic-editor-prototype-tree-state',
-                isDirect ? '目前直掛' : '可加入'));
-        } else if (hasSelectedDescendant || isInherited) {
-            row.append(prototypeMakeElement(
-                'span',
-                'topic-editor-prototype-tree-state is-inherited',
-                '下層已關聯'));
-        } else {
-            row.append(prototypeMakeElement('span', 'topic-editor-prototype-tree-state', ''));
-        }
-
-        container.append(row);
-
-        for (const child of node.children) {
-            renderNode(child, depth + 1);
-        }
-    };
-
-    for (const child of root.children) {
-        renderNode(child, 0);
-    }
-}
-
-function renderTopicEditorPrototypeA() {
-    const layout = prototypeMakeElement('div', 'topic-editor-prototype-layout prototype-variant-a');
-    const current = makeTopicEditorPrototypeMembershipSummary();
-    const editor = prototypeMakeElement('section', 'topic-editor-prototype-tree-editor');
-    const tree = prototypeMakeElement('div', 'topic-editor-prototype-tree');
-
-    editor.append(
-        prototypeMakeElement('h3', '', '可編輯族群樹'),
-        prototypeMakeElement(
-            'p',
-            'topic-editor-prototype-subtitle',
-            '勾選＝直接掛入；未勾選的父層仍會因下層關聯顯示，層次不會被壓扁。'),
-        tree);
-    renderTopicEditorPrototypeTree(tree, topicEditorPrototypeSelected());
-    layout.append(current, editor);
-    return layout;
-}
-
-function renderTopicEditorPrototypeB() {
-    const stock = topicEditorPrototypeStock();
-    const selected = topicEditorPrototypeSelected(stock);
-    const layout = prototypeMakeElement('div', 'topic-editor-prototype-flow prototype-variant-b');
-    const current = prototypeMakeElement('section', 'topic-editor-prototype-b-current');
-    const currentList = prototypeMakeElement('div', 'topic-editor-prototype-b-current-list');
-
-    current.append(
-        prototypeMakeElement('h3', '', '目前關聯路徑'),
-        prototypeMakeElement('p', 'topic-editor-prototype-subtitle', '先看清楚這檔已經在哪裡，再往下調整。'));
-
-    for (const group of TOPIC_EDITOR_PROTOTYPE_GROUPS.filter(item => selected.has(item.id))) {
-        const card = prototypeMakeElement('article', 'topic-editor-prototype-b-path-card');
-        card.append(
-            makeTopicEditorPrototypePath(group.path),
-            prototypeMakeElement('small', '', `最後一層「${group.path.at(-1)}」是直接掛入`),
-            prototypeMakeElement('span', 'topic-editor-prototype-state-pill is-direct', '目前存在'));
-        currentList.append(card);
-    }
-
-    if (currentList.children.length === 0) {
-        currentList.append(prototypeMakeElement('p', 'topic-editor-prototype-empty', '目前沒有直接關聯。'));
-    }
-
-    current.append(currentList);
-
-    const editor = prototypeMakeElement('section', 'topic-editor-prototype-b-editor');
-    const filter = document.createElement('input');
-    filter.type = 'search';
-    filter.placeholder = '搜尋族群或路徑';
-    filter.setAttribute('aria-label', '搜尋示意族群');
-    const groups = prototypeMakeElement('div', 'topic-editor-prototype-b-groups');
-
-    const renderGroups = () => {
-        const query = filter.value.trim().toLocaleLowerCase();
-        groups.replaceChildren();
-        const roots = [...new Set(TOPIC_EDITOR_PROTOTYPE_GROUPS.map(group => group.path[0]))];
-
-        for (const root of roots) {
-            const matching = TOPIC_EDITOR_PROTOTYPE_GROUPS.filter(group =>
-                group.path[0] === root
-                && (query === '' || topicEditorPrototypePathText(group.path).toLocaleLowerCase().includes(query)));
-
-            if (matching.length === 0) {
-                continue;
-            }
-
-            const details = document.createElement('details');
-            details.className = 'topic-editor-prototype-b-group';
-            details.open = true;
-            const summary = prototypeMakeElement('summary', '', `${root}（${matching.length} 個可編輯族群）`);
-            details.append(summary);
-
-            const list = prototypeMakeElement('div', 'topic-editor-prototype-b-list');
-
-            for (const group of matching) {
-                const row = prototypeMakeElement('label', 'topic-editor-prototype-b-row');
-                const checkbox = document.createElement('input');
-                checkbox.type = 'checkbox';
-                checkbox.checked = selected.has(group.id);
-                checkbox.addEventListener('change', () => topicEditorPrototypeChange(group.id, checkbox.checked));
-
-                row.append(
-                    checkbox,
-                    makeTopicEditorPrototypePath(group.path),
-                    prototypeMakeElement(
-                        'span',
-                        checkbox.checked ? 'topic-editor-prototype-b-status is-direct' : 'topic-editor-prototype-b-status',
-                        checkbox.checked ? '直接掛入' : '未掛入'));
-                list.append(row);
-            }
-
-            details.append(list);
-            groups.append(details);
-        }
-
-        if (groups.children.length === 0) {
-            groups.append(prototypeMakeElement('p', 'topic-editor-prototype-empty', '找不到符合的族群。'));
-        }
-    };
-
-    filter.addEventListener('input', renderGroups);
-    editor.append(
-        prototypeMakeElement('h3', '', '依第一層分組編輯'),
-        prototypeMakeElement('p', 'topic-editor-prototype-subtitle', '每一列保留完整路徑；收合後只留下你正在處理的主題。'),
-        filter,
-        groups);
-    renderGroups();
-
-    layout.append(current, editor);
-    return layout;
-}
-
-function renderTopicEditorPrototypeC() {
-    const stock = topicEditorPrototypeStock();
-    const selected = topicEditorPrototypeSelected(stock);
-    const layout = prototypeMakeElement('div', 'topic-editor-prototype-matrix prototype-variant-c');
-    const side = prototypeMakeElement('section', 'topic-editor-prototype-c-side');
-    const tableBox = prototypeMakeElement('section', 'topic-editor-prototype-c-table-box');
-    const table = document.createElement('table');
-    table.className = 'topic-editor-prototype-c-table';
-
-    side.append(
-        prototypeMakeElement('h3', '', '目前歸屬摘要'),
-        prototypeMakeElement(
-            'p',
-            'topic-editor-prototype-subtitle',
-            `${stock.ticker} ${stock.name} 的直接關聯固定在左側，右側逐層對齊所有可編輯路徑。`));
-
-    const selectedList = prototypeMakeElement('div', 'topic-editor-prototype-c-selected');
-
-    for (const group of TOPIC_EDITOR_PROTOTYPE_GROUPS.filter(item => selected.has(item.id))) {
-        const item = prototypeMakeElement('div', 'topic-editor-prototype-c-selected-item');
-        item.append(
-            prototypeMakeElement('span', 'topic-editor-prototype-state-pill is-direct', '直掛'),
-            prototypeMakeElement('span', '', topicEditorPrototypePathText(group.path)));
-        selectedList.append(item);
-    }
-
-    if (selectedList.children.length === 0) {
-        selectedList.append(prototypeMakeElement('p', 'topic-editor-prototype-empty', '目前沒有直接關聯。'));
-    }
-
-    side.append(selectedList);
-
-    const head = document.createElement('thead');
-    const headRow = document.createElement('tr');
-    for (const label of ['第一層', '第二層', '第三層', '編輯', '狀態']) {
-        headRow.append(prototypeMakeElement('th', '', label));
-    }
-    head.append(headRow);
-    table.append(head);
-
-    const body = document.createElement('tbody');
-    for (const group of TOPIC_EDITOR_PROTOTYPE_GROUPS) {
-        const row = document.createElement('tr');
-        for (const segment of group.path) {
-            row.append(prototypeMakeElement('td', '', segment));
-        }
-
-        const editCell = document.createElement('td');
-        const checkbox = document.createElement('input');
-        checkbox.type = 'checkbox';
-        checkbox.checked = selected.has(group.id);
-        checkbox.setAttribute('aria-label', `${topicEditorPrototypePathText(group.path)} 直接掛入`);
-        checkbox.addEventListener('change', () => topicEditorPrototypeChange(group.id, checkbox.checked));
-        editCell.append(checkbox);
-        row.append(editCell);
-        row.append(prototypeMakeElement(
-            'td',
-            checkbox.checked ? 'is-direct' : '',
-            checkbox.checked ? '目前直掛' : '可加入'));
-        body.append(row);
-    }
-
-    table.append(body);
-    const scroll = prototypeMakeElement('div', 'topic-editor-prototype-table-scroll');
-    scroll.append(table);
-    tableBox.append(
-        prototypeMakeElement('h3', '', '完整族群路徑矩陣'),
-        prototypeMakeElement('p', 'topic-editor-prototype-subtitle', '不必展開樹；每一層固定在自己的欄位，直接比對哪一段不同。'),
-        scroll);
-    layout.append(side, tableBox);
-    return layout;
-}
-
-function topicEditorPrototypeVariantKey() {
-    const requested = new URLSearchParams(window.location.search).get('variant');
-    return TOPIC_EDITOR_PROTOTYPE_VARIANTS.some(variant => variant.key === requested) ? requested : 'a';
-}
-
-function cycleTopicEditorPrototypeVariant(step) {
-    const variants = TOPIC_EDITOR_PROTOTYPE_VARIANTS;
-    const currentKey = topicEditorPrototypeVariantKey();
-    const currentIndex = variants.findIndex(variant => variant.key === currentKey);
-    const nextIndex = (currentIndex + step + variants.length) % variants.length;
-    const url = new URL(window.location.href);
-    url.searchParams.set('variant', variants[nextIndex].key);
-    window.history.replaceState(null, '', url);
-    renderTopicPanel();
-}
-
-function makeTopicEditorPrototypeSwitcher(activeKey) {
-    const active = TOPIC_EDITOR_PROTOTYPE_VARIANTS.find(variant => variant.key === activeKey);
-    const bar = prototypeMakeElement('nav', 'topic-editor-prototype-switcher');
-    const previous = prototypeMakeButton('‹', 'topic-editor-prototype-switcher-button', () => cycleTopicEditorPrototypeVariant(-1));
-    const next = prototypeMakeButton('›', 'topic-editor-prototype-switcher-button', () => cycleTopicEditorPrototypeVariant(1));
-    previous.setAttribute('aria-label', '上一個版型');
-    next.setAttribute('aria-label', '下一個版型');
-    bar.append(
-        previous,
-        prototypeMakeElement('span', 'topic-editor-prototype-switcher-label', `${active.label}　${active.hint}`),
-        next);
-    return bar;
-}
-
-function wireTopicEditorPrototypeKeyboard() {
-    if (topicEditorPrototypeKeyboardWired) {
-        return;
-    }
-
-    topicEditorPrototypeKeyboardWired = true;
-    document.addEventListener('keydown', event => {
-        if (!TOPIC_EDITOR_PROTOTYPE || state.view !== 'topics' || state.topicTab !== 'edits') {
-            return;
-        }
-
-        const target = event.target;
-        const tag = target?.tagName?.toLowerCase();
-
-        if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable) {
-            return;
-        }
-
-        if (TOPIC_EDITOR_PROTOTYPE_V3) {
-            return;
-        }
-
-        if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
-            event.preventDefault();
-            const step = event.key === 'ArrowRight' ? 1 : -1;
-            if (TOPIC_EDITOR_PROTOTYPE_V2) {
-                cycleTopicEditorPrototypeV2Variant(step);
-            } else {
-                cycleTopicEditorPrototypeVariant(step);
-            }
-        }
-    });
-}
-
-function renderTopicEditorPrototype(panel) {
-    if (TOPIC_EDITOR_PROTOTYPE_V3) {
-        renderTopicEditorPrototypeV3(panel);
-        return;
-    }
-
-    if (TOPIC_EDITOR_PROTOTYPE_V2) {
-        renderTopicEditorPrototypeV2(panel);
-        return;
-    }
-
-    wireTopicEditorPrototypeKeyboard();
-    const activeKey = topicEditorPrototypeVariantKey();
-    const root = prototypeMakeElement('div', 'topic-editor-prototype');
-    root.append(makeTopicEditorPrototypeHeader(), makeTopicEditorPrototypeTargetBar());
-
-    if (activeKey === 'b') {
-        root.append(renderTopicEditorPrototypeB());
-    } else if (activeKey === 'c') {
-        root.append(renderTopicEditorPrototypeC());
-    } else {
-        root.append(renderTopicEditorPrototypeA());
-    }
-
-    root.append(makeTopicEditorPrototypeActionBar(), makeTopicEditorPrototypeSwitcher(activeKey));
-    panel.append(root);
-}
-
-// ── UI 原型 v2：保留原本加入欄位，改用分層清單 ─────────────────
-// 問題：使用者要維持「哪一檔股票／加進哪一個族群／說明／加進這個族群」的操作，
-// 但目前關聯不能再用一整張表攤開。這三種版型只在 localhost 使用，不讀寫正式分類。
-const TOPIC_EDITOR_PROTOTYPE_V2_VARIANTS = [
-    { key: 'a', label: 'A｜目前關聯清單', hint: '保留原加入方式，下方只列這檔目前的族群。' },
-    { key: 'b', label: 'B｜分層收合清單', hint: '依第一層族群收合，展開後查看完整路徑。' },
-    { key: 'c', label: 'C｜路徑卡片', hint: '每張卡片連起直接族群與自動帶入的上層。' }
-];
-
-const topicEditorPrototypeV2State = {
-    ticker: '2330',
-    form: { stock: '2330', group: '', note: '' },
-    selectedByTicker: new Map(TOPIC_EDITOR_PROTOTYPE_STOCKS.map(stock => [
-        stock.ticker,
-        new Set(stock.directGroups)
-    ])),
-    notice: ''
-};
-
-function topicEditorPrototypeV2Stock() {
-    return TOPIC_EDITOR_PROTOTYPE_STOCKS.find(stock => stock.ticker === topicEditorPrototypeV2State.ticker)
-        ?? TOPIC_EDITOR_PROTOTYPE_STOCKS[0];
-}
-
-function topicEditorPrototypeV2Selected(stock = topicEditorPrototypeV2Stock()) {
-    let selected = topicEditorPrototypeV2State.selectedByTicker.get(stock.ticker);
-
-    if (selected === undefined) {
-        selected = new Set(stock.directGroups);
-        topicEditorPrototypeV2State.selectedByTicker.set(stock.ticker, selected);
-    }
-
-    return selected;
-}
-
-function topicEditorPrototypeV2FindStock(value) {
-    const text = String(value).trim();
-    const ticker = text.split(/\s+/)[0];
-
-    return TOPIC_EDITOR_PROTOTYPE_STOCKS.find(stock =>
-        stock.ticker === ticker || stock.name === text) ?? null;
-}
-
-function topicEditorPrototypeV2FindGroup(value) {
-    const text = String(value).trim();
-    const lower = text.toLocaleLowerCase();
-
-    return TOPIC_EDITOR_PROTOTYPE_GROUPS.find(group =>
-        group.id === text
-        || topicEditorPrototypePathText(group.path).toLocaleLowerCase() === lower
-        || group.path.at(-1).toLocaleLowerCase() === lower) ?? null;
-}
-
-function topicEditorPrototypeV2DirectGroups(stock = topicEditorPrototypeV2Stock()) {
-    const selected = topicEditorPrototypeV2Selected(stock);
-    return TOPIC_EDITOR_PROTOTYPE_GROUPS.filter(group => selected.has(group.id));
-}
-
-function makeTopicEditorPrototypeV2Header() {
-    const box = prototypeMakeElement('section', 'topic-editor-prototype-banner');
-    box.append(
-        prototypeMakeElement('strong', '', '版型提案：保留原本加入方式，改用分層清單'),
-        prototypeMakeElement(
-            'p',
-            '',
-            '哪一檔股票、加進哪一個族群、說明、加進這個族群維持原樣；下方不再攤開一整張大表格。'));
-    return box;
-}
-
-function makeTopicEditorPrototypeV2Target() {
-    const stock = topicEditorPrototypeV2Stock();
-    const selected = topicEditorPrototypeV2Selected(stock);
-    const inherited = topicEditorPrototypeInheritedPaths(selected);
-    const box = prototypeMakeElement('section', 'topic-editor-prototype-target');
-    const title = prototypeMakeElement('div', 'topic-editor-prototype-target-title');
-
-    title.append(
-        prototypeMakeElement('span', 'topic-editor-prototype-eyebrow', '目前標的'),
-        prototypeMakeElement('strong', '', `${stock.ticker} ${stock.name}`));
-
-    const counts = prototypeMakeElement('div', 'topic-editor-prototype-counts');
-    counts.append(
-        prototypeMakeElement('span', 'topic-editor-prototype-count is-direct', `直接掛入 ${selected.size}`),
-        prototypeMakeElement('span', 'topic-editor-prototype-count is-inherited', `上層帶入 ${inherited.length}`));
-    box.append(title, counts);
-
-    if (topicEditorPrototypeV2State.notice) {
-        const notice = prototypeMakeElement(
-            'p',
-            'topic-editor-prototype-notice',
-            topicEditorPrototypeV2State.notice);
-        notice.setAttribute('aria-live', 'polite');
-        box.append(notice);
-    }
-
-    return box;
-}
-
-function makeTopicEditorPrototypeV2Datalists() {
-    const host = document.createElement('div');
-    host.hidden = true;
-
-    const stocks = document.createElement('datalist');
-    stocks.id = 'topic-editor-prototype-v2-stocks';
-    for (const stock of TOPIC_EDITOR_PROTOTYPE_STOCKS) {
-        const option = document.createElement('option');
-        option.value = stock.ticker;
-        option.label = stock.name;
-        stocks.append(option);
-    }
-
-    const groups = document.createElement('datalist');
-    groups.id = 'topic-editor-prototype-v2-groups';
-    for (const group of TOPIC_EDITOR_PROTOTYPE_GROUPS) {
-        const option = document.createElement('option');
-        option.value = group.path.at(-1);
-        option.label = topicEditorPrototypePathText(group.path);
-        groups.append(option);
-    }
-
-    host.append(stocks, groups);
-    return host;
-}
-
-function makeTopicEditorPrototypeV2AddForm() {
-    const stateForm = topicEditorPrototypeV2State.form;
-    const box = prototypeMakeElement('section', 'topic-editor-prototype-v2-add-box');
-    box.append(
-        prototypeMakeElement('h3', '', '加入族群'),
-        prototypeMakeElement(
-            'p',
-            'topic-editor-prototype-subtitle',
-            '加入方式維持原樣；族群輸入框可打末層名稱，也可從選單看到完整路徑。'));
-
-    const form = document.createElement('form');
-    form.className = 'topic-edit-form topic-editor-prototype-v2-add-form';
-    const stock = makeTopicEditInput(stateForm.stock, '例如 2330', 'topic-editor-prototype-v2-stocks');
-    const group = makeTopicEditInput(stateForm.group, '輸入族群名稱或完整路徑', 'topic-editor-prototype-v2-groups');
-    const note = makeTopicEditInput(stateForm.note, '為什麼這樣分，會留在紀錄裡');
-    const submit = makeTopicEditButton('加進這個族群');
-    submit.type = 'submit';
-    const status = prototypeMakeElement('span', 'topic-edit-status');
-    const actions = prototypeMakeElement('div', 'topic-edit-actions');
-    actions.append(submit, status);
-
-    const remember = () => {
-        stateForm.stock = stock.value;
-        stateForm.group = group.value;
-        stateForm.note = note.value;
-    };
-
-    const switchStock = () => {
-        const matched = topicEditorPrototypeV2FindStock(stock.value);
-
-        if (!matched) {
-            return;
-        }
-
-        topicEditorPrototypeV2State.ticker = matched.ticker;
-        topicEditorPrototypeV2State.form = { stock: matched.ticker, group: '', note: '' };
-        topicEditorPrototypeV2State.notice = '';
-        renderTopicPanel();
-    };
-
-    stock.addEventListener('input', remember);
-    stock.addEventListener('change', switchStock);
-    group.addEventListener('input', remember);
-    note.addEventListener('input', remember);
-
-    form.addEventListener('submit', event => {
-        event.preventDefault();
-        remember();
-
-        const matchedStock = topicEditorPrototypeV2FindStock(stock.value);
-        if (!matchedStock) {
-            status.textContent = '請輸入示意清單中的股票代號。';
-            stock.focus();
-            return;
-        }
-
-        const matchedGroup = topicEditorPrototypeV2FindGroup(group.value);
-        if (!matchedGroup) {
-            status.textContent = '請輸入示意清單中的族群名稱或完整路徑。';
-            group.focus();
-            return;
-        }
-
-        topicEditorPrototypeV2State.ticker = matchedStock.ticker;
-        const selected = topicEditorPrototypeV2Selected(matchedStock);
-        if (selected.has(matchedGroup.id)) {
-            status.textContent = '這檔股票已經在這個族群裡。';
-            return;
-        }
-
-        selected.add(matchedGroup.id);
-        topicEditorPrototypeV2State.form = { stock: matchedStock.ticker, group: '', note: '' };
-        topicEditorPrototypeV2State.notice = `已加入「${topicEditorPrototypePathText(matchedGroup.path)}」。`;
-        renderTopicPanel();
-    });
-
-    form.append(
-        makeTopicEditField('哪一檔股票', stock, '打代號或名字都行。'),
-        makeTopicEditField('加進哪一個族群', group, '可輸入末層名稱，完整路徑會顯示在選單提示。'),
-        makeTopicEditField('說明', note, '這次加入的理由。'),
-        actions);
-    box.append(form);
-    return box;
-}
-
-function makeTopicEditorPrototypeV2DirectList(titleText = '目前已加入族群') {
-    const stock = topicEditorPrototypeV2Stock();
-    const directGroups = topicEditorPrototypeV2DirectGroups(stock);
-    const box = prototypeMakeElement('section', 'topic-editor-prototype-v2-list-box');
-    box.append(
-        prototypeMakeElement('h3', '', titleText),
-        prototypeMakeElement(
-            'p',
-            'topic-editor-prototype-subtitle',
-            `${stock.ticker} ${stock.name} 目前直接掛入 ${directGroups.length} 個族群；每筆都保留完整路徑。`));
-
-    const list = prototypeMakeElement('ul', 'topic-editor-prototype-v2-list');
-    for (const [index, group] of directGroups.entries()) {
-        const row = prototypeMakeElement('li', 'topic-editor-prototype-v2-list-row');
-        const text = prototypeMakeElement('div', 'topic-editor-prototype-v2-list-text');
-        text.append(
-            prototypeMakeElement('span', 'topic-editor-prototype-v2-index', String(index + 1).padStart(2, '0')),
-            makeTopicEditorPrototypePath(group.path));
-        const remove = makeTopicEditButton('移除', 'topic-editor-prototype-v2-remove', () => {
-            topicEditorPrototypeV2Selected(stock).delete(group.id);
-            topicEditorPrototypeV2State.notice = `已在這個原型中移除「${topicEditorPrototypePathText(group.path)}」。`;
-            renderTopicPanel();
-        });
-        row.append(text, remove);
-        list.append(row);
-    }
-
-    if (directGroups.length === 0) {
-        list.append(prototypeMakeElement('li', 'topic-editor-prototype-empty', '目前沒有直接掛入的族群。'));
-    }
-
-    box.append(list);
-    return box;
-}
-
-function makeTopicEditorPrototypeV2InheritedList() {
-    const selected = topicEditorPrototypeV2Selected();
-    const inherited = topicEditorPrototypeInheritedPaths(selected);
-    const box = prototypeMakeElement('section', 'topic-editor-prototype-v2-list-box is-inherited');
-    box.append(
-        prototypeMakeElement('h3', '', '自動帶入的上層族群'),
-        prototypeMakeElement('p', 'topic-editor-prototype-subtitle', '上層只由下方直接族群自動產生，不需要重複加入。'));
-
-    const list = prototypeMakeElement('ul', 'topic-editor-prototype-v2-inherited-list');
-    for (const path of inherited) {
-        const row = prototypeMakeElement('li', 'topic-editor-prototype-v2-inherited-row');
-        row.append(
-            prototypeMakeElement('span', 'topic-editor-prototype-inherited-arrow', '↑'),
-            prototypeMakeElement('span', '', path),
-            prototypeMakeElement('span', 'topic-editor-prototype-state-pill is-inherited', '上層關聯'));
-        list.append(row);
-    }
-
-    if (inherited.length === 0) {
-        list.append(prototypeMakeElement('li', 'topic-editor-prototype-empty', '沒有自動帶入的上層族群。'));
-    }
-
-    box.append(list);
-    return box;
-}
-
-function renderTopicEditorPrototypeV2A() {
-    const layout = prototypeMakeElement('div', 'topic-editor-prototype-v2-layout prototype-variant-a');
-    const columns = prototypeMakeElement('div', 'topic-editor-prototype-v2-a-columns');
-    columns.append(
-        makeTopicEditorPrototypeV2DirectList(),
-        makeTopicEditorPrototypeV2InheritedList());
-    layout.append(makeTopicEditorPrototypeV2AddForm(), columns);
-    return layout;
-}
-
-function renderTopicEditorPrototypeV2B() {
-    const selected = topicEditorPrototypeV2Selected();
-    const layout = prototypeMakeElement('div', 'topic-editor-prototype-v2-layout prototype-variant-b');
-    const box = prototypeMakeElement('section', 'topic-editor-prototype-v2-layered-box');
-    box.append(
-        prototypeMakeElement('h3', '', '依第一層族群收合檢視'),
-        prototypeMakeElement(
-            'p',
-            'topic-editor-prototype-subtitle',
-            '只展開正在看的大類；每筆仍顯示完整路徑，未掛入的族群請用上方原本的加入欄位處理。'));
-
-    const roots = [...new Set(TOPIC_EDITOR_PROTOTYPE_GROUPS.map(group => group.path[0]))];
-    const rootList = prototypeMakeElement('div', 'topic-editor-prototype-v2-root-list');
-    for (const root of roots) {
-        const groups = TOPIC_EDITOR_PROTOTYPE_GROUPS.filter(group => group.path[0] === root);
-        const directCount = groups.filter(group => selected.has(group.id)).length;
-        const details = document.createElement('details');
-        details.className = 'topic-editor-prototype-v2-root';
-        details.open = directCount > 0 && root === '電子';
-        details.append(prototypeMakeElement('summary', '', `${root}（${directCount}/${groups.length} 個直掛）`));
-
-        const list = prototypeMakeElement('ul', 'topic-editor-prototype-v2-layered-list');
-        for (const group of groups) {
-            const isDirect = selected.has(group.id);
-            const row = prototypeMakeElement('li', 'topic-editor-prototype-v2-layered-row');
-            const text = prototypeMakeElement('div', 'topic-editor-prototype-v2-list-text');
-            text.append(
-                makeTopicEditorPrototypePath(group.path),
-                prototypeMakeElement(
-                    'small',
-                    isDirect ? 'topic-editor-prototype-v2-direct' : 'topic-editor-prototype-v2-not-direct',
-                    isDirect ? '目前直掛' : '尚未掛入'));
-            row.append(text);
-
-            if (isDirect) {
-                row.append(makeTopicEditButton('移除', 'topic-editor-prototype-v2-remove', () => {
-                    selected.delete(group.id);
-                    topicEditorPrototypeV2State.notice = `已在這個原型中移除「${topicEditorPrototypePathText(group.path)}」。`;
-                    renderTopicPanel();
-                }));
-            }
-
-            list.append(row);
-        }
-
-        details.append(list);
-        rootList.append(details);
-    }
-
-    box.append(rootList);
-    layout.append(makeTopicEditorPrototypeV2AddForm(), box, makeTopicEditorPrototypeV2InheritedList());
-    return layout;
-}
-
-function renderTopicEditorPrototypeV2C() {
-    const stock = topicEditorPrototypeV2Stock();
-    const directGroups = topicEditorPrototypeV2DirectGroups(stock);
-    const inherited = topicEditorPrototypeInheritedPaths(topicEditorPrototypeV2Selected(stock));
-    const layout = prototypeMakeElement('div', 'topic-editor-prototype-v2-layout prototype-variant-c');
-    const stage = prototypeMakeElement('div', 'topic-editor-prototype-v2-c-stage');
-    const cards = prototypeMakeElement('section', 'topic-editor-prototype-v2-c-cards');
-    cards.append(
-        prototypeMakeElement('h3', '', '目前族群路徑'),
-        prototypeMakeElement('p', 'topic-editor-prototype-subtitle', '每張卡片都把末層直掛與自動帶入的上層放在同一條路徑裡。'));
-
-    for (const [index, group] of directGroups.entries()) {
-        const card = prototypeMakeElement('article', 'topic-editor-prototype-v2-path-card');
-        const chain = prototypeMakeElement('div', 'topic-editor-prototype-v2-path-chain');
-        chain.append(
-            prototypeMakeElement('span', 'topic-editor-prototype-v2-index', `路徑 ${index + 1}`),
-            makeTopicEditorPrototypePath(group.path));
-        const parents = prototypeMakeElement('small', '', `上層自動帶入：${group.path.slice(0, -1).join(' › ')}`);
-        const remove = makeTopicEditButton('移除這條路徑', 'topic-editor-prototype-v2-remove', () => {
-            topicEditorPrototypeV2Selected(stock).delete(group.id);
-            topicEditorPrototypeV2State.notice = `已在這個原型中移除「${topicEditorPrototypePathText(group.path)}」。`;
-            renderTopicPanel();
-        });
-        card.append(chain, parents, remove);
-        cards.append(card);
-    }
-
-    if (directGroups.length === 0) {
-        cards.append(prototypeMakeElement('p', 'topic-editor-prototype-empty', '目前沒有直接掛入的族群。'));
-    }
-
-    const side = prototypeMakeElement('section', 'topic-editor-prototype-v2-c-side');
-    side.append(
-        prototypeMakeElement('h3', '', '關聯摘要'),
-        prototypeMakeElement('p', 'topic-editor-prototype-subtitle', `${stock.ticker} ${stock.name} 的上層關聯會隨著下方路徑自動整理。`));
-    const inheritedList = prototypeMakeElement('ul', 'topic-editor-prototype-v2-inherited-list');
-    for (const path of inherited) {
-        inheritedList.append(prototypeMakeElement('li', 'topic-editor-prototype-v2-inherited-row', `↑ ${path}`));
-    }
-    if (inherited.length === 0) {
-        inheritedList.append(prototypeMakeElement('li', 'topic-editor-prototype-empty', '沒有上層關聯。'));
-    }
-    side.append(inheritedList);
-
-    stage.append(cards, side);
-    layout.append(makeTopicEditorPrototypeV2AddForm(), stage);
-    return layout;
-}
-
-function makeTopicEditorPrototypeV2ActionBar() {
-    const stock = topicEditorPrototypeV2Stock();
-    const selected = topicEditorPrototypeV2Selected(stock);
-    const bar = prototypeMakeElement('div', 'topic-editor-prototype-action-bar');
-    bar.append(
-        prototypeMakeElement('span', '', `這個原型目前保留 ${selected.size} 個直接掛入；上層關聯會自動顯示。`),
-        prototypeMakeButton('恢復示意原始分類', 'topic-editor-prototype-reset', () => {
-            topicEditorPrototypeV2State.selectedByTicker.set(stock.ticker, new Set(stock.directGroups));
-            topicEditorPrototypeV2State.form = { stock: stock.ticker, group: '', note: '' };
-            topicEditorPrototypeV2State.notice = '已恢復這檔示意標的的原始分類。';
-            renderTopicPanel();
-        }));
-    return bar;
-}
-
-function topicEditorPrototypeV2VariantKey() {
-    const requested = new URLSearchParams(window.location.search).get('variant');
-    return TOPIC_EDITOR_PROTOTYPE_V2_VARIANTS.some(variant => variant.key === requested) ? requested : 'a';
-}
-
-function cycleTopicEditorPrototypeV2Variant(step) {
-    const variants = TOPIC_EDITOR_PROTOTYPE_V2_VARIANTS;
-    const currentKey = topicEditorPrototypeV2VariantKey();
-    const currentIndex = variants.findIndex(variant => variant.key === currentKey);
-    const nextIndex = (currentIndex + step + variants.length) % variants.length;
-    const url = new URL(window.location.href);
-    url.searchParams.set('variant', variants[nextIndex].key);
-    window.history.replaceState(null, '', url);
-    renderTopicPanel();
-}
-
-function makeTopicEditorPrototypeV2Switcher(activeKey) {
-    const active = TOPIC_EDITOR_PROTOTYPE_V2_VARIANTS.find(variant => variant.key === activeKey);
-    const bar = prototypeMakeElement('nav', 'topic-editor-prototype-switcher');
-    const previous = prototypeMakeButton('‹', 'topic-editor-prototype-switcher-button', () => cycleTopicEditorPrototypeV2Variant(-1));
-    const next = prototypeMakeButton('›', 'topic-editor-prototype-switcher-button', () => cycleTopicEditorPrototypeV2Variant(1));
-    previous.setAttribute('aria-label', '上一個版型');
-    next.setAttribute('aria-label', '下一個版型');
-    bar.append(
-        previous,
-        prototypeMakeElement('span', 'topic-editor-prototype-switcher-label', `${active.label}　${active.hint}`),
-        next);
-    return bar;
-}
-
-function renderTopicEditorPrototypeV2(panel) {
-    wireTopicEditorPrototypeKeyboard();
-    const activeKey = topicEditorPrototypeV2VariantKey();
-    const root = prototypeMakeElement('div', 'topic-editor-prototype topic-editor-prototype-v2');
-    root.append(
-        makeTopicEditorPrototypeV2Header(),
-        makeTopicEditorPrototypeV2Target(),
-        makeTopicEditorPrototypeV2Datalists());
-
-    if (activeKey === 'b') {
-        root.append(renderTopicEditorPrototypeV2B());
-    } else if (activeKey === 'c') {
-        root.append(renderTopicEditorPrototypeV2C());
-    } else {
-        root.append(renderTopicEditorPrototypeV2A());
-    }
-
-    root.append(makeTopicEditorPrototypeV2ActionBar(), makeTopicEditorPrototypeV2Switcher(activeKey));
-    panel.append(root);
-}
-
-// ── UI 原型 v3：使用者已選定樹狀圖方向 ─────────────────────────
-// 保留 v2 的原本加入欄位，這裡只把下方關聯換成可收合的階層樹，不再提供另一組版型切換。
-function topicEditorPrototypeV3Change(groupId, checked) {
-    const selected = topicEditorPrototypeV2Selected();
-    const group = topicEditorPrototypeGroup(groupId);
-
-    if (checked) {
-        selected.add(groupId);
-    } else {
-        selected.delete(groupId);
-    }
-
-    topicEditorPrototypeV2State.notice = checked
-        ? `已加入「${topicEditorPrototypePathText(group.path)}」。`
-        : `已移除「${topicEditorPrototypePathText(group.path)}」。`;
-    renderTopicPanel();
-}
-
-function renderTopicEditorPrototypeV3Tree(container, selected) {
-    const root = topicEditorPrototypeTree();
-    const inheritedPaths = new Set(topicEditorPrototypeInheritedPaths(selected));
-
-    const renderNode = (node, depth) => {
-        const isDirect = node.group !== null && selected.has(node.group.id);
-        const hasSelectedDescendant = topicEditorPrototypeHasSelectedDescendant(node, selected);
-        const isInherited = inheritedPaths.has(topicEditorPrototypePathText(node.path));
-
-        if (node.children.length > 0) {
-            const details = document.createElement('details');
-            details.className = 'topic-editor-prototype-v3-branch';
-            details.open = hasSelectedDescendant;
-
-            const summary = document.createElement('summary');
-            summary.className = 'topic-editor-prototype-v3-branch-summary';
-            summary.style.setProperty('--topic-editor-depth', String(depth));
-            summary.append(prototypeMakeElement('span', '', node.label));
-
-            if (hasSelectedDescendant || isInherited) {
-                summary.append(prototypeMakeElement(
-                    'span',
-                    'topic-editor-prototype-tree-state is-inherited',
-                    '下層已關聯'));
-            }
-
-            details.append(summary);
-            const children = prototypeMakeElement('div', 'topic-editor-prototype-v3-children');
-            for (const child of node.children) {
-                children.append(renderNode(child, depth + 1));
-            }
-            details.append(children);
-            return details;
-        }
-
-        const row = prototypeMakeElement('label', 'topic-editor-prototype-v3-leaf');
-        row.style.setProperty('--topic-editor-depth', String(depth));
-
-        if (node.group !== null) {
-            const checkbox = document.createElement('input');
-            checkbox.type = 'checkbox';
-            checkbox.checked = isDirect;
-            checkbox.setAttribute('aria-label', `${topicEditorPrototypePathText(node.path)} 直接掛入`);
-            checkbox.addEventListener('change', () => topicEditorPrototypeV3Change(node.group.id, checkbox.checked));
-            row.append(checkbox);
-        }
-
-        row.append(prototypeMakeElement('span', '', node.label));
-        row.append(prototypeMakeElement(
-            'span',
-            isDirect ? 'topic-editor-prototype-tree-state is-direct' : 'topic-editor-prototype-tree-state',
-            isDirect ? '目前直掛' : '可加入'));
-        return row;
-    };
-
-    for (const child of root.children) {
-        container.append(renderNode(child, 0));
-    }
-}
-
-function makeTopicEditorPrototypeV3Header() {
-    const box = prototypeMakeElement('section', 'topic-editor-prototype-banner');
-    box.append(
-        prototypeMakeElement('strong', '', '樹狀圖版型：用最少版面看懂族群關聯'),
-        prototypeMakeElement(
-            'p',
-            '',
-            '上方加入方式維持原樣；下方以縮排與可收合分支呈現層級，勾選末端族群即可加入或移除。'));
-    return box;
-}
-
-function renderTopicEditorPrototypeV3(panel) {
-    const root = prototypeMakeElement('div', 'topic-editor-prototype topic-editor-prototype-v3');
-    const selected = topicEditorPrototypeV2Selected();
-    const treeBox = prototypeMakeElement('section', 'topic-editor-prototype-v3-tree-box');
-    const tree = prototypeMakeElement('div', 'topic-editor-prototype-v3-tree');
-
-    treeBox.append(
-        prototypeMakeElement('h3', '', '目前標的的族群樹'),
-        prototypeMakeElement(
-            'p',
-            'topic-editor-prototype-subtitle',
-            '展開／收合第一層或第二層；勾選末端族群代表直接掛入，父層的「下層已關聯」是自動帶入。'),
-        tree);
-    renderTopicEditorPrototypeV3Tree(tree, selected);
-
-    root.append(
-        makeTopicEditorPrototypeV3Header(),
-        makeTopicEditorPrototypeV2Target(),
-        makeTopicEditorPrototypeV2Datalists(),
-        makeTopicEditorPrototypeV2AddForm(),
-        treeBox,
-        makeTopicEditorPrototypeV2ActionBar());
-    panel.append(root);
 }
 
 // ── 分頁一：族群熱度排行榜 ──────────────────────────────────
@@ -31795,10 +30579,7 @@ function appendTextCell(row, text, cls) {
 // 那是全站第二張 anon 角色可以寫的表。理由跟筆記那張一樣：純靜態網站沒有伺服器
 // 可以擋登入邊界，要做到「任何裝置打開網站就能改分類」，只能把匿名金鑰當成寫入權杖。
 //
-// 存檔不會馬上改變畫面上的樹。族群樹是匯出當下算好寫進 topics.json 的靜態檔，
-// 這些編輯要等下一次更新讀出來、照跟 repo 裡那兩份 JSON 一樣的規則套上去才生效。
-// 所以每存一筆都要講清楚「下次更新才看得到」——不然使用者會以為沒存進去，
-// 回頭把同一件事再改一次，最後疊出兩筆互相打架的編輯。
+// 正式分類由 exporter 寫進 topics.json；工作台只帶入待套用的新增和直接成員變更。
 
 const TOPIC_EDITS_TABLE = 'topic_edits';
 // updated_at 是拿來判斷「這一筆有沒有被眼前這份快照吃進去」的：停用一筆舊編輯只會動
@@ -31811,43 +30592,15 @@ const TOPIC_EDIT_COLUMNS = 'id,action,node,parent,tickers,aliases,note,enabled,c
 const TOPIC_NODE_LIST_ID = 'topic-edit-node-options';
 const TOPIC_STOCK_LIST_ID = 'topic-edit-stock-options';
 
-// 動作的字彙跟資料表、跟 repo 裡的兩份 JSON 完全一樣：三個地方講同一種話，
-// 之後要把某一筆編輯定案成 JSON 才不用翻譯。
-const TOPIC_NODE_ACTIONS = [
-    {
-        key: '移到',
-        text: '移到別的大類底下',
-        hint: '換父節點。父節點留白代表把它從別人底下拉出來，自己當一個頂層大類。'
-    },
-    {
-        key: '別名',
-        text: '加一個別名',
-        hint: '同一個族群的另一種寫法。加了以後搜尋與概念對應都認得這個名字。'
-    },
-    {
-        key: '改名',
-        text: '改名字',
-        hint: '把這個族群換一個顯示名稱；舊名字會保留成別名，還是找得到，也不影響底下的子節點與成員。'
-    },
-    {
-        key: '移除',
-        text: '移除這個族群',
-        hint: '只有空節點刪得掉：底下還有成員或子節點時這一筆不會生效，'
-            + '免得那些股票安靜地從族群系統裡消失。'
-    }
-];
-
 let topicEdits = [];
 let topicEditsLoaded = false;
-let topicEditsLoading = false;
+let topicEditsLoading = null;
 let topicEditsError = '';
 
-// 兩張表單各自的暫存。存檔或重新載入都會把整個面板重畫，
-// 不記著的話使用者打到一半的字會被清掉。
-let topicNodeDraft = { action: '移到', node: '', parent: '', aliases: '', rename: '', note: '' };
 let topicMemberDraft = { stock: '', node: '', note: '' };
-let topicNodeStatus = '';
 let topicMemberStatus = '';
+const topicWorkbenchState = { selected: '', search: '', memberSearch: '', open: new Set(), status: '' };
+let topicMemberEditorOpen = false;
 
 // 歷史紀錄預設收起來。每一筆編輯都是永久保留的，跑久了這張表會有幾十上百列，
 // 而使用者九成的時候只想知道「我剛存的那幾筆套用了沒」。
@@ -31864,9 +30617,18 @@ function renderTopicEdits(panel) {
         }
 
         panel.append(makeTopicEditIntro());
-        panel.append(makeTopicEditDatalists());
-        panel.append(makeTopicNodeEditor());
-        panel.append(makeTopicMemberEditor());
+        const nodes = topicWorkbenchNodes();
+        panel.append(makeTopicEditDatalists(nodes));
+        panel.append(makeTopicWorkbench(nodes));
+
+        const byStock = document.createElement('details');
+        byStock.className = 'topic-pending topic-workbench-by-stock';
+        byStock.open = topicMemberEditorOpen;
+        const summary = document.createElement('summary');
+        summary.textContent = '依個股查看與編輯歸類';
+        byStock.append(summary, makeTopicMemberEditor(nodes));
+        byStock.addEventListener('toggle', () => { topicMemberEditorOpen = byStock.open; });
+        panel.append(byStock);
         panel.append(makeTopicEditLog());
     }
 
@@ -31878,14 +30640,19 @@ function renderTopicEdits(panel) {
 // 讀失敗刻意保留上一輪的清單：紀錄不該因為一次連線失敗就整個消失，
 // 那會看起來像剛剛存的東西全不見了。
 async function refreshTopicEdits(force = false) {
-    if (supabase === null || topicEditsLoading || (topicEditsLoaded && !force)) {
+    if (supabase === null || (topicEditsLoaded && !force)) {
         return;
     }
 
-    topicEditsLoading = true;
+    if (topicEditsLoading) {
+        await topicEditsLoading.catch(() => {});
+        if (force) return refreshTopicEdits(true);
+        return;
+    }
 
+    topicEditsLoading = fetchAllRows(TOPIC_EDITS_TABLE, TOPIC_EDIT_COLUMNS, '&order=created_at.desc,id.desc');
     try {
-        const rows = await fetchAllRows(TOPIC_EDITS_TABLE, TOPIC_EDIT_COLUMNS, '&order=created_at.desc');
+        const rows = await topicEditsLoading;
 
         topicEdits = rows
             .filter(row => row !== null && typeof row === 'object')
@@ -31908,7 +30675,7 @@ async function refreshTopicEdits(force = false) {
     }
 
     topicEditsLoaded = true;
-    topicEditsLoading = false;
+    topicEditsLoading = null;
 
     // 只在人還停在這一頁的時候重畫：讀完的時候他可能已經切去別的分頁了。
     if (state.view === 'topics' && state.topicTab === 'edits') {
@@ -31971,9 +30738,8 @@ function makeTopicEditIntro() {
     box.append(title);
 
     const body = document.createElement('p');
-    body.textContent = '畫面上的族群樹是每天更新時一次算好的，所以存檔後這一頁的樹不會立刻變，'
-        + '要等下一次更新把這些編輯套上去才看得到。每一筆都留著紀錄，'
-        + '改錯了到最下面按「停用」收回來就好。';
+    body.textContent = '工作台會先顯示待套用的新族群與個股歸類。移動、改名、別名、移除及已發布編輯的停用，'
+        + '會在下一次快照更新後反映。每一筆都可在「待套用的編輯」或歷史紀錄中查看與停用。';
     box.append(body);
 
     const publishRow = document.createElement('p');
@@ -32009,14 +30775,14 @@ function makeTopicEditIntro() {
 
 // 兩份選單。族群只列樹上的節點：市場敘事、集團、客戶生態系那幾類是概念股名單帶進來的，
 // 它們的成員來自 Google Sheet，不歸這裡管，列出來只會讓人選了以後發現沒有效果。
-function makeTopicEditDatalists() {
+function makeTopicEditDatalists(nodesToEdit) {
     const host = document.createElement('div');
     host.hidden = true;
 
     const nodes = document.createElement('datalist');
     nodes.id = TOPIC_NODE_LIST_ID;
 
-    for (const topic of topicEditableNodes()) {
+    for (const topic of nodesToEdit) {
         const option = document.createElement('option');
         option.value = topic.name;
         option.label = topicParentPathText(topic);
@@ -32110,174 +30876,557 @@ function makeTopicEditButton(text, className = 'notes-primary-button') {
     return button;
 }
 
-// ── 表單一：族群本身 ──
-function makeTopicNodeEditor() {
-    const box = document.createElement('section');
-    box.className = 'topic-pending';
+function topicWorkbenchNameKey(name) {
+    // TopicIdFactory.Normalize 去除空白，保留大小寫與標點。
+    return name.replace(/\s+/gu, '');
+}
 
-    const title = document.createElement('h2');
-    title.className = 'topic-section-title';
-    title.textContent = '編輯族群';
-    box.append(title);
-
-    const intro = document.createElement('p');
-    intro.className = 'topic-intro';
-    intro.textContent = '把一個族群搬到別的大類底下、幫它加一個別名、換一個顯示名稱，或把用不到的空族群收起來。'
-        + '族群欄可以直接打字，也可以按右邊的箭頭從目前樹上的節點裡挑，選單第二行是它現在掛在哪。';
-    box.append(intro);
-
-    const form = document.createElement('form');
-    form.className = 'topic-edit-form';
-
-    const action = document.createElement('select');
-
-    for (const option of TOPIC_NODE_ACTIONS) {
-        const item = document.createElement('option');
-        item.value = option.key;
-        item.textContent = option.text;
-        action.append(item);
+function topicWorkbenchNodes() {
+    const nodes = topicEditableNodes().map(topic => ({
+        ...topic,
+        directTickers: new Set(topic.directTickers ?? [])
+    }));
+    const byName = new Map(nodes.map(topic => [topicWorkbenchNameKey(topic.name), topic]));
+    for (const topic of nodes) {
+        for (const alias of topic.aliases ?? []) {
+            const key = topicWorkbenchNameKey(alias);
+            if (!byName.has(key)) byName.set(key, topic);
+        }
     }
 
-    action.value = topicNodeDraft.action;
+    const pending = topicEdits.filter(edit => edit.enabled && !isTopicEditApplied(edit)).reverse();
+    for (const edit of pending.filter(edit => edit.action === '新增')) {
+        const key = topicWorkbenchNameKey(edit.node);
+        const parent = byName.get(topicWorkbenchNameKey(edit.parent));
+        if (!key || byName.has(key) || (edit.parent && !parent)) continue;
 
-    const node = makeTopicEditInput(topicNodeDraft.node, '打字或從選單挑一個族群', TOPIC_NODE_LIST_ID);
-    const parent = makeTopicEditInput(topicNodeDraft.parent, '留白＝變成頂層大類', TOPIC_NODE_LIST_ID);
-    const aliases = makeTopicEditInput(topicNodeDraft.aliases, '多個別名用頓號或逗號分開');
-    const rename = makeTopicEditInput(topicNodeDraft.rename ?? '', '這個族群的新名稱');
-    const note = makeTopicEditInput(topicNodeDraft.note, '為什麼這樣改，會留在紀錄裡');
-
-    const actionField = makeTopicEditField(
-        '要做什麼',
-        action,
-        TOPIC_NODE_ACTIONS.map(option => `${option.text}：${option.hint}`).join('\n'));
-    const nodeField = makeTopicEditField('哪一個族群', node, '被改的節點。名稱要跟樹上的一模一樣。');
-    const parentField = makeTopicEditField(
-        '搬到誰底下',
-        parent,
-        '新的父節點。留白代表把它拉出來自己當一個頂層大類。');
-    const aliasField = makeTopicEditField('別名', aliases, '這個族群的其他寫法，例如「砷化鎵」與「GaAs」。');
-    const renameField = makeTopicEditField('新名字', rename, '這個族群改叫什麼；舊名字會保留成別名，還是找得到。');
-    const noteField = makeTopicEditField('說明', note, '寫給以後的自己看的。');
-
-    const actions = document.createElement('div');
-    actions.className = 'topic-edit-actions';
-
-    const submit = document.createElement('button');
-    submit.type = 'submit';
-    submit.className = 'notes-primary-button';
-    submit.textContent = '存下這一筆';
-
-    const status = document.createElement('span');
-    status.className = 'topic-edit-status';
-    status.textContent = topicNodeStatus;
-
-    actions.append(submit, status);
-    form.append(actionField, nodeField, parentField, aliasField, renameField, noteField, actions);
-
-    // 用不到的欄位直接收起來，不是變灰：每個動作各自只用得到其中一欄，
-    // 全部攤開的話每次都得先想「這次要填哪幾格」。
-    const syncFields = () => {
-        parentField.hidden = action.value !== '移到';
-        aliasField.hidden = action.value !== '別名';
-        renameField.hidden = action.value !== '改名';
-    };
-
-    const rememberDraft = () => {
-        topicNodeDraft = {
-            action: action.value,
-            node: node.value,
-            parent: parent.value,
-            aliases: aliases.value,
-            rename: rename.value,
-            note: note.value
+        const topic = {
+            id: `pending-${edit.id}`,
+            name: edit.node,
+            source: 'tree',
+            parentIds: parent ? [parent.id] : [],
+            paths: parent ? parent.paths.map(path => [...path, edit.node]) : [[edit.node]],
+            aliases: edit.aliases,
+            directTickers: new Set(),
+            pending: true
         };
+        nodes.push(topic);
+        byName.set(key, topic);
+    }
+
+    for (const edit of pending) {
+        if (edit.action !== '加入' && edit.action !== '退出') continue;
+        const topic = byName.get(topicWorkbenchNameKey(edit.node));
+        if (!topic) continue;
+        for (const ticker of edit.tickers) {
+            if (edit.action === '加入') topic.directTickers.add(ticker);
+            else topic.directTickers.delete(ticker);
+        }
+    }
+
+    return nodes.map(topic => ({ ...topic, directTickers: [...topic.directTickers] }));
+}
+
+function makeTopicWorkbench(nodes) {
+    const work = topicWorkbenchState;
+    const byId = new Map(nodes.map(topic => [topic.id, topic]));
+    const children = new Map();
+    for (const topic of nodes) {
+        for (const parent of topic.parentIds.length ? topic.parentIds : ['']) {
+            if (!children.has(parent)) children.set(parent, []);
+            children.get(parent).push(topic);
+        }
+    }
+
+    const newTopic = work.reveal ? nodes.find(topic => topic.name === work.reveal) : null;
+    work.selected = (newTopic ?? byId.get(work.selected) ?? byId.get(selectedTopicId)
+        ?? nodes.find(topic => topic.directTickers.length && topic.parentIds.length) ?? nodes[0])?.id;
+    const revealParents = topic => {
+        for (const parent of topic?.parentIds ?? []) {
+            if (work.open.has(parent)) continue;
+            work.open.add(parent);
+            revealParents(byId.get(parent));
+        }
+    };
+    revealParents(byId.get(work.selected));
+
+    const workspace = document.createElement('section');
+    workspace.className = 'topic-tree-layout topic-workbench';
+    const canEdit = topicEditsLoaded && topicEditsError === '';
+    const structure = document.createElement('section');
+    structure.className = 'topic-workbench-card';
+    const header = document.createElement('header');
+    header.className = 'topic-edit-log-header topic-workbench-header';
+    const heading = document.createElement('h2');
+    heading.className = 'topic-section-title';
+    heading.textContent = '族群結構';
+    const count = document.createElement('span');
+    count.className = 'topic-edit-status';
+    count.textContent = `${nodes.length} 個節點`;
+    const newRoot = makeTopicEditButton('＋ 新增頂層大類', 'notes-secondary-button');
+    newRoot.disabled = !canEdit;
+    newRoot.addEventListener('click', () => openEditor('新增', null, newRoot));
+    header.append(heading, count, newRoot);
+
+    const search = makeTopicEditInput(work.search, '例如 晶圓代工、矽光子');
+    search.type = 'search';
+    search.addEventListener('input', () => {
+        work.search = search.value;
+        renderTree();
+        tree.scrollTop = 0;
+    });
+    const tree = document.createElement('div');
+    tree.className = 'topic-workbench-scroll topic-workbench-tree';
+    tree.setAttribute('role', 'region');
+    tree.setAttribute('aria-label', '族群結構');
+    tree.addEventListener('scroll', () => { if (tree.isConnected) work.treeTop = tree.scrollTop; });
+    const status = document.createElement('p');
+    status.className = 'topic-edit-status topic-workbench-status';
+    status.setAttribute('role', 'status');
+    status.textContent = work.status;
+    structure.append(header, makeTopicEditField('搜尋族群或路徑', search), tree, status);
+
+    const detail = document.createElement('section');
+    detail.className = 'topic-workbench-card topic-workbench-detail';
+    workspace.append(structure, detail);
+
+    let dragging = null;
+    let highlighted = null;
+    const dropTarget = (element, target) => {
+        element.addEventListener('dragover', event => {
+            if (!dragging || invalidMove(dragging, target)) return;
+            event.preventDefault();
+            event.dataTransfer.dropEffect = 'move';
+            highlighted?.classList.remove('topic-workbench-drop-active');
+            highlighted = element;
+            element.classList.add('topic-workbench-drop-active');
+        });
+        element.addEventListener('dragleave', event => {
+            if (!element.contains(event.relatedTarget)) element.classList.remove('topic-workbench-drop-active');
+        });
+        element.addEventListener('drop', event => {
+            if (!dragging || invalidMove(dragging, target)) return;
+            event.preventDefault();
+            element.classList.remove('topic-workbench-drop-active');
+            openEditor('移到', dragging, document.activeElement, { target });
+            dragging = null;
+        });
     };
 
-    action.addEventListener('change', () => {
-        syncFields();
-        rememberDraft();
+    const moveParents = new Map(nodes.map(topic => [topic.id, topic.parentIds]));
+    const idsByName = new Map();
+    for (const topic of nodes) {
+        for (const name of [topic.name, ...(topic.aliases ?? [])]) {
+            const key = topicWorkbenchNameKey(name);
+            if (!idsByName.has(key)) idsByName.set(key, topic.id);
+        }
+    }
+    // 判斷迴圈需一併考慮已排隊的移動，樹身仍顯示快照中的位置。
+    for (const edit of topicEdits.filter(edit => edit.enabled && !isTopicEditApplied(edit)).reverse()) {
+        const id = idsByName.get(topicWorkbenchNameKey(edit.node));
+        const parent = idsByName.get(topicWorkbenchNameKey(edit.parent));
+        if (id && edit.action === '移到' && (!edit.parent || parent)) {
+            moveParents.set(id, parent ? [parent] : []);
+        }
+    }
+    function invalidMove(topic, target) {
+        const parents = moveParents.get(topic.id);
+        if (!target) return parents.length === 0;
+        if (parents.length === 1 && parents[0] === target.id) return true;
+
+        const seen = new Set();
+        const stack = [target.id];
+        while (stack.length > 0) {
+            const id = stack.pop();
+            if (id === topic.id) return true;
+            if (seen.has(id)) continue;
+            seen.add(id);
+            stack.push(...(moveParents.get(id) ?? []));
+        }
+
+        return false;
+    }
+
+    function renderTree() {
+        const top = document.createElement('div');
+        top.className = 'topic-workbench-top-drop';
+        top.textContent = '↥ 拖至此處設為頂層大類';
+        dropTarget(top, null);
+
+        const query = search.value.trim().toLocaleLowerCase();
+        const matches = query ? nodes.filter(topic => topicWorkbenchSearchText(topic).includes(query)) : children.get('') ?? [];
+        if (query) matches.sort((left, right) =>
+            Number(right.name.toLocaleLowerCase() === query) - Number(left.name.toLocaleLowerCase() === query));
+        tree.replaceChildren(top, matches.length
+            ? makeBranches(matches, Boolean(query))
+            : makeTopicNotice('找不到符合的族群。', false));
+    }
+
+    function makeBranches(topics, flat) {
+        const list = document.createElement('ul');
+        list.className = 'topic-branch';
+        for (const topic of topics) {
+            const item = document.createElement('li');
+            const line = document.createElement('div');
+            line.className = 'topic-branch-line topic-workbench-row';
+            const branches = children.get(topic.id) ?? [];
+            const expanded = work.open.has(topic.id);
+            const toggle = document.createElement(flat || !branches.length ? 'span' : 'button');
+            toggle.className = 'topic-branch-toggle';
+            if (toggle instanceof HTMLButtonElement) {
+                toggle.type = 'button';
+                toggle.textContent = expanded ? '▾' : '▸';
+                toggle.setAttribute('aria-expanded', String(expanded));
+                toggle.setAttribute('aria-label', `${expanded ? '收合' : '展開'} ${topic.name}`);
+                toggle.addEventListener('click', () => {
+                    if (expanded) work.open.delete(topic.id);
+                    else work.open.add(topic.id);
+                    const top = tree.scrollTop;
+                    renderTree();
+                    tree.scrollTop = top;
+                    tree.querySelector(`[data-topic-id="${CSS.escape(topic.id)}"]`)?.previousElementSibling.focus();
+                });
+            }
+
+            const select = makeTopicEditButton(topic.name, 'topic-branch-name topic-workbench-node');
+            select.classList.toggle('selected', work.selected === topic.id);
+            select.dataset.topicId = topic.id;
+            select.setAttribute('aria-pressed', String(work.selected === topic.id));
+            if (flat) {
+                const path = document.createElement('small');
+                path.textContent = topicEditPathText(topic);
+                select.append(path);
+            }
+            select.addEventListener('click', () => {
+                work.selected = topic.id;
+                work.memberSearch = '';
+                for (const button of tree.querySelectorAll('[data-topic-id]')) {
+                    const active = button.dataset.topicId === topic.id;
+                    button.classList.toggle('selected', active);
+                    button.setAttribute('aria-pressed', String(active));
+                }
+                renderDetails();
+                if (window.matchMedia('(max-width: 900px)').matches) {
+                    detail.querySelector('h2')?.focus({ preventScroll: true });
+                    detail.scrollIntoView({ block: 'start' });
+                }
+            });
+            const members = document.createElement('span');
+            members.className = 'topic-edit-status';
+            members.textContent = topic.pending ? '待套用' : String(topic.directTickers.length);
+            members.title = topic.pending ? '下一次快照更新後套用' : '直接成員';
+            const handle = document.createElement('span');
+            handle.className = 'topic-workbench-drag';
+            handle.textContent = '⠿';
+            handle.title = '拖曳移動族群';
+            handle.setAttribute('aria-hidden', 'true');
+            handle.draggable = canEdit;
+            handle.addEventListener('dragstart', event => {
+                dragging = topic;
+                event.dataTransfer.effectAllowed = 'move';
+                event.dataTransfer.setData('text/plain', topic.name);
+            });
+            handle.addEventListener('dragend', () => {
+                dragging = null;
+                highlighted?.classList.remove('topic-workbench-drop-active');
+            });
+            dropTarget(line, topic);
+            line.append(toggle, select, members, handle);
+            item.append(line);
+            if (!flat && expanded && branches.length) item.append(makeBranches(branches, false));
+            list.append(item);
+        }
+        return list;
+    }
+
+    function renderDetails() {
+        const topic = byId.get(work.selected);
+        if (!topic) {
+            detail.replaceChildren(makeTopicNotice('選取或新增族群後，就能在這裡編輯。', false));
+            return;
+        }
+
+        const descendants = new Set();
+        const inherited = new Set();
+        const stack = [...(children.get(topic.id) ?? [])];
+        while (stack.length > 0) {
+            const child = stack.pop();
+            if (descendants.has(child.id)) continue;
+            descendants.add(child.id);
+            for (const ticker of child.directTickers) inherited.add(ticker);
+            stack.push(...(children.get(child.id) ?? []));
+        }
+        for (const ticker of topic.directTickers) inherited.delete(ticker);
+
+        const context = document.createElement('header');
+        context.className = 'topic-workbench-context';
+        const title = document.createElement('h2');
+        title.className = 'topic-section-title';
+        title.tabIndex = -1;
+        title.textContent = topic.name;
+        const path = document.createElement('p');
+        path.className = 'topic-intro';
+        path.textContent = topic.parentIds.length ? topicEditPathText(topic) : '頂層大類';
+        const counts = document.createElement('p');
+        counts.className = 'topic-edit-status';
+        counts.textContent = `${topic.directTickers.length} 檔直接成員 · ${inherited.size} 檔由下層帶入 · ${(children.get(topic.id) ?? []).length} 個子族群`
+            + (topic.pending ? ' · 新族群待套用' : '');
+        context.append(path, title, counts);
+        if (topic.aliases?.length) {
+            const aliases = document.createElement('p');
+            aliases.className = 'topic-edit-status';
+            aliases.textContent = `別名　${topic.aliases.join('、')}`;
+            context.append(aliases);
+        }
+
+        const actions = document.createElement('div');
+        actions.className = 'topic-edit-actions topic-workbench-actions';
+        for (const [label, action] of [
+            ['＋ 新增子族群', '新增'], ['移動族群', '移到'],
+            ['改名', '改名'], ['新增別名', '別名'], ['移除空族群', '移除'], ['＋ 加入個股', '加入']
+        ]) {
+            const button = makeTopicEditButton(label, action === '加入' ? 'notes-primary-button' : 'notes-secondary-button');
+            button.disabled = !canEdit || (action === '移除' && (descendants.size > 0 || topic.directTickers.length > 0));
+            button.addEventListener('click', () => openEditor(action, topic, button));
+            actions.append(button);
+        }
+        context.append(actions);
+
+        const memberSearch = makeTopicEditInput(work.memberSearch, '輸入股票代號或名稱');
+        memberSearch.type = 'search';
+        const memberRows = document.createElement('div');
+        memberRows.className = 'topic-workbench-scroll topic-workbench-members';
+        const searchMembers = () => {
+            work.memberSearch = memberSearch.value;
+            const query = memberSearch.value.trim().toLocaleLowerCase();
+            memberRows.replaceChildren();
+            const groups = [['直接成員', topic.directTickers], ['由下層帶入', [...inherited]]];
+            for (const [label, tickers] of groups) {
+                if (label === '由下層帶入' && tickers.length === 0) continue;
+                const h = document.createElement('h3');
+                h.textContent = label;
+                memberRows.append(h);
+                const filtered = tickers.filter(ticker => topicWorkbenchStockText(ticker).toLocaleLowerCase().includes(query)).sort();
+                if (!filtered.length) memberRows.append(makeTopicNotice(query ? '找不到符合的成員。' : '此族群目前沒有直接成員。', false));
+
+                for (const ticker of filtered) {
+                    const line = document.createElement('div');
+                    line.className = 'topic-workbench-member-row';
+                    const name = document.createElement('span');
+                    name.textContent = topicWorkbenchStockText(ticker);
+                    line.append(name);
+                    if (label === '直接成員') {
+                        const leave = makeTopicEditButton('移出', 'notes-secondary-button');
+                        leave.disabled = !canEdit;
+                        leave.setAttribute('aria-label', `移出 ${name.textContent}`);
+                        leave.addEventListener('click', () => openEditor('退出', topic, leave, { ticker }));
+                        line.append(leave);
+                    }
+                    memberRows.append(line);
+                }
+            }
+        };
+        memberSearch.addEventListener('input', searchMembers);
+        searchMembers();
+        detail.replaceChildren(context, makeTopicEditField('篩選成員', memberSearch), memberRows);
+    }
+
+    function openEditor(action, topic, trigger, selection) {
+        if (!canEdit) return;
+        makeTopicWorkbenchDialog({
+            action, topic, trigger, selection, nodes,
+            moveAllowed: target => !invalidMove(topic, target),
+            moveQueued: topic && moveParents.get(topic.id) !== topic.parentIds
+        });
+    }
+
+    renderTree();
+    renderDetails();
+    requestAnimationFrame(() => {
+        if (!tree.isConnected) return;
+        tree.scrollTop = work.treeTop ?? 0;
+        if (newTopic) {
+            const selected = tree.querySelector(`[data-topic-id="${CSS.escape(newTopic.id)}"]`);
+            selected?.focus({ preventScroll: true });
+            selected?.scrollIntoView({ block: 'nearest' });
+            work.reveal = '';
+        }
+    });
+    return workspace;
+}
+
+function topicWorkbenchSearchText(topic) {
+    return [topic.name, topicEditPathText(topic), ...(topic.aliases ?? [])].join(' ').toLocaleLowerCase();
+}
+
+function topicWorkbenchStockText(ticker) {
+    return `${ticker} ${topicData.stockNames?.[ticker] ?? ''}`.trim();
+}
+
+function makeTopicWorkbenchDialog({ action, topic, trigger, selection, nodes, moveAllowed, moveQueued }) {
+    const dialog = document.createElement('dialog');
+    dialog.className = 'topic-workbench-dialog';
+    dialog.setAttribute('aria-labelledby', 'topic-workbench-dialog-title');
+    const form = document.createElement('form');
+    const title = document.createElement('h3');
+    title.id = 'topic-workbench-dialog-title';
+    const labels = {
+        新增: topic ? '新增子族群' : '新增頂層大類', 移到: '移動族群',
+        改名: '改名', 別名: '新增別名', 移除: '移除空族群', 加入: '加入個股', 退出: '移出個股'
+    };
+    title.textContent = labels[action];
+    const location = document.createElement('p');
+    location.className = 'topic-intro';
+    location.textContent = topic ? topicEditPathText(topic) : '頂層大類';
+    if (action === '退出') location.textContent += ` · ${topicWorkbenchStockText(selection.ticker)}`;
+    form.append(title, location);
+
+    const value = makeTopicEditInput('', '');
+    const note = makeTopicEditInput('', '選填，會留在編輯紀錄');
+    const status = document.createElement('p');
+    status.className = 'topic-edit-status';
+    status.setAttribute('role', 'status');
+    const submit = makeTopicEditButton('儲存編輯');
+    submit.type = 'submit';
+    const close = makeTopicEditButton('取消', 'notes-secondary-button');
+    const controls = document.createElement('div');
+    controls.className = 'topic-edit-actions';
+    controls.append(submit, close);
+    let target = selection?.target;
+    let ticker = selection?.ticker;
+
+    if (action === '移到' || action === '加入') {
+        const moving = action === '移到';
+        if (moving && moveQueued) location.textContent += '（已有待套用的移動）';
+        const options = document.createElement('div');
+        options.className = 'topic-workbench-picker';
+        options.setAttribute('aria-label', moving ? '新位置' : '個股搜尋結果');
+        const chosen = document.createElement('p');
+        chosen.className = 'topic-edit-status';
+        value.type = 'search';
+        const draw = () => {
+            const query = value.value.trim().toLocaleLowerCase();
+            options.replaceChildren();
+            const addOption = (label, selected, choose) => {
+                const button = makeTopicEditButton(label, 'topic-branch-name');
+                button.classList.toggle('selected', selected);
+                button.setAttribute('aria-pressed', String(selected));
+                button.addEventListener('click', () => {
+                    choose();
+                    for (const option of options.querySelectorAll('button')) {
+                        option.classList.toggle('selected', option === button);
+                        option.setAttribute('aria-pressed', String(option === button));
+                    }
+                    updateChoice();
+                });
+                options.append(button);
+            };
+            if (moving) {
+                if (!query && moveAllowed(null)) addOption('頂層大類', target === null, () => { target = null; });
+                for (const node of nodes) {
+                    if (moveAllowed(node) && topicWorkbenchSearchText(node).includes(query)) {
+                        addOption(topicEditPathText(node), target?.id === node.id, () => { target = node; });
+                    }
+                }
+            } else {
+                const direct = new Set(topic.directTickers);
+                const matches = Object.keys(topicData.stockNames ?? {}).sort()
+                    .filter(code => !direct.has(code) && topicWorkbenchStockText(code).toLocaleLowerCase().includes(query));
+                for (const code of matches.slice(0, 50)) {
+                    addOption(topicWorkbenchStockText(code), ticker === code, () => { ticker = code; });
+                }
+            }
+            if (!options.childElementCount) options.append(makeTopicNotice('找不到符合的項目。', false));
+        };
+        const updateChoice = () => {
+            const text = moving
+                ? target === undefined ? '' : target ? topicEditPathText(target) : '頂層大類'
+                : ticker ? topicWorkbenchStockText(ticker) : '';
+            chosen.textContent = text ? `${moving ? '新位置' : '已選個股'}　${text}` : '請從結果選擇一項。';
+            submit.disabled = !text;
+        };
+        value.addEventListener('input', draw);
+        form.append(makeTopicEditField(moving ? '搜尋新位置' : '搜尋股票代號或名稱', value), options, chosen);
+        draw();
+        updateChoice();
+    } else if (action === '新增' || action === '改名' || action === '別名') {
+        value.required = true;
+        if (action === '改名') value.value = topic.name;
+        form.append(makeTopicEditField(action === '別名' ? '別名（可用頓號分隔）' : '族群名稱', value));
+    }
+
+    form.append(makeTopicEditField('說明', note), status, controls);
+    dialog.append(form);
+    document.body.append(dialog);
+    close.addEventListener('click', () => dialog.close());
+    dialog.addEventListener('close', () => {
+        dialog.remove();
+        if (trigger?.isConnected) trigger.focus({ preventScroll: true });
     });
 
-    for (const input of [node, parent, aliases, rename, note]) {
-        input.addEventListener('input', rememberDraft);
-    }
-
-    syncFields();
-
-    form.addEventListener('submit', event => {
+    form.addEventListener('submit', async event => {
         event.preventDefault();
-
-        const names = new Set(topicEditableNodes().map(topic => topic.name));
-        const nodeName = node.value.trim();
-
-        if (!names.has(nodeName)) {
-            status.textContent = nodeName === ''
-                ? '請先挑一個族群。'
-                : `樹上沒有「${nodeName}」這個族群，請從選單裡挑一個。`;
-            node.focus();
+        if (submit.disabled) return;
+        const name = value.value.trim();
+        const aliases = action === '改名' ? [name] : action === '別名' ? [...new Set(splitTopicList(name))] : [];
+        const conflictingName = (text, allowOwn) => {
+            const key = topicWorkbenchNameKey(text);
+            return nodes.some(node => (!allowOwn || node.id !== topic.id)
+                && [node.name, ...(node.aliases ?? [])].some(item => topicWorkbenchNameKey(item) === key))
+                || topicEdits.some(edit => edit.enabled && !isTopicEditApplied(edit)
+                    && (edit.action === '改名' || edit.action === '別名')
+                    && edit.aliases.some(item => topicWorkbenchNameKey(item) === key));
+        };
+        if (action === '新增' && (!name || conflictingName(name, false))
+            || action === '改名' && (!name || name === topic.name || conflictingName(name, true))
+            || action === '別名' && (!aliases.length || aliases.some(alias => conflictingName(alias, false)))) {
+            status.textContent = '請填寫新的族群名稱或別名，並確認它未被使用。';
+            value.focus();
             return;
         }
 
-        const parentName = parent.value.trim();
-
-        if (action.value === '移到' && parentName !== '' && !names.has(parentName)) {
-            status.textContent = `樹上沒有「${parentName}」這個族群，請從選單裡挑一個，或留白讓它變成頂層大類。`;
-            parent.focus();
-            return;
-        }
-
-        if (action.value === '移到' && parentName === nodeName) {
-            status.textContent = '不能把一個族群搬到它自己底下。';
-            parent.focus();
-            return;
-        }
-
-        const aliasList = action.value === '別名' ? splitTopicList(aliases.value) : [];
-        const newName = rename.value.trim();
-
-        if (action.value === '別名' && aliasList.length === 0) {
-            status.textContent = '請先寫一個別名。';
-            aliases.focus();
-            return;
-        }
-
-        if (action.value === '改名' && newName === '') {
-            status.textContent = '請先寫新名字。';
-            rename.focus();
-            return;
-        }
-
-        if (action.value === '改名' && newName === nodeName) {
-            status.textContent = '新名字跟原本的名字一樣，沒有要改的東西。';
-            rename.focus();
-            return;
+        const row = {
+            action,
+            node: action === '新增' ? name : topic.name,
+            parent: action === '移到' ? target?.name ?? '' : action === '新增' ? topic?.name ?? '' : '',
+            tickers: ticker ? [ticker] : [],
+            aliases,
+            note: note.value.trim()
+        };
+        if (action === '新增' && topic && !topic.pending) {
+            // 匯出會先建立節點、再套改名；使用改名前的名稱定位既有父節點。
+            for (const edit of topicEdits) {
+                if (edit.enabled && isTopicEditApplied(edit) && edit.action === '改名'
+                    && edit.aliases[0] === row.parent) row.parent = edit.node;
+            }
         }
 
         submit.disabled = true;
+        close.disabled = true;
         status.textContent = '儲存中…';
+        try {
+            await saveTopicEdit(row);
+        } catch {
+            submit.disabled = false;
+            close.disabled = false;
+            status.textContent = '儲存失敗，請確認連線後再試。';
+            return;
+        }
 
-        saveTopicEdit({
-            action: action.value,
-            node: nodeName,
-            parent: action.value === '移到' ? parentName : '',
-            tickers: [],
-            aliases: action.value === '改名' ? [newName] : aliasList,
-            note: note.value.trim()
-        })
-            .then(() => {
-                topicNodeStatus = `已存下「${nodeName}　${action.value}」，下一次更新後生效。`;
-                topicNodeDraft = { action: action.value, node: '', parent: '', aliases: '', rename: '', note: '' };
-                return refreshTopicEdits(true);
-            })
-            .catch(() => {
-                submit.disabled = false;
-                status.textContent = '存不進去，可能是資料庫連線問題，稍後再試一次。';
-            });
+        topicWorkbenchState.status = `已儲存「${row.node}」的${labels[action]}編輯，等待下次快照更新。`;
+        if (action === '新增') {
+            topicWorkbenchState.search = '';
+            topicWorkbenchState.memberSearch = '';
+            topicWorkbenchState.reveal = name;
+        }
+        await refreshTopicEdits(true);
+        dialog.close();
     });
-
-    box.append(form);
-    return box;
+    dialog.addEventListener('cancel', event => { if (close.disabled) event.preventDefault(); });
+    dialog.showModal();
+    if (value.isConnected) value.focus();
 }
+
 
 // 頓號、逗號、空白都當分隔：使用者不會記得這一格要用哪一種。
 function splitTopicList(value) {
@@ -32495,7 +31644,7 @@ function makeTopicEditState(className, text) {
 }
 
 // ── 表單二：個股對應的族群 ──
-function makeTopicMemberEditor() {
+function makeTopicMemberEditor(treeNodes) {
     const box = document.createElement('section');
     box.className = 'topic-pending';
 
@@ -32511,12 +31660,11 @@ function makeTopicMemberEditor() {
         + '從概念股名單來的分類會另外標成唯讀。';
     box.append(intro);
 
-    const treeNodes = topicEditableNodes();
     const treeNodeNames = new Set(treeNodes.map(topic => topic.name));
     const nodesByTicker = new Map();
     const conceptNodesByTicker = new Map();
 
-    for (const topic of topicActive.topics) {
+    for (const topic of [...treeNodes, ...topicActive.topics.filter(topic => topic.source !== 'tree')]) {
         const target = topic.source === 'tree' ? nodesByTicker : conceptNodesByTicker;
 
         for (const ticker of topic.directTickers ?? []) {
@@ -32530,29 +31678,7 @@ function makeTopicMemberEditor() {
         }
     }
 
-    const effectiveTopicNames = ticker => {
-        const names = new Set((nodesByTicker.get(ticker) ?? []).map(topic => topic.name));
-        const pending = topicEdits
-            .filter(edit => edit.enabled
-                && (edit.action === '加入' || edit.action === '退出')
-                && edit.tickers.includes(ticker))
-            .slice()
-            .reverse();
-
-        for (const edit of pending) {
-            if (!treeNodeNames.has(edit.node)) {
-                continue;
-            }
-
-            if (edit.action === '加入') {
-                names.add(edit.node);
-            } else {
-                names.delete(edit.node);
-            }
-        }
-
-        return names;
-    };
+    const effectiveTopicNames = ticker => new Set((nodesByTicker.get(ticker) ?? []).map(topic => topic.name));
 
     const form = document.createElement('form');
     form.className = 'topic-edit-form topic-edit-add-form';
@@ -32680,6 +31806,7 @@ function makeTopicMemberEditor() {
 
         const pending = topicEdits.filter(edit =>
             edit.enabled
+            && !isTopicEditApplied(edit)
             && (edit.action === '加入' || edit.action === '退出')
             && edit.tickers.includes(ticker));
 
@@ -32937,6 +32064,10 @@ function makeTopicEditTable(edits) {
 }
 
 function topicEditDetailText(edit) {
+    if (edit.action === '新增') {
+        return edit.parent ? `新增到「${edit.parent}」底下` : '新增頂層大類';
+    }
+
     if (edit.action === '移到') {
         return edit.parent === '' ? '拉出來當頂層大類' : `掛到「${edit.parent}」底下`;
     }

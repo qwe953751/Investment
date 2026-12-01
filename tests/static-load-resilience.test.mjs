@@ -471,7 +471,6 @@ function topicsHarness() {
         }
     };
     const context = {
-        TOPIC_EDITOR_PROTOTYPE: false,
         state: { topicTab: 'heat' },
         version: 'test-version',
         AbortController,
