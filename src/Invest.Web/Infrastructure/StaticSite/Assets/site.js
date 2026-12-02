@@ -26228,6 +26228,23 @@ function renderMarketHeatAnalysis(heat, index, marketTurnovers) {
 
     const charts = document.createElement('div');
     charts.className = 'market-heat-analysis-grid';
+    const selection = { index: Math.max(0, points.length - 1), yRatio: null };
+    const selectDate = (index, yRatio) => {
+        selection.index = points.length > 0
+            ? Math.max(0, Math.min(points.length - 1, index))
+            : 0;
+        selection.yRatio = Number.isFinite(yRatio)
+            ? Math.max(0, Math.min(1, yRatio))
+            : null;
+
+        const date = points[selection.index]?.tradingDate ?? '';
+        for (const label of charts.querySelectorAll('.market-heat-chart-selected-date')) {
+            label.textContent = date ? date.replaceAll('-', '/') : '—';
+        }
+        for (const svg of charts.querySelectorAll('.market-heat-chart-svg')) {
+            svg.updateSelection?.(selection.index, selection.yRatio);
+        }
+    };
     charts.append(
         renderMarketHeatChartCard(
             '市場熱絡分數 × 指數',
@@ -26236,7 +26253,10 @@ function renderMarketHeatAnalysis(heat, index, marketTurnovers) {
             {
                 domain: [0, 100],
                 axisFormat: value => `${Math.round(value)}%`,
-                lines: priceLines
+                lines: priceLines,
+                selection,
+                onSelection: selectDate,
+                announceDate: true
             }),
         renderMarketHeatChartCard(
             '市場量能 × 成交額',
@@ -26245,11 +26265,14 @@ function renderMarketHeatAnalysis(heat, index, marketTurnovers) {
             {
                 domain: [0, 100],
                 axisFormat: value => `${Math.round(value)}%`,
-                lines: turnoverLines
+                lines: turnoverLines,
+                selection,
+                onSelection: selectDate
             })
     );
 
     analysis.append(header, charts);
+    selectDate(selection.index, null);
     return analysis;
 }
 
@@ -26261,9 +26284,16 @@ function renderMarketHeatChartCard(titleText, subtitleText, points, options) {
     header.className = 'market-heat-chart-card-header';
     const title = document.createElement('strong');
     title.textContent = titleText;
+    const titleRow = document.createElement('div');
+    titleRow.className = 'market-heat-chart-title-row';
+    const selectedDate = document.createElement('span');
+    selectedDate.className = 'market-heat-chart-selected-date';
+    selectedDate.setAttribute('aria-live', options.announceDate ? 'polite' : 'off');
+    selectedDate.textContent = points.at(-1)?.tradingDate?.replaceAll('-', '/') ?? '—';
+    titleRow.append(title, selectedDate);
     const subtitle = document.createElement('span');
     subtitle.textContent = subtitleText;
-    header.append(title, subtitle);
+    header.append(titleRow, subtitle);
 
     const legend = document.createElement('div');
     legend.className = 'market-heat-chart-legend';
@@ -26304,6 +26334,7 @@ function refreshMarketHeatChartCard(card, points, options) {
 
     const currentSvg = card.querySelector('.market-heat-chart-svg');
     currentSvg?.replaceWith(renderMarketHeatChartSvg(points, options));
+    options.onSelection?.(options.selection.index, options.selection.yRatio);
 }
 
 function renderMarketHeatChartSvg(points, options) {
@@ -26322,10 +26353,11 @@ function renderMarketHeatChartSvg(points, options) {
     const svg = svgElement('svg', {
         class: 'market-heat-chart-svg',
         viewBox: `0 0 ${width} ${height}`,
-        role: 'img',
-        'aria-label': '市場熱絡歷史走勢圖'
+        role: 'group',
+        tabindex: '0',
+        'aria-label': '市場熱絡歷史走勢圖，使用左右方向鍵切換日期'
     });
-    svg.append(svgElement('title', {}, '市場熱絡歷史走勢圖'));
+    svg.append(svgElement('title', {}, '市場熱絡歷史走勢圖；使用左右方向鍵切換日期'));
 
     if (values.length === 0) {
         svg.append(svgElement('text', {
@@ -26371,6 +26403,23 @@ function renderMarketHeatChartSvg(points, options) {
             }, options.axisFormat(labelValue))
         );
     }
+
+    const verticalCrosshair = svgElement('line', {
+        class: 'market-heat-chart-crosshair-line',
+        x1: x(options.selection.index),
+        x2: x(options.selection.index),
+        y1: top,
+        y2: bottom,
+        visibility: 'hidden'
+    });
+    const horizontalCrosshair = svgElement('line', {
+        class: 'market-heat-chart-crosshair-line',
+        x1: left,
+        x2: right,
+        y1: (top + bottom) / 2,
+        y2: (top + bottom) / 2,
+        visibility: 'hidden'
+    });
 
     for (const line of lines) {
         let path = '';
@@ -26418,6 +26467,57 @@ function renderMarketHeatChartSvg(points, options) {
             }, date.slice(5).replace('-', '/')));
         }
     }
+
+    svg.append(verticalCrosshair, horizontalCrosshair);
+    svg.updateSelection = (index, yRatio) => {
+        if (yRatio === null || points.length === 0) {
+            verticalCrosshair.setAttribute('visibility', 'hidden');
+            horizontalCrosshair.setAttribute('visibility', 'hidden');
+            return;
+        }
+
+        const selectedIndex = Math.max(0, Math.min(points.length - 1, index));
+        const selectedX = x(selectedIndex);
+        const selectedY = top + yRatio * (bottom - top);
+        verticalCrosshair.setAttribute('x1', String(selectedX));
+        verticalCrosshair.setAttribute('x2', String(selectedX));
+        horizontalCrosshair.setAttribute('y1', String(selectedY));
+        horizontalCrosshair.setAttribute('y2', String(selectedY));
+        verticalCrosshair.setAttribute('visibility', 'visible');
+        horizontalCrosshair.setAttribute('visibility', 'visible');
+    };
+
+    const selectFromPointer = event => {
+        const bounds = svg.getBoundingClientRect();
+        if (bounds.width <= 0 || bounds.height <= 0) {
+            return;
+        }
+
+        const viewX = (event.clientX - bounds.left) / bounds.width * width;
+        const viewY = (event.clientY - bounds.top) / bounds.height * height;
+        const xRatio = Math.max(0, Math.min(1, (viewX - left) / (right - left)));
+        const yRatio = Math.max(0, Math.min(1, (viewY - top) / (bottom - top)));
+        options.onSelection?.(Math.round(xRatio * (points.length - 1)), yRatio);
+    };
+    const hitArea = svgElement('rect', {
+        class: 'market-heat-chart-hit-area',
+        x: left,
+        y: top,
+        width: right - left,
+        height: bottom - top,
+        'aria-hidden': 'true'
+    });
+    hitArea.addEventListener('pointermove', selectFromPointer);
+    hitArea.addEventListener('pointerdown', selectFromPointer);
+    svg.addEventListener('keydown', event => {
+        const delta = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0;
+        if (delta !== 0) {
+            event.preventDefault();
+            options.onSelection?.(options.selection.index + delta, 0.5);
+        }
+    });
+    svg.append(hitArea);
+    svg.updateSelection(options.selection.index, options.selection.yRatio);
 
     return svg;
 }

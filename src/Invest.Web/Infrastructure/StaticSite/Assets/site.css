@@ -4089,6 +4089,31 @@ button.market-structure-weight-cell {
     white-space: normal;
 }
 
+.market-heat-chart-title-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    min-width: 0;
+}
+
+.market-heat-chart-title-row strong {
+    min-width: 0;
+}
+
+.market-heat-chart-selected-date {
+    flex: none;
+    padding: 2px 7px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--surface-alt);
+    color: var(--text-muted);
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
 .market-heat-chart-legend {
     margin-top: 8px;
     color: var(--text-muted);
@@ -4191,6 +4216,28 @@ button.market-structure-weight-cell {
     height: auto;
     margin-top: 2px;
     overflow: visible;
+}
+
+.market-heat-chart-svg:focus-visible {
+    outline: 2px solid #7ea6e3;
+    outline-offset: 2px;
+}
+
+.market-heat-chart-svg:focus:not(:focus-visible) {
+    outline: none;
+}
+
+.market-heat-chart-crosshair-line {
+    stroke: var(--text-muted);
+    stroke-width: 1.25;
+    stroke-dasharray: 4 3;
+    opacity: .95;
+    pointer-events: none;
+}
+
+.market-heat-chart-hit-area {
+    fill: transparent;
+    cursor: crosshair;
 }
 
 .market-heat-chart-grid-line {
