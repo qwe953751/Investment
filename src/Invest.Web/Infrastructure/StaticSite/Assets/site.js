@@ -29143,6 +29143,7 @@ function renderTopicHeat(panel) {
         })), period.selectedNewsWeight, weight => {
             state.topicNewsWeight = weight;
             renderTopicPanel();
+            el(options.id)?.querySelector('.selected')?.focus({ preventScroll: true });
         });
     }
 
@@ -29356,8 +29357,11 @@ function topicBubbleElement(tag, cls='', text='') {
 function makeTopicHeatBubble(rows, period) {
     let selectedId = null;
     const card = topicBubbleElement('section', 'topic-heat-bubble-card topic-bubble-layout');
+    const heatTitle = topicCompositeColumn(period).title;
     const visible = [...rows].filter(r=>topicBubbleScore(r.fundScore)!==null && topicBubbleRate(r.breadthAdjustedPriceReactionRate)!==null)
-        .sort((a,b)=>(b.compositeScore??-1)-(a.compositeScore??-1)||topicName(a.topicId).localeCompare(topicName(b.topicId),'zh-Hant'))
+        .sort((a, b) => period.selectedNewsWeight !== undefined ? a.rank - b.rank
+            : (b.compositeScore ?? -1) - (a.compositeScore ?? -1)
+                || topicName(a.topicId).localeCompare(topicName(b.topicId), 'zh-Hant'))
         .slice(0,TOPIC_HEAT_BUBBLE_COUNT);
     if (!visible.length) {card.append(makeTopicNotice('此期間沒有可繪製資料。',false)); return card;}
     if (!visible.some(r=>r.topicId===selectedId)) selectedId=null;
@@ -29367,7 +29371,7 @@ function makeTopicHeatBubble(rows, period) {
     rankingScroll.setAttribute('aria-label', '族群排行，可上下捲動');
     const memberHost=topicBubbleElement('section','topic-bubble-members');
     memberHost.setAttribute('aria-label','選取族群的成員列表');
-    const topTitle=topicBubbleElement('h3','',`市場熱度前 ${visible.length}`);
+    const topTitle=topicBubbleElement('h3','',`${heatTitle}前 ${visible.length}`);
     const compositeButton=topicBubbleElement('button','topic-bubble-order-button');
     compositeButton.type='button';
     ranking.append(topTitle,compositeButton);
@@ -29392,13 +29396,16 @@ function makeTopicHeatBubble(rows, period) {
     compositeButton.addEventListener('click',()=>sortBy('composite'));
     function sortValue(row) {return topicBubbleSortKey==='price'?row.breadthAdjustedPriceReactionRate:topicBubbleSortKey==='fund'?row.fundScore:row.compositeScore;}
     function renderRanking() {
-        compositeButton.textContent='市場熱度'+(topicBubbleSortKey==='composite'?(topicBubbleSortDescending?' ▼':' ▲'):'');
+        compositeButton.textContent=heatTitle+(topicBubbleSortKey==='composite'?(topicBubbleSortDescending?' ▼':' ▲'):'');
         compositeButton.setAttribute('aria-pressed',String(topicBubbleSortKey==='composite'));
         for (const [key,{th,button,label}] of headerButtons) {
             button.textContent=label+(topicBubbleSortKey===key?(topicBubbleSortDescending?' ▼':' ▲'):'');
             th.setAttribute('aria-sort',topicBubbleSortKey===key?(topicBubbleSortDescending?'descending':'ascending'):'none');
         }
         const ordered=[...visible].sort((a,b)=> {
+            if (topicBubbleSortKey === 'composite' && period.selectedNewsWeight !== undefined) {
+                return topicBubbleSortDescending ? a.rank - b.rank : b.rank - a.rank;
+            }
             let difference=topicBubbleSortKey==='name'?topicName(a.topicId).localeCompare(topicName(b.topicId),'zh-Hant'):Number(sortValue(a))-Number(sortValue(b));
             if (difference===0) return topicName(a.topicId).localeCompare(topicName(b.topicId),'zh-Hant');
             return topicBubbleSortDescending?-difference:difference;

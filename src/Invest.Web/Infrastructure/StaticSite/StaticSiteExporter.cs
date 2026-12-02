@@ -47,6 +47,7 @@ public sealed class StaticSiteExporter(
     ListedCompanyClient listedCompanies,
     GoogleSheetTopicClient topics,
     MaterialEventStore materialEvents,
+    MaterialEventClient materialEventClient,
     IntradaySnapshotPublisher snapshotPublisher,
     MarketOverviewIntradaySnapshotPublisher marketOverviewIntradayPublisher,
     MarketTurnoverSnapshotPublisher marketTurnoverPublisher,
@@ -928,12 +929,11 @@ public sealed class StaticSiteExporter(
         }
 
         var active = catalog.Active;
-        var rawEvents = await LoadMaterialEventsAsync(active, baseDate, cancellationToken);
+        var newsDates = baseDate is { } end ? tradingDates.Where(day => day <= end).ToArray() : [];
+        var (rawEvents, confirmedEmptyDates) = await LoadMaterialEventsAsync(active, baseDate, newsDates, cancellationToken);
 
-        var news = active is null || baseDate is not { } newsAsOf
-            ? null
-            : TopicNewsHeatCalculator.Calculate(rawEvents, active,
-                tradingDates.Where(day => day <= newsAsOf).ToArray(), newsTickers);
+        var news = active is null ? null
+            : TopicNewsHeatCalculator.Calculate(rawEvents, active, newsDates, newsTickers, confirmedEmptyDates);
         var newsScores = news?.Topics.ToDictionary(item => item.Key, item => item.Value.Score, StringComparer.Ordinal);
 
         var periods = new List<TopicPeriodExport>();
@@ -2928,28 +2928,67 @@ public sealed class StaticSiteExporter(
     /// 讀不到就回空的，不讓整份排行榜發不出去——這跟族群分類抓失敗是同一個道理，
     /// 而且更常見：本機沒設 SUPABASE_DB_URL 就跑 export 是日常。
     /// </summary>
-    private async Task<IReadOnlyList<MaterialEvent>> LoadMaterialEventsAsync(
+    private async Task<(IReadOnlyList<MaterialEvent> Events, IReadOnlySet<DateOnly> ConfirmedEmptyDates)> LoadMaterialEventsAsync(
         TopicMapping? active,
         DateOnly? baseDate,
+        IReadOnlyList<DateOnly> tradingDates,
         CancellationToken cancellationToken)
     {
+        var confirmedEmptyDates = new HashSet<DateOnly>();
         if (active is null || baseDate is not { } today)
         {
-            return [];
+            return ([], confirmedEmptyDates);
         }
 
+        IReadOnlyList<MaterialEvent> stored;
         try
         {
-            return await materialEvents.LoadSinceAsync(
+            stored = await materialEvents.LoadSinceAsync(
                 today.AddDays(-CatalystEventBuilder.FadingDays),
                 cancellationToken);
         }
-        catch (Exception exception)
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
         {
             logger.LogWarning(exception, "讀取重大訊息失敗，催化事件與新聞熱度這次會是空的。");
-
-            return [];
+            return ([], confirmedEmptyDates);
         }
+
+        var missing = TopicNewsHeatCalculator.MissingAnnouncementDates(stored, tradingDates);
+        if (missing.Count == 0 || stored.Count == 0)
+        {
+            return (stored, confirmedEmptyDates);
+        }
+
+        var result = stored.ToList();
+        var trading = tradingDates.ToHashSet();
+        foreach (var day in missing)
+        {
+            try
+            {
+                var rows = await materialEventClient.GetDayAsync(day, cancellationToken);
+                if (rows.Any(row => row.AnnouncedOn != day) || (rows.Count == 0 && trading.Contains(day)))
+                {
+                    logger.LogWarning("新聞熱度缺日 {Day}，官方查詢未回傳該交易日的公告。", day);
+                    break;
+                }
+                if (rows.Count == 0)
+                {
+                    confirmedEmptyDates.Add(day);
+                }
+                else
+                {
+                    result.AddRange(rows);
+                }
+                logger.LogInformation("新聞熱度由公開資訊觀測站唯讀補齊 {Day}，共 {Count} 則。", day, rows.Count);
+            }
+            catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+            {
+                logger.LogWarning(exception, "新聞熱度缺日 {Day} 無法從公開資訊觀測站補齊。", day);
+                break;
+            }
+        }
+
+        return (result, confirmedEmptyDates);
     }
 
     /// <summary>

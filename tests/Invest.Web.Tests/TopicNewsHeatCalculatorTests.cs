@@ -6,7 +6,7 @@ namespace Invest.Web.Tests;
 
 public class TopicNewsHeatCalculatorTests
 {
-    private static readonly DateOnly[] Days = Enumerable.Range(1, 34).Select(day => new DateOnly(2026, 11, 1).AddDays(day))
+    private static readonly DateOnly[] Days = Enumerable.Range(4, 34).Select(day => new DateOnly(2026, 11, 1).AddDays(day))
         .Where(day => day.DayOfWeek is not (DayOfWeek.Saturday or DayOfWeek.Sunday)).Take(24).ToArray();
 
     private static readonly TopicMapping Mapping = new()
@@ -27,7 +27,8 @@ public class TopicNewsHeatCalculatorTests
 
     private static TopicNewsHeatCalculator.Result? Score(params MaterialEvent[] events)
         => TopicNewsHeatCalculator.Calculate(
-            [.. Days.Select(day => Event("0000", "原始資料有這一天", day, 18)), .. events],
+            [.. Enumerable.Range(Days[0].DayNumber, Days[^1].DayNumber - Days[0].DayNumber + 1)
+                .Select(DateOnly.FromDayNumber).Select(day => Event("0000", "原始資料有這一天", day, 18)), .. events],
             Mapping, Days, new HashSet<string> { "2330", "2303" });
 
     [Fact]
@@ -38,6 +39,26 @@ public class TopicNewsHeatCalculatorTests
         Assert.Equal(0m, result.Topics["leaf"].Score);
         Assert.Empty(result.Contributions);
         Assert.DoesNotContain("excluded", result.Topics.Keys);
+    }
+
+    [Fact]
+    public void 休市缺日需要官方確認且公告歸入下個交易日()
+    {
+        var saturday = Days.First(day => day.DayOfWeek == DayOfWeek.Friday).AddDays(1);
+        var stored = Enumerable.Range(Days[0].DayNumber, Days[^1].DayNumber - Days[0].DayNumber + 1)
+            .Select(DateOnly.FromDayNumber).Where(day => day != saturday)
+            .Select(day => Event("0000", "原始資料有這一天", day, 18)).ToArray();
+        var missing = TopicNewsHeatCalculator.MissingAnnouncementDates(stored, Days);
+        Assert.Equal(saturday, Assert.Single(missing));
+        var eligible = new HashSet<string> { "2330", "2303" };
+        Assert.Null(TopicNewsHeatCalculator.Calculate(stored, Mapping, Days, eligible));
+        Assert.NotNull(TopicNewsHeatCalculator.Calculate(stored, Mapping, Days, eligible, new HashSet<DateOnly> { saturday }));
+
+        var lastWeekend = Days[^3].AddDays(1);
+        Assert.Equal(DayOfWeek.Saturday, lastWeekend.DayOfWeek);
+        var result = Assert.IsType<TopicNewsHeatCalculator.Result>(Score(Event("2303", "公告營收", lastWeekend, 16)));
+        Assert.Equal(Days[^2], result.Contributions["2303"].EffectiveDate);
+        Assert.Equal(20m, result.Contributions["2303"].Points);
     }
 
     [Fact]

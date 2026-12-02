@@ -10,6 +10,8 @@ public static class TopicNewsHeatCalculator
     private static readonly decimal[] Decay = [1m, 0.5m, 0.25m];
     private static readonly TimeOnly MarketOpen = new(9, 0);
 
+    public static int RequiredTradingDays => BaselineDays + Decay.Length + 1;
+
     public sealed record Contribution(MaterialEvent Event, DateOnly EffectiveDate, decimal Points);
     public sealed record TopicNews(decimal Score, IReadOnlyList<string> Tickers);
     public sealed record Result(
@@ -23,19 +25,40 @@ public static class TopicNewsHeatCalculator
         _ => 0m
     };
 
+    public static IReadOnlyList<DateOnly> MissingAnnouncementDates(
+        IReadOnlyList<MaterialEvent> events,
+        IReadOnlyList<DateOnly> tradingDates,
+        IReadOnlySet<DateOnly>? confirmedEmptyDates = null)
+    {
+        if (tradingDates.Count < RequiredTradingDays)
+        {
+            return [];
+        }
+
+        var covered = events.Select(item => item.AnnouncedOn).ToHashSet();
+        if (confirmedEmptyDates is not null)
+        {
+            covered.UnionWith(confirmedEmptyDates);
+        }
+        var first = tradingDates[^RequiredTradingDays];
+        return Enumerable.Range(first.DayNumber, tradingDates[^1].DayNumber - first.DayNumber + 1)
+            .Select(DateOnly.FromDayNumber).Where(day => !covered.Contains(day)).ToArray();
+    }
+
     public static Result? Calculate(
         IReadOnlyList<MaterialEvent> events,
         TopicMapping mapping,
         IReadOnlyList<DateOnly> tradingDates,
-        IReadOnlySet<string> eligibleTickers)
+        IReadOnlySet<string> eligibleTickers,
+        IReadOnlySet<DateOnly>? confirmedEmptyDates = null)
     {
         // First day supplies the after-open announcements feeding the first decay window.
-        var days = tradingDates.TakeLast(BaselineDays + Decay.Length + 1).ToArray();
-        var coveredDates = events.Select(item => item.AnnouncedOn).ToHashSet();
-        if (days.Length < BaselineDays + Decay.Length + 1 || days.Any(day => !coveredDates.Contains(day)))
+        if (tradingDates.Count < RequiredTradingDays
+            || MissingAnnouncementDates(events, tradingDates, confirmedEmptyDates).Count > 0)
         {
             return null;
         }
+        var days = tradingDates.TakeLast(RequiredTradingDays).ToArray();
 
         var byDay = days.Select(_ => new Dictionary<string, Contribution>(StringComparer.Ordinal)).ToArray();
         foreach (var item in events
