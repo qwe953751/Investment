@@ -69,24 +69,26 @@ public sealed class TopicHeatCalculatorTests
         Assert.Equal(0.01966218m, row.BreadthAdjustedPriceReactionRate);
     }
 
-    [Fact]
-    public void 新聞熱度只填進欄位不會動到綜合熱度()
+    [Theory]
+    [InlineData(0)]
+    [InlineData(5)]
+    [InlineData(10)]
+    public void 新聞以指定權重混入市場熱度並區分零分與缺資料(int percent)
     {
-        // 使用者拍板前新聞熱度只是參考欄。這一條是那個決定的守門員：
-        // 一旦有人順手把它加進加權，全站每一個族群的熱度數字與排序都會變，
-        // 而且不會有任何錯誤訊息告訴他發生了什麼事。
-        var without = Assert.Single(TopicHeatCalculator.Calculate(Mapping, Ranking).Rows);
+        var weight = percent / 100m;
+        var market = Assert.Single(TopicHeatCalculator.Calculate(Mapping, Ranking).Rows);
+        var combined = Assert.Single(TopicHeatCalculator.Calculate(Mapping, Ranking,
+            new Dictionary<string, decimal> { ["chip"] = 99m }, weight).Rows);
+        var zero = Assert.Single(TopicHeatCalculator.Calculate(Mapping, Ranking,
+            new Dictionary<string, decimal> { ["chip"] = 0m }, weight).Rows);
 
-        var with = Assert.Single(TopicHeatCalculator
-            .Calculate(Mapping, Ranking, new Dictionary<string, decimal> { ["chip"] = 99m })
-            .Rows);
-
-        Assert.Null(without.NewsScore);
-        Assert.Equal(99m, with.NewsScore);
-        Assert.Equal(without.CompositeScore, with.CompositeScore);
-        Assert.Equal(0m, with.NewsWeight);
-        Assert.Equal(without.FundWeight, with.FundWeight);
-        Assert.Equal(without.BreadthWeight, with.BreadthWeight);
+        Assert.Null(market.NewsScore);
+        Assert.Equal(99m, combined.NewsScore);
+        Assert.Equal(weight, combined.NewsWeight);
+        Assert.Equal((1m - weight) * market.CompositeScore + weight * 99m, combined.CompositeScore);
+        Assert.Equal(1m, combined.FundWeight + combined.BreadthWeight + combined.NewsWeight, 12);
+        Assert.Equal(0m, zero.NewsScore);
+        Assert.Equal((1m - weight) * market.CompositeScore, zero.CompositeScore);
     }
 
     [Fact]

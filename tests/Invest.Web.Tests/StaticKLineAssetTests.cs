@@ -1104,7 +1104,7 @@ public sealed class StaticKLineAssetTests
         Assert.DoesNotContain("id=\"topic-members-popover\"", html, StringComparison.Ordinal);
         Assert.DoesNotContain("topic-members-backdrop", styles, StringComparison.Ordinal);
         Assert.Contains("rankChange", script, StringComparison.Ordinal);
-        Assert.Contains("textContent = '名次變化'", script, StringComparison.Ordinal);
+        Assert.Contains("'新聞影響名次' : '名次變化'", script, StringComparison.Ordinal);
         Assert.Contains("topicHeatExpandedId", script, StringComparison.Ordinal);
         Assert.Contains("topic-heat-members-row", script, StringComparison.Ordinal);
         Assert.Contains("makeTopicMemberBlock(row)", script, StringComparison.Ordinal);

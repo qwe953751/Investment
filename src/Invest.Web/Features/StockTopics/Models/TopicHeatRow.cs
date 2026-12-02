@@ -39,9 +39,7 @@ public sealed class TopicHeatRow
     public decimal? BreadthAdjustedPriceReactionRate { get; init; }
 
     /// <summary>
-    /// 新聞熱度 0～100。目前一律是 null：還沒有任何新聞來源接上來。
-    /// 這裡刻意不填 0——0 的意思是「查過了，沒有新聞」，null 的意思是「根本還沒查」，
-    /// 兩者在綜合熱度裡的處理方式完全不同。
+    /// 新聞熱度 0～100。0 代表有資料但無計分事件，null 代表無可用新聞基準或不在計分範圍。
     /// </summary>
     public decimal? NewsScore { get; init; }
 
@@ -49,8 +47,7 @@ public sealed class TopicHeatRow
     public required decimal CompositeScore { get; init; }
 
     /// <summary>
-    /// 綜合熱度實際用到的權重，缺新聞時會跟預設的 60/25/15 不一樣（見 TopicHeatCalculator）。
-    /// 寫進輸出讓畫面可以照實說明，而不是印一組騙人的固定權重。
+    /// 綜合熱度實際用到的資金權重。
     /// </summary>
     public required decimal FundWeight { get; init; }
 

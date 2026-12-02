@@ -2700,6 +2700,7 @@ const state = {
     topicPeriod: INTRADAY_TOPIC_PERIOD,
     // 熱度排行保留原本列表；泡泡圖是另一種呈現，不改變資料或排行口徑。
     topicHeatPresentation: 'list',
+    topicNewsWeight: null,
     topicSortKey: 'composite',
     topicSortDescending: true,
     topicScope: 'major',
@@ -28743,9 +28744,37 @@ function openAllTopicBranches() {
 
 const TOPIC_PERIOD_DAYS = () => (topicData?.periods ?? []).map(period => period.periodDays);
 
-const topicPeriod = () => state.topicPeriod === INTRADAY_TOPIC_PERIOD
-    ? intradayTopicPeriod
-    : (topicData?.periods ?? []).find(period => period.periodDays === state.topicPeriod) ?? null;
+const topicComparisonCache = new WeakMap();
+
+function topicPeriod() {
+    if (state.topicPeriod === INTRADAY_TOPIC_PERIOD) {
+        return intradayTopicPeriod;
+    }
+    const period = (topicData?.periods ?? []).find(item => item.periodDays === state.topicPeriod) ?? null;
+    if (!period?.rows?.[0]?.comparisons?.length) {
+        return period;
+    }
+    const weight = state.topicNewsWeight ?? topicData.defaultNewsWeight;
+    const cached = topicComparisonCache.get(period);
+    if (cached?.selectedNewsWeight === weight) {
+        return cached;
+    }
+    const comparisonPeriod = {
+        ...period,
+        selectedNewsWeight: weight,
+        rows: period.rows.map(row => {
+            const comparison = row.comparisons?.find(item => item.weight === weight);
+            return comparison ? {
+                ...row,
+                ...comparison,
+                compositeScore: comparison.score,
+                rankChange: weight === 0 ? row.rankChange : comparison.marketRankChange
+            } : row;
+        })
+    };
+    topicComparisonCache.set(period, comparisonPeriod);
+    return comparisonPeriod;
+}
 
 async function loadIntradayTopicHeat() {
     lastIntradayTopicLoadedAt = Date.now();
@@ -29057,7 +29086,7 @@ const TOPIC_HEAT_COLUMNS = [
     { key: 'composite', value: row => row.compositeScore, cell: row => ({ text: topicScoreText(row.compositeScore), cls: 'numeric topic-composite' }) },
     { key: 'fund', title: '資金熱度', hint: '族群成員的市場成交比加總，除以這一輪最熱的族群再拉到 0～100。同一檔股票掛在幾個族群，每個族群就都完整計一次：這裡看的是成交活動熱度，不是帶方向的淨金流。', value: row => row.fundScore, cell: row => ({ text: topicScoreText(row.fundScore), cls: 'numeric' }) },
     { key: 'breadth', title: '族群廣度', hint: '回答「是整個族群在動，還是只有一檔在動」。排行參與率 50%、上漲家數比 30%、資金分散度 20%，再依實際有量的檔數打折。這條公式還沒拍板，是文件裡的候選版本。', value: row => row.breadthScore, cell: row => ({ text: topicScoreText(row.breadthScore), cls: 'numeric' }) },
-    { key: 'news', title: '新聞熱度（參考）', hint: '由公開資訊觀測站的重大訊息算出來：材料性 × 新鮮度 × 時間衰減加總，再做指數飽和。同一家公司連發同一類公告會遞減，法說會五天半衰、擴產案九十天。顯示 — 是這個族群近期沒有掛得上的重大訊息。\n這一欄還沒計入綜合熱度，而且已知會偏袒大節點：成員多的族群本來就一定有人在發公告，253 檔的傳產拿到 99 分但資金熱度只有 38。要修得先有「這個節點平常發幾則」的基準線，那需要更長的歷史。', value: row => row.newsScore, cell: row => ({ text: topicScoreText(row.newsScore), cls: 'numeric topic-reference' }) },
+    { key: 'news', title: '新聞熱度', hint: '近期公司公告強度在族群自己過去 20 個交易日中的位置。單一家公司最高 49 分。採計明細見催化事件。', value: row => row.newsScore, cell: row => ({ text: topicScoreText(row.newsScore), cls: 'numeric' }) },
     { key: 'share', title: '成交比合計', hint: '族群成員的市場成交比直接加總，也就是資金熱度標準化之前的原始數字。全市場合計會超過 100%，因為一檔股票會出現在好幾個族群裡。', value: row => row.fundRawShare, cell: row => ({ text: toPercentText(row.fundRawShare), cls: 'numeric' }) },
     { key: 'members', title: '成員', hint: '這個族群涵蓋幾檔股票（含所有子節點，同一檔只算一次）。括號內是這段期間真的有成交量的檔數。', value: row => row.memberCount, cell: row => ({ text: `${row.memberCount}（${row.quotedCount}）`, cls: 'numeric' }) },
     { key: 'participation', title: '排行參與率', hint: '族群裡有多少比例的成員進到全市場成交值前 50 名。', value: row => row.participationRate, cell: row => ({ text: toPercentText(row.participationRate, 1), cls: 'numeric' }) },
@@ -29065,26 +29094,11 @@ const TOPIC_HEAT_COLUMNS = [
     { key: 'dispersion', title: '資金分散度', hint: '成交值是平均分佈還是集中在一兩檔。1 代表完全平均，0 代表全部集中在一檔。已經對成員數做過修正，五檔的族群不會天生輸給三十檔的。', value: row => row.dispersionRate, cell: row => ({ text: toPercentText(row.dispersionRate, 1), cls: 'numeric' }) }
 ];
 
-/// 新聞熱度還沒計入時，這一欄實際上只由資金與廣度兩項組成。
-/// 繼續叫它「綜合熱度」等於報一個做不到的口徑，所以照文件的建議改稱市場熱度，
-/// 等權重回到 60 / 25 / 15，名字才會變回綜合熱度。
-///
-/// 判斷依據是 newsWeight 不是 newsScore：新聞熱度已經算得出來了，但還沒計入，
-/// 看有沒有分數會誤判成「已經是綜合熱度」。
 function topicCompositeColumn(period) {
-    const hasNews = (period?.rows?.[0]?.newsWeight ?? 0) > 0;
-
+    const hasNews = period?.rows?.some(row => row.newsWeight > 0);
     return hasNews
-        ? {
-            title: '綜合熱度',
-            hint: '資金熱度 60%、族群廣度 25%、新聞熱度 15% 的加權平均。'
-        }
-        : {
-            title: '市場熱度',
-            hint: '只由資金熱度與族群廣度兩項組成（權重按比例分成約 71% 與 29%），滿分仍然是 100。'
-                + '新聞熱度那一欄已經有數字，但公式的參數還沒校正過，所以先不計入——'
-                + '這裡不叫綜合熱度就是這個意思。等它併進來之後兩個口徑的分數不能直接互相比較。'
-        };
+        ? { title: '綜合熱度', hint: '資金、廣度與新聞的加權分數。盤後可切換 0%、5%、10% 的新聞權重。' }
+        : { title: '市場熱度', hint: '資金熱度與族群廣度按 60：25 的比例合成。' };
 }
 
 function renderTopicHeat(panel) {
@@ -29111,6 +29125,25 @@ function renderTopicHeat(panel) {
     if (!period.hasSufficientData) {
         panel.append(makeTopicNotice(period.message ?? '資料不足。', true));
         return;
+    }
+
+    if (period.selectedNewsWeight !== undefined) {
+        const filter = document.createElement('div');
+        filter.className = 'filter-group';
+        const label = document.createElement('span');
+        label.className = 'filter-label';
+        label.textContent = '新聞權重';
+        const options = document.createElement('div');
+        options.id = 'topic-news-weight-options';
+        options.className = 'button-row';
+        filter.append(label, options);
+        panel.querySelector('.filter-panel').append(filter);
+        renderOptions(options.id, period.rows[0].comparisons.map(item => ({
+            key: item.weight, text: toPercentText(item.weight, 0)
+        })), period.selectedNewsWeight, weight => {
+            state.topicNewsWeight = weight;
+            renderTopicPanel();
+        });
     }
 
     panel.append(makeTopicHeatSummary(period));
@@ -29140,6 +29173,9 @@ function renderTopicHeat(panel) {
             return missing(a) ? 1 : -1;
         }
 
+        if (sortColumn.key === 'composite' && period.selectedNewsWeight !== undefined) {
+            return state.topicSortDescending ? left.rank - right.rank : right.rank - left.rank;
+        }
         if (a === b) {
             return topicName(left.topicId).localeCompare(topicName(right.topicId), 'zh-Hant');
         }
@@ -29172,10 +29208,12 @@ function renderTopicHeat(panel) {
 
     const rankChange = document.createElement('th');
     rankChange.className = 'unsortable col-rank-change';
-    rankChange.textContent = '名次變化';
+    rankChange.textContent = period.selectedNewsWeight > 0 ? '新聞影響名次' : '名次變化';
     rankChange.dataset.hint = tableHeaderHint(
         'rankChange',
-        '前一個相同長度的觀察區間名次 − 本期名次；▲ 代表名次上升，▼ 代表名次下降。盤中尚未有可比較的前一輪時顯示 —。');
+        period.selectedNewsWeight > 0
+            ? '同一盤後快照的全族群名次。0% 新聞權重名次減去目前名次，正值表示加權後上升。'
+            : '前一個相同長度的觀察區間名次減去本期名次。盤中尚未有可比較的前一輪時顯示 —。');
     headRow.append(rankChange);
 
     const name = document.createElement('th');
@@ -29899,7 +29937,7 @@ function makeTopicHeatSummary(period) {
     const row = document.createElement('div');
     row.className = 'summary-row summary-explanation-row';
 
-    const sample = period.rows[0];
+    const sample = period.rows.find(row => row.newsWeight > 0 && row.breadthWeight > 0) ?? period.rows[0];
     const items = [
         ['期間', period.period ?? '—'],
         ['有熱度的族群', `${period.rows.length} 個`],
@@ -29936,9 +29974,9 @@ function makeTopicHeatFooter(period) {
         '同一檔股票掛在幾個族群，每個族群就都完整計它一次，不做拆分。'
             + '這是刻意的：要看的是「錢往哪一段流」，把台積電切成三份會讓每一段都看起來不熱。'
             + '因此全部族群的成交比加起來會超過 100%。',
-        '新聞熱度目前沒有來源，那 15% 會按比例分回資金與廣度，滿分仍然是 100。'
-            + `所以主欄叫「${topicCompositeColumn(period).title}」而不是綜合熱度——`
-            + '缺的那一項不是 0 分，是還沒開始算。上面「實際權重」寫的就是這一輪真正用到的數字。',
+        period.isIntraday
+            ? '盤中排行使用本輪資金熱度與族群廣度。'
+            : '盤後可比較 0%、5%、10% 的新聞權重。公告或基準不足時使用市場熱度。各族群的公告明細見催化事件。',
         '資金熱度的分母是這一輪最熱的那個族群，所以 100 分代表「這一輪的第一名」，'
             + '不是絕對的滿分。這個作法還沒拍板。',
         '族群廣度用的是文件裡的候選公式（排行參與率 50%、上漲家數比 30%、資金分散度 20%，'
@@ -30461,16 +30499,73 @@ function applyPendingTopicFocus() {
  */
 const mopsEventUrl = ticker => `https://mops.twse.com.tw/mops/#/web/t05st01?companyId=${encodeURIComponent(ticker)}`;
 
+function makeTopicAnnouncementLink(ticker, subject) {
+    const link = document.createElement('a');
+    link.className = 'topic-source-link';
+    link.href = mopsEventUrl(ticker);
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.textContent = subject ?? '—';
+    link.title = '在公開資訊觀測站按公司查公告原文';
+    return link;
+}
+
+function makeTopicNewsEvidence() {
+    const topics = Object.entries(topicData.newsByTopic ?? {})
+        .sort(([leftId, left], [rightId, right]) => right.score - left.score
+            || topicName(leftId).localeCompare(topicName(rightId), 'zh-Hant'));
+    if (topics.length === 0) {
+        return makeTopicNotice('新聞熱度尚無可用的公告或交易日基準。', false);
+    }
+
+    const section = document.createElement('section');
+    section.className = 'filter-panel topic-news-evidence';
+    const label = document.createElement('label');
+    label.textContent = '新聞熱度與來源公告';
+    const select = document.createElement('select');
+    label.append(' ', select);
+    const summary = document.createElement('p');
+    summary.setAttribute('aria-live', 'polite');
+    const sources = document.createElement('ul');
+    for (const [id] of topics) {
+        const option = document.createElement('option');
+        option.value = id;
+        option.textContent = topicName(id);
+        select.append(option);
+    }
+    function showEvidence() {
+        const { score, tickers } = topicData.newsByTopic[select.value];
+        summary.textContent = `${topicData.baseDate} 盤前　${topicScoreText(score)} 分　${tickers.length} 家貢獻公司`;
+        sources.replaceChildren();
+        for (const ticker of tickers) {
+            const source = topicData.newsSources?.[ticker];
+            if (!source) {
+                continue;
+            }
+            const item = document.createElement('li');
+            const published = [source.date, source.time?.slice(0, 8)].filter(Boolean).join(' ');
+            const company = topicData.stockNames?.[ticker] ?? '';
+            item.append(
+                `${ticker} ${company} · ${published} · ${source.effectiveDate} 歸入 · ${source.points} 點　`,
+                makeTopicAnnouncementLink(ticker, source.subject));
+            sources.append(item);
+        }
+        sources.hidden = tickers.length === 0;
+    }
+    select.addEventListener('change', showEvidence);
+    section.append(label, summary, sources);
+    showEvidence();
+    return section;
+}
+
 function renderTopicEvents(panel) {
     const events = topicData.events ?? [];
 
     const intro = document.createElement('p');
     intro.className = 'topic-intro';
-    intro.textContent = '全部來自公開資訊觀測站的重大訊息，每天累積。這一頁只留兩種公告：'
-        + '有可能推動股價的，而且發公告的那一檔有被分到族群。'
-        + '更名、面額變更、資金貸與、董監改選這些例行公告佔了原始資料的四成，都篩掉了。'
-        + '事件主旨可以點，會開到觀測站對應公司的重大訊息查詢頁。';
-    panel.append(intro);
+    intro.textContent = '材料性反映公告類型的重要程度。計分點數用於族群新聞熱度，'
+        + '當期採計點數已包含交易日衰減及同公司去重。點事件主旨可開啟公開資訊觀測站的公司查詢。';
+    panel.append(intro, makeTopicNewsEvidence());
 
     if (events.length === 0) {
         panel.append(makeTopicNotice(
@@ -30490,7 +30585,8 @@ function renderTopicEvents(panel) {
         ['個股', '發布公告的公司。'],
         ['事件', '重大訊息的主旨，照公司自己寫的原文。點下去開公開資訊觀測站的歷史重大訊息，公司代號已經帶好，挑年度就能看到公告全文。'],
         ['催化類型', '由主旨判斷，不是用「符合條款」——條款是法律分類，同一款裡混著蓋新廠與買定存單。'],
-        ['材料性', '0～1，這種公告有多可能推動股價。0 分的例行公告不會出現在這一頁。'],
+        ['材料性', '0～1，依公告類型的初始重要程度。'],
+        ['計分／採計', '原始事件點數與本期實際採計點數。財報類 40 點，法說會及澄清 30 點。每家公司近三個交易日只採計一次。'],
         ['關聯族群', '發公告的那一檔被分在哪些族群。點下去跳到族群列表。'],
         ['狀態', '生效中（14 天內）、已衰減。超過 45 天就不再列出來，否則舊消息會一直撐著版面。']
     ];
@@ -30517,18 +30613,12 @@ function renderTopicEvents(panel) {
         appendTextCell(tr, `${event.ticker} ${event.stockName}`.trim(), 'topic-stock');
         const summary = document.createElement('td');
         summary.className = 'topic-summary';
-        const source = document.createElement('a');
-        source.className = 'topic-source-link';
-        source.href = mopsEventUrl(event.ticker);
-        source.target = '_blank';
-        source.rel = 'noopener noreferrer';
-        source.title = `到公開資訊觀測站查 ${event.ticker} ${event.stockName} 的重大訊息原文`;
-        source.textContent = event.summary ?? '—';
-        summary.append(source);
+        summary.append(makeTopicAnnouncementLink(event.ticker, event.summary));
         tr.append(summary);
 
         appendTextCell(tr, event.catalystType);
         appendTextCell(tr, toFixedText(Number(event.materiality), 1), 'numeric');
+        appendTextCell(tr, `${event.newsPoints ?? '—'}／${event.currentContribution ?? '—'}`, 'numeric');
 
         const topics = document.createElement('td');
         topics.className = 'topic-links-cell';

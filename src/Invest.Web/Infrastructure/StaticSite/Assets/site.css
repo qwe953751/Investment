@@ -6894,11 +6894,6 @@ body.revenue-kline-preview-active .kline-popover {
     font-weight: 700;
 }
 
-/* 新聞熱度是參考欄，還沒計入綜合熱度。調淡一點，讓它看起來就不是同一個層級的數字。 */
-.topic-heat-table td.topic-reference {
-    color: var(--text-faint);
-}
-
 .topic-heat-table tr.topic-heat-members-row:hover {
     background: transparent;
 }
@@ -6916,7 +6911,6 @@ body.revenue-kline-preview-active .kline-popover {
     border-bottom: 1px solid #dbe3ef;
 }
 
-/* 新聞熱度整欄現在都是 —，調淡一點，免得看起來像算壞了。 */
 .topic-heat-table td.topic-empty {
     color: var(--text-faint);
 }
@@ -7259,6 +7253,24 @@ body.revenue-kline-preview-active .kline-popover {
 }
 
 /* ── 催化事件與人工編輯 ── */
+
+.topic-news-evidence {
+    display: grid;
+    gap: 8px;
+}
+
+.topic-news-evidence p,
+.topic-news-evidence ul {
+    margin: 0;
+}
+
+.topic-news-evidence li + li {
+    margin-top: 6px;
+}
+
+.topic-news-evidence select {
+    max-width: 100%;
+}
 
 /* 這幾張表一列一檔、動輒好幾百列，字級比排行榜再小一號才看得完。 */
 .topic-compact-row td {

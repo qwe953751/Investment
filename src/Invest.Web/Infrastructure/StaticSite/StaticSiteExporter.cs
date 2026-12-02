@@ -409,6 +409,10 @@ public sealed class StaticSiteExporter(
             dataDirectory,
             latestRankings,
             selectableDates.Count > 0 ? selectableDates[^1] : null,
+            tradingDates,
+            dataSet.Stocks.Where(stock => stock.IsActive && stock.Kind == StockKind.CommonStock
+                    && stock.Market is Market.Twse or Market.Tpex)
+                .Select(stock => stock.Ticker).ToHashSet(StringComparer.Ordinal),
             cancellationToken);
 
         progress?.Report(topicReport);
@@ -907,6 +911,8 @@ public sealed class StaticSiteExporter(
         string dataDirectory,
         IReadOnlyDictionary<int, TradingValueRankingResult> rankings,
         DateOnly? baseDate,
+        IReadOnlyList<DateOnly> tradingDates,
+        IReadOnlySet<string> newsTickers,
         CancellationToken cancellationToken)
     {
         TopicCatalog catalog;
@@ -924,11 +930,11 @@ public sealed class StaticSiteExporter(
         var active = catalog.Active;
         var rawEvents = await LoadMaterialEventsAsync(active, baseDate, cancellationToken);
 
-        // 新聞熱度只跟「基準日之前發生了什麼」有關，跟看幾天的成交值無關，
-        // 所以五個期間共用同一份，算一次就好。
-        var newsScores = active is null || baseDate is not { } newsAsOf
-            ? new Dictionary<string, decimal>(StringComparer.Ordinal)
-            : TopicNewsHeatCalculator.Calculate(rawEvents, active, newsAsOf);
+        var news = active is null || baseDate is not { } newsAsOf
+            ? null
+            : TopicNewsHeatCalculator.Calculate(rawEvents, active,
+                tradingDates.Where(day => day <= newsAsOf).ToArray(), newsTickers);
+        var newsScores = news?.Topics.ToDictionary(item => item.Key, item => item.Value.Score, StringComparer.Ordinal);
 
         var periods = new List<TopicPeriodExport>();
 
@@ -937,6 +943,20 @@ public sealed class StaticSiteExporter(
             foreach (var (periodDays, ranking) in rankings.OrderBy(entry => entry.Key))
             {
                 var heat = TopicHeatCalculator.Calculate(active, ranking, newsScores);
+                var marketHeat = news is null ? heat : TopicHeatCalculator.Calculate(active, ranking, newsScores, 0m);
+                var marketRanks = marketHeat.Rows.Select((row, index) => (row.TopicId, Rank: index + 1))
+                    .ToDictionary(item => item.TopicId, item => item.Rank, StringComparer.Ordinal);
+                var comparisons = news is null ? null : TopicHeatCalculator.NewsWeights
+                    .SelectMany(weight =>
+                    {
+                        var result = weight == 0m ? marketHeat
+                            : weight == TopicHeatCalculator.NewsWeight ? heat
+                            : TopicHeatCalculator.Calculate(active, ranking, newsScores, weight);
+                        return result.Rows.Select((row, index) => (row.TopicId, Comparison: new TopicHeatComparison(
+                            weight, Round(row.CompositeScore, 4), Round(row.FundWeight, 4),
+                            Round(row.BreadthWeight, 4), row.NewsWeight, index + 1, marketRanks[row.TopicId] - (index + 1))));
+                    })
+                    .ToLookup(item => item.TopicId, item => item.Comparison, StringComparer.Ordinal);
 
                 // 族群名次變化沿用個股排行的口徑：前一個相同長度的觀察區間名次 − 本期名次。
                 // 熱度結果只保留本期，所以這裡用同一個基準日再查一次前期，避免前端拿不同
@@ -952,12 +972,13 @@ public sealed class StaticSiteExporter(
                     heat.HasSufficientData,
                     heat.Message,
                     RankingFormatter.ToPeriodText(heat.PeriodStart, heat.PeriodEnd),
-                    [.. heat.Rows.Select((row, index) => ToExport(
+                    [.. heat.Rows.Select(row => ToExport(
                         row,
                         previousRanks is not null
                             && previousRanks.TryGetValue(row.TopicId, out var previousRank)
-                                ? previousRank - (index + 1)
-                                : null))]));
+                                ? previousRank - marketRanks[row.TopicId]
+                                : null,
+                        comparisons?[row.TopicId].ToArray()))]));
             }
         }
 
@@ -1015,7 +1036,7 @@ public sealed class StaticSiteExporter(
             "催化事件：讀到 {Raw} 則重大訊息，篩出 {Built} 則掛在族群上的事件，{Topics} 個族群有新聞熱度。",
             rawEvents.Count,
             catalystEvents.Count,
-            newsScores.Count);
+            newsScores?.Count ?? 0);
 
         await WriteJsonAsync(
             Path.Combine(dataDirectory, "topics.json"),
@@ -1053,10 +1074,18 @@ public sealed class StaticSiteExporter(
                     item.Subject,
                     item.CatalystType,
                     item.Materiality,
+                    newsTickers.Contains(item.Ticker) ? TopicNewsHeatCalculator.EventPoints(item.CatalystType) : null,
+                    news?.Contributions.GetValueOrDefault(item.Ticker) is { } contribution
+                        && contribution.Event.AnnouncedOn == item.Date && contribution.Event.Subject == item.Subject
+                            ? contribution.Points : null,
                     item.TopicNames,
                     [.. item.TopicNames.Select(name => topicIdByName.GetValueOrDefault(name))],
                     item.Status))],
-                periods),
+                periods,
+                news?.Topics,
+                news?.Contributions.ToDictionary(item => item.Key, item => new TopicNewsSourceExport(
+                    item.Value.Event.AnnouncedOn, item.Value.Event.AnnouncedTime,
+                    item.Value.EffectiveDate, item.Value.Event.Subject, item.Value.Points), StringComparer.Ordinal)),
             cancellationToken);
 
         // 排行榜的族群欄只用得到大題材／當前題材這一小塊，但 topics.json 連五個期間的
@@ -1210,7 +1239,8 @@ public sealed class StaticSiteExporter(
         topic.DirectTickers,
         topic.Paths);
 
-    private static TopicHeatExport ToExport(TopicHeatRow row, int? rankChange = null) => new(
+    private static TopicHeatExport ToExport(
+        TopicHeatRow row, int? rankChange = null, TopicHeatComparison[]? comparisons = null) => new(
         row.TopicId,
         rankChange,
         RoundSignificant(row.FundRawShare),
@@ -1237,7 +1267,8 @@ public sealed class StaticSiteExporter(
             member.Market.Length == 0 ? null : member.Market,
             member.MarketShare is null ? null : RoundSignificant(member.MarketShare.Value),
             Round(member.PriceChangeRate, 8),
-            member.Rank))]);
+            member.Rank))],
+        comparisons);
 
     private static decimal Round(decimal value, int digits) => Math.Round(value, digits);
 
@@ -2947,7 +2978,9 @@ public sealed class StaticSiteExporter(
         string StaleCheckedOn,
         IReadOnlyList<TopicProvisionalExport> ProvisionalMembers,
         IReadOnlyList<TopicEventExport> Events,
-        IReadOnlyList<TopicPeriodExport> Periods);
+        IReadOnlyList<TopicPeriodExport> Periods,
+        IReadOnlyDictionary<string, TopicNewsHeatCalculator.TopicNews>? NewsByTopic,
+        IReadOnlyDictionary<string, TopicNewsSourceExport>? NewsSources);
 
     private sealed record RevenueAnnouncementsExport(
         int SchemaVersion,
@@ -3033,10 +3066,9 @@ public sealed class StaticSiteExporter(
         string? CurrentTopicName,
         int TopicCount);
 
-    /// <summary>
-    /// 催化事件。目前全部是 TopicSampleData 的示範資料，熱度一行都不讀它，
-    /// 前端必須把「示範」兩個字標在畫面上。
-    /// </summary>
+    private sealed record TopicNewsSourceExport(
+        DateOnly Date, TimeOnly? Time, DateOnly EffectiveDate, string Subject, decimal Points);
+
     private sealed record TopicEventExport(
         string Date,
         string Ticker,
@@ -3044,6 +3076,8 @@ public sealed class StaticSiteExporter(
         string Summary,
         string CatalystType,
         double Materiality,
+        decimal? NewsPoints,
+        decimal? CurrentContribution,
         IReadOnlyList<string> TopicNames,
         IReadOnlyList<string?> TopicIds,
         string Status);
@@ -3059,13 +3093,10 @@ public sealed class StaticSiteExporter(
         string Period,
         IReadOnlyList<TopicHeatExport> Rows);
 
-    /// <summary>
-    /// 一個族群在這個期間的熱度。
-    ///
-    /// 三個 Weight 是「這一列實際用到的權重」而不是常數：新聞熱度目前沒有資料來源，
-    /// 那 15% 會按比例分回資金與廣度，前端要照這裡的數字說明它是怎麼算的，
-    /// 不然使用者看到 60/25/15 卻加不出畫面上的綜合熱度。
-    /// </summary>
+    private sealed record TopicHeatComparison(
+        decimal Weight, decimal Score, decimal FundWeight, decimal BreadthWeight, decimal NewsWeight,
+        int Rank, int MarketRankChange);
+
     private sealed record TopicHeatExport(
         string TopicId,
         int? RankChange,
@@ -3087,7 +3118,8 @@ public sealed class StaticSiteExporter(
         decimal? RisingRate,
         decimal? DispersionRate,
         decimal? SingleStockPenalty,
-        IReadOnlyList<TopicMemberExport> Members);
+        IReadOnlyList<TopicMemberExport> Members,
+        TopicHeatComparison[]? Comparisons);
 
     /// <summary>
     /// 族群展開後的成員個股。MarketShare 與 Rank 是 null 代表這一檔在這個期間沒有成交資料

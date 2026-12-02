@@ -45,7 +45,7 @@ public static partial class CatalystClassifier
 
         Rule("法說會", 0.5,
             "法人說明會", "法說會", "法人座談會", "業績發表", "產業論壇", "投資論壇", "高峰會",
-            "高峰論壇", "企業日", "CorporateDay", "Conference", "Forum", "Summit"),
+            "高峰論壇", "企業日", "CorporateDay", "Conference", "Forum", "Summit", "Road-?show"),
 
         Rule("澄清", 0.9, "澄清", "媒體報導", "新聞報導", "報章"),
 
@@ -79,16 +79,39 @@ public static partial class CatalystClassifier
     [GeneratedRegex(@"\s+")]
     private static partial Regex WhitespacePattern { get; }
 
+    [GeneratedRegex("(?<![A-Za-z])NDR(?![A-Za-z])", RegexOptions.IgnoreCase)]
+    private static partial Regex RoadshowAbbreviation();
+
+    [GeneratedRegex("注意交易資訊|公[布佈]注意交易|達公[布佈]注意|投資人區別[瞭了]解")]
+    private static partial Regex TradingNotice();
+
+    [GeneratedRegex("董事會召開[日之]|召開董事會[日之]|董事會開會日期|預[計定].{0,16}(召開|提報|董事會)|董事會召集日期")]
+    private static partial Regex FinancialMeetingNotice();
+
     public static Catalyst Classify(string subject)
     {
         var text = ForMatching(subject);
+        if (TradingNotice().IsMatch(text))
+        {
+            return new Catalyst("交易警示", 0.3);
+        }
 
         foreach (var (type, materiality, pattern) in Rules)
         {
             if (pattern.IsMatch(text))
             {
+                if (type == "財報" && FinancialMeetingNotice().IsMatch(text))
+                {
+                    return new Catalyst("財報董事會預告", materiality);
+                }
+
                 return new Catalyst(type, materiality);
             }
+        }
+
+        if (RoadshowAbbreviation().IsMatch(subject.Normalize(NormalizationForm.FormKC)))
+        {
+            return new Catalyst("法說會", 0.5);
         }
 
         return new Catalyst(Routine, 0.0);

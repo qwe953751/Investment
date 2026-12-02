@@ -69,6 +69,11 @@ public class CatalystClassifierTests
     [InlineData("公告本公司得標台電第三期標案", "訂單/合作")]
     [InlineData("本公司接獲臺灣新北地方法院支付命令", "訴訟/裁罰")]
     [InlineData("公告本公司新藥CBL-514二期臨床試驗結果", "新藥/認證")]
+    [InlineData("公告本公司將參加國泰證舉辦之「Non-Deal Roadshow」", "法說會")]
+    [InlineData("本公司受邀參加IR Trust舉辦之新加坡ＮＤＲ行程", "法說會")]
+    [InlineData("公告本公司股票達公布注意交易資訊標準及有價證券相關財務資訊", "交易警示")]
+    [InlineData("公告本公司115年第三季合併財務報告董事會召開日期", "財報董事會預告")]
+    [InlineData("公告本公司 ANDROID 軟體更新", CatalystClassifier.Routine)]
     public void 各類催化事件(string subject, string expected)
         => Assert.Equal(expected, TypeOf(subject));
 
