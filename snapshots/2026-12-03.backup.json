@@ -1,26 +1,26 @@
 {
   "schemaVersion": 2,
-  "date": "2026-11-26",
-  "createdAt": "2026-11-26T10:47:56.309114+00:00",
+  "date": "2026-12-03",
+  "createdAt": "2026-12-03T10:39:40.604972+00:00",
   "publicRows": {
-    "asset_account_value_snapshots": 353,
+    "asset_account_value_snapshots": 383,
     "asset_accounts": 5,
     "asset_annual_snapshots": 3,
     "asset_cash_flows": 9,
-    "asset_holdings": 38,
-    "asset_operation_rows": 22,
+    "asset_holdings": 47,
+    "asset_operation_rows": 29,
     "asset_operation_settings": 1,
     "asset_owners": 2,
-    "asset_value_snapshots": 150,
-    "exchange_rates": 60,
-    "heartbeat": 110,
-    "intraday_curve": 6947,
-    "market_flags": 55,
+    "asset_value_snapshots": 162,
+    "exchange_rates": 65,
+    "heartbeat": 119,
+    "intraday_curve": 7308,
+    "market_flags": 34,
     "notes": 72,
     "podcast_sources": 6,
     "schema_migrations": 78,
-    "securities": 2802,
-    "site_alerts": 116,
+    "securities": 2807,
+    "site_alerts": 117,
     "topic_edits": 6,
     "topic_source": 2,
     "us_watchlist": 25
@@ -28,26 +28,26 @@
   "protectedRows": {
     "access_share_links": 8,
     "asset_operation_group_columns": 48,
-    "asset_operation_snapshots": 91,
-    "asset_operation_sync_operations": 66,
+    "asset_operation_snapshots": 99,
+    "asset_operation_sync_operations": 75,
     "asset_operation_sync_state": 1,
-    "ocr_evaluations": 40,
-    "ocr_jobs": 338,
+    "ocr_evaluations": 41,
+    "ocr_jobs": 354,
     "ocr_user_routing": 2,
     "ocr_workers": 2,
     "asset_performance_valuations": 0
   },
   "files": {
-    "2026-11-26.backup.cms": {
-      "sha256": "52db489cb3b409650bc5017d643758dc37e083d746bbcdd307214d8ad7f189d5",
-      "bytes": 500510
+    "2026-12-03.backup.cms": {
+      "sha256": "1de84ba40c9b46a81a59d6997dd04dbfb67d94f2e4095c76ba95a5e69bc11d42",
+      "bytes": 522832
     }
   },
   "materialEvents": {
-    "file": "2026-11-26.json.gz.cms",
-    "sha256": "9e96bde1eb4e329d73deadbe480bc5ac36182e88640a3a5593703b955b9dda0d",
-    "chainFiles": 15,
-    "rows": 16809
+    "file": "2026-12-03.json.gz.cms",
+    "sha256": "a6faedcbd07059f1ef7ad6a9f74000a6fc9bf099279a6e324ed2431c8a4d4d44",
+    "chainFiles": 20,
+    "rows": 17823
   },
   "omitted": [
     "daily_quotes",
