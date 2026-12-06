@@ -61,6 +61,24 @@
 - 不可手動修改 `gh-pages` 的歷史快照；應使用專案既有發佈流程。
 - 進行 branch 切換、merge、rebase、reset、commit 或 push 前，先確認工作區狀態與使用者授權。
 - 不使用破壞性 Git 指令覆蓋使用者未確認的工作。
+- **修改一律在獨立 worktree 做（2026-12-06 使用者定案）**：只要會改檔案（程式碼、文件、設定），開工前先看自己在哪裡，
+  **不必判斷有沒有其他 session 或裝置**。開 worktree 不需要另外詢問。
+  - `git rev-parse --path-format=absolute --git-dir` 與 `git rev-parse --path-format=absolute --git-common-dir` 的結果不同＝已經在 worktree 裡（Claude／Codex App 開的，或使用者指定的），直接在裡面做。
+    一定要帶 `--path-format=absolute`：在主資料夾的子目錄執行時，不帶的話一個回絕對路徑、一個回 `../.git`，會誤判成已在 worktree（2026-12-06 實測）。
+  - 結果相同＝在 repo 主資料夾：自動開一個新的 worktree，之後的修改、測試、commit、push 全部在那裡做；**主資料夾不改檔、不 commit**，只在收尾時 fast-forward：
+
+    ```powershell
+    git fetch origin main
+    git worktree add -b <claude或codex>/<工作名稱> ../Invest-worktrees/<工作名稱> origin/main
+    ```
+
+  - 新 worktree 沒有 `bin/`、`obj/`：第一次跑 .NET 測試前先 `dotnet restore Invest.sln`，否則 `--no-restore` 會失敗。
+  - 新 worktree 沒有 `data/`（不進版控）。要在本機 export／預覽而需要行情快取時，在 worktree 根目錄執行
+    `git fetch origin data` 與 `git worktree add --detach data origin/data`。**不要用符號連結**：`.gitignore` 的 `data/` 只忽略資料夾，
+    名為 `data` 的連結會被 `git add -A` 加進 commit（2026-12-06 實測）。
+  - 只讀的工作（查資料、讀文件、跑唯讀指令）不用開 worktree。
+  - 不用 `git stash`：stash 清單是整個 repo 共用的（2026-11-29 主資料夾已累積 5 筆，含別的 Agent 的半成品），容易拿到或蓋到別人的工作。
+  - 推送與收尾見下方〈推送 `main` 前的固定檢查〉。
 - **每次 commit 前，先判斷這次改動是否需要同步更新 `Doc/完成進度.md`、
   `Doc/版本紀錄.md` 或 `Doc/TODO.md`**（新功能上線、狀態改變、待辦項目定案或解決都算）。
   這三份文件是別人換裝置接手時唯一會讀的「目前狀態」，commit 訊息本身不算數；
@@ -98,7 +116,7 @@
 
 #### 2. 推送 `main` 前的固定檢查
 
-PowerShell 在 repo 根目錄執行：
+PowerShell 在**自己的 worktree** 根目錄執行（見〈Git 與發佈〉的「修改一律在獨立 worktree 做」）：
 
 ```powershell
 git status --short --branch
@@ -116,15 +134,26 @@ node --test tests/*.test.mjs
 python -m unittest discover -s tests -p 'test_*.py'
 ```
 
-確認測試通過、沒有未預期的檔案後，才在使用者已授權的前提下執行：
+確認測試通過、沒有未預期的檔案後，才在使用者已授權的前提下，於自己的 worktree 執行：
 
 ```powershell
-git add -A
+git add -A                     # 自己的 worktree 裡只有這次的修改，所以可以用 -A
 git diff --cached --check
 git diff --cached --stat
 git diff --cached --name-only
 git commit -m "描述這次修改"
-git push origin main
+git fetch origin main
+git log --oneline HEAD..origin/main   # 有輸出＝別人已經推了新 commit：先 git rebase origin/main，再重跑上面全部測試
+git push origin HEAD:main
+```
+
+push 成功後收尾（`<主資料夾>` 是 repo 主資料夾的路徑；`git worktree remove` 要在主資料夾執行，不能在要刪的 worktree 裡）：
+
+```powershell
+git -C <主資料夾> status --short           # 必須是空的；不是空的就不動主資料夾，回報給使用者
+git -C <主資料夾> merge --ff-only origin/main
+git -C <主資料夾> worktree remove ../Invest-worktrees/<工作名稱>   # 有 data 子 worktree 時先移除它
+git -C <主資料夾> branch -d <claude或codex>/<工作名稱>
 ```
 
 推送前若發現 `.git` 權限錯誤，先修正目前使用者對 repo `.git` 的寫入權限，再重試原指令；不要刪除不確定來源的 `index.lock`，也不要用 `reset --hard` 覆蓋工作內容。
@@ -132,9 +161,12 @@ git push origin main
 **改動 `src/Invest.Web/Features/Assets/Ocr/**` 或 `src/Invest.Web/Infrastructure/Ai/Cli/**` 時，push 完還沒結束。** OCR Worker 是常駐在各台機器上的自包含 EXE／LaunchAgent，**不會**跟著網站發布更新；不重新 build 就會出現「repo 已修好、正式環境還在跑舊版」。2026-09-11（筆記 #61）讓舊的 2 秒輪詢版跑了兩天半，燒掉整期 88% 的 Supabase Edge Function 額度；2026-10-13 公司 Windows 沒重建，三欄股數修正對使用者無效。所以：
 
 0. **先升版**：把 C# `OcrWorkerVersion.Current` 與 `site.js` 的 `ASSET_AI_OCR_WORKER_VERSION` 一起 +1。`OcrWorkerVersionTests` 用程式指紋擋下「改了 OCR 程式沒升版」，失敗訊息會給新的指紋。網站發布後，交給尚未重建之 Worker 的上傳會在畫面上顯示黃色警告——這是提醒，不是可以略過的理由。
-1. 公司 Windows：先 `Disable-ScheduledTask`＋`Stop-ScheduledTask`（EXE 執行中會被鎖住無法覆寫；排程每 2 分鐘會補啟動），再 `scripts\publish-ocr-worker-windows.ps1`，最後 `Enable-ScheduledTask`＋`Start-ScheduledTask`。
-2. 家裡 Mac：以 `scripts/install-ocr-worker-launchagent-macos.sh` 重新發布並重載 LaunchAgent（同一個資料夾有別的 session 在改檔時，從乾淨的 git worktree 執行這支腳本，免得把半成品編進 Worker）。
-3. **用啟動訊息核對版本**，不要只看「排程 Running」——啟動訊息要含「AI OCR v{目前版本}」與「在線詢問：指名回應」（Mac 另有「Worker 發布版本：{commit}」）；沒有「AI OCR v」字樣的就是 2026-10-13 之前的舊版。
+1. **重建一律在主資料夾執行**：push 後先照上面的收尾，讓主資料夾 fast-forward 到剛推的 commit（主資料夾有未提交的檔案就停下回報，不要重建）。
+   原因：Windows 排程指向主資料夾的 `scripts\run-ocr-worker-windows.ps1` 與 `publish\ocr-worker-win-x64`；在 worktree 裡跑 `publish-ocr-worker-windows.ps1`
+   會把新 EXE 放進 worktree，排程照跑舊版，worktree 刪掉後新 EXE 也跟著消失。
+2. 公司 Windows：先 `Disable-ScheduledTask`＋`Stop-ScheduledTask`（EXE 執行中會被鎖住無法覆寫；排程每 2 分鐘會補啟動），再 `scripts\publish-ocr-worker-windows.ps1`，最後 `Enable-ScheduledTask`＋`Start-ScheduledTask`。
+3. 家裡 Mac：以 `scripts/install-ocr-worker-launchagent-macos.sh` 重新發布並重載 LaunchAgent。它發布到固定的 `~/Library/Application Support/Invest/ocr-worker`，`PUBLISHED_COMMIT` 會記下主資料夾當時的 commit。
+4. **用啟動訊息核對版本**，不要只看「排程 Running」——啟動訊息要含「AI OCR v{目前版本}」與「在線詢問：指名回應」（Mac 另有「Worker 發布版本：{commit}」）；沒有「AI OCR v」字樣的就是 2026-10-13 之前的舊版。
 
 #### 3. 觸發網站發布
 
