@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { evaluate, stepRuns } from './helpers/workflow-expression.mjs';
-import { jobBlock, readWorkflow, stepBlock, stepBlocks, stepHeader, stepId, stepIf, stepRun } from './helpers/workflow-steps.mjs';
+import { readWorkflow } from './helpers/invest-workflows.mjs';
+import { jobBlock, stepBlock, stepBlocks, stepHeader, stepId, stepIf, stepName, stepRun, stepUses } from './helpers/workflow-steps.mjs';
 
 // 發布門檻：測試失敗時，網站與盤中 CDN 都不能被更新。
 //
@@ -158,7 +159,7 @@ test('結構：測試步驟的 id、指令與位置', () => {
     assert.equal(stepIf(node), '!cancelled()');
     assert.match(stepHeader(node), /id: node_tests/);
 
-    const names = stepBlocks(job).map(step => /(?:- |^ {8})name: (.*)$/m.exec(step)?.[1] ?? /uses: (.*)$/m.exec(step)?.[1]);
+    const names = stepBlocks(job).map(step => stepName(step) ?? stepUses(step));
     const index = name => {
         const found = names.indexOf(name);
         assert.ok(found >= 0, `找不到 ${name}`);

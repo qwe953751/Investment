@@ -7,8 +7,9 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-    jobBlock, protectedTables, readWorkflow, stepBlock, stepBlocks, stepHeader, stepId, stepIf, stepRun
+    jobBlock, stepBlock, stepBlocks, stepHeader, stepId, stepIf, stepName, stepRun
 } from './helpers/workflow-steps.mjs';
+import { protectedTables, readWorkflow } from './helpers/invest-workflows.mjs';
 
 // daily-snapshot.yml 的 backup job 有四段 shell 寫在 YAML 裡，平常沒有任何東西會真的執行它們：
 //   1. 判斷本收盤週期是否已有有效備份（略過重複的 pg_dump／commit）
@@ -304,7 +305,7 @@ test('接線：略過時不安裝工具、不 pg_dump、不 commit；沒略過�
 });
 
 test('接線：判斷步驟在備份工具與 pg_dump 之前，而且備份程式自己的測試排在判斷之前', () => {
-    const names = stepBlocks(job).map(step => /(?:- |^ {8})name: (.*)$/m.exec(step)?.[1]);
+    const names = stepBlocks(job).map(stepName);
     const index = name => {
         const found = names.indexOf(name);
         assert.ok(found >= 0, name);

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
-import { jobBlock, readWorkflow, stepBlock, stepRun } from './helpers/workflow-steps.mjs';
+import { readWorkflow } from './helpers/invest-workflows.mjs';
+import { jobBlock, stepBlock, stepRun } from './helpers/workflow-steps.mjs';
 
 const workflow = await readWorkflow('backfill-periods.yml');
 const dispatch = stepRun(stepBlock(jobBlock(workflow, 'backfill'), '派送下一批或發布已保存資料'));
