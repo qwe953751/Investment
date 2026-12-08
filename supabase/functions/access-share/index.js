@@ -1,3 +1,5 @@
+import { siteSessionIsCurrent } from '../_shared/site-session.js';
+
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL') ?? '';
 const SERVICE_ROLE_KEY = Deno.env.get('INVEST_SERVICE_ROLE_KEY') ?? Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
 const ALLOWED_ORIGINS = new Set([
@@ -265,6 +267,9 @@ Deno.serve(async request => {
         const user = await authenticate(request);
         if (!user) {
             return json(request, 401, { error: 'unauthorized' });
+        }
+        if (!await siteSessionIsCurrent(SUPABASE_URL, SERVICE_ROLE_KEY, request.headers.get('authorization'))) {
+            return json(request, 401, { error: 'site_permission_version_changed' });
         }
         if (action === 'create') return await handleCreate(request, user, body);
         if (action === 'revoke') return await handleRevoke(request, user, body);

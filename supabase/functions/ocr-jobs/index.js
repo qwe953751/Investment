@@ -1,3 +1,5 @@
+import { siteSessionIsCurrent } from '../_shared/site-session.js';
+
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL') ?? '';
 const SERVICE_ROLE_KEY = Deno.env.get('INVEST_SERVICE_ROLE_KEY') ?? Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
 const OCR_BUCKET = 'ocr-private';
@@ -1532,6 +1534,9 @@ Deno.serve(async request => {
             return json(request, 403, { error: 'forbidden' });
         }
 
+        if (adminAction && !await siteSessionIsCurrent(SUPABASE_URL, SERVICE_ROLE_KEY, request.headers.get('authorization'))) {
+            return json(request, 401, { error: 'site_permission_version_changed' });
+        }
         if (action === 'readiness') return await handleReadiness(request, user);
         if (action === 'submit') return await handleSubmit(request, user);
         if (action === 'status') return await handleStatus(request, user, new URL(request.url).searchParams.get('jobId') ?? '');

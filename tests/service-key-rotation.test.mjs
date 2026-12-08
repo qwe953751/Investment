@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import vm from 'node:vm';
+import { edgeVmSource } from './helpers/edge-vm.mjs';
 import { webcrypto } from 'node:crypto';
 
 async function load(name, values = {}) {
@@ -14,7 +15,7 @@ async function load(name, values = {}) {
         console: { error() {}, log() {} },
         fetch: async () => { throw new Error('Unexpected network request'); }
     });
-    vm.runInContext(source, sandbox);
+    vm.runInContext(edgeVmSource(source), sandbox);
     return { sandbox, handler };
 }
 

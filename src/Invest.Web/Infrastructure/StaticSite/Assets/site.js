@@ -1923,10 +1923,12 @@ async function loadDevicePresence(force = false) {
     renderDevicePresencePanel();
 
     try {
-        const response = await fetch(`${endpoint}?action=list`, {
-            headers: devicePresenceHeaders(),
+        const request = () => fetch(`${endpoint}?action=list`, {
+            headers: { ...devicePresenceHeaders(), Authorization: `Bearer ${authAccessToken}` },
             cache: 'no-store'
         });
+        let response = await request();
+        if (response.status === 401 && await refreshAuthAccessToken()) response = await request();
 
         if (!response.ok) {
             throw new Error(String(response.status));
@@ -3488,6 +3490,7 @@ function activateLoginAccount(account, session) {
         resetAssetSelectionForLogin();
     }
 
+    authAccessToken = session.access_token ?? null;
     saveAuthSession(session, account);
     applyEffectiveAccess();
 }
@@ -3593,14 +3596,37 @@ function isTransientAuthError(error) {
         || status >= 500;
 }
 
+let authRefreshPromise = null;
+let authRetryPending = false;
+let authRetryTimer = null;
+let authNotice = '';
+let accessBarReady = false;
+
+function showAuthNotice(message) {
+    authNotice = message;
+    const label = el('access-bar-error');
+    if (label) {
+        label.textContent = message;
+        label.hidden = message === '';
+    }
+}
+
+function readAuthSession() {
+    try {
+        return JSON.parse(localStorage.getItem(AUTH_STORAGE_KEY));
+    } catch {
+        return null;
+    }
+}
+
 function saveAuthSession(session, account) {
-    authAccessToken = session.access_token ?? null;
     try {
         localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify({
             refreshToken: session.refresh_token,
             email: account.email
         }));
     } catch {
+        showAuthNotice('此瀏覽器無法保存登入，重開網站時需再次登入。');
     }
 }
 
@@ -3608,10 +3634,53 @@ function clearAuthSession() {
     authAccessToken = null;
     loginTier = null;
     loginAccount = null;
+    authRetryPending = false;
     try {
         localStorage.removeItem(AUTH_STORAGE_KEY);
     } catch {
     }
+}
+
+function expireAuthSession(message) {
+    const hadAccess = loginAccount !== null;
+    clearAuthSession();
+    applyEffectiveAccess();
+    showAuthNotice(message);
+    if (hadAccess && accessBarReady) afterAccessChange();
+}
+
+async function checkSiteSession(accessToken) {
+    if (supabase === null || !accessToken) return 'retry';
+    try {
+        const current = await fetchJsonWithRetry(
+            `${supabase.url}/rest/v1/rpc/site_session_is_current`,
+            {
+                method: 'POST',
+                headers: {
+                    apikey: supabase.anonKey,
+                    Authorization: `Bearer ${accessToken}`,
+                    'Content-Type': 'application/json'
+                },
+                body: '{}'
+            },
+            { timeoutMs: 8_000, retryDelays: [] });
+        return current === true ? 'current' : 'expired';
+    } catch (error) {
+        if (error?.status === 409) return 'expired';
+        return error?.status === 401 ? 'refresh' : 'retry';
+    }
+}
+
+async function acceptSignIn(account, session) {
+    if (await checkSiteSession(session.access_token) !== 'current') {
+        showAuthNotice('暫時無法確認登入權限，請稍後再試。');
+        return false;
+    }
+
+    showAuthNotice('');
+    authRetryPending = false;
+    activateLoginAccount(account, session);
+    return true;
 }
 
 async function loginWithPassword(password) {
@@ -3619,12 +3688,9 @@ async function loginWithPassword(password) {
         const result = await authRequest('password', { email: account.email, password });
 
         if (result.session !== null) {
-            activateLoginAccount(account, result.session);
-            return true;
+            return acceptSignIn(account, result.session);
         }
 
-        // 400／401 代表這個固定帳號的密碼不符，才繼續試下一組；
-        // 斷線、逾時、429 或 5xx 再試其他帳號沒有意義，只會把一次故障放大。
         if (isTransientAuthError(result.error)) {
             return false;
         }
@@ -3634,86 +3700,101 @@ async function loginWithPassword(password) {
 }
 
 function logout() {
-    loginTier = null;
     resetAssetSelectionForLogin();
     clearAuthSession();
     applyEffectiveAccess();
 }
 
-// 同裝置登入過就自動恢復，靠 refresh token 換一組新的 session，不用再輸入密碼。
 async function restoreSession() {
-    if (PODCAST_NOTES_LOCAL_PREVIEW) {
-        return;
-    }
-
-    let stored;
-
-    try {
-        stored = JSON.parse(localStorage.getItem(AUTH_STORAGE_KEY));
-    } catch {
-        return;
-    }
-
-    if (stored === null || typeof stored !== 'object' || !stored.refreshToken) {
-        return;
-    }
-
-    const result = await authRequest('refresh_token', { refresh_token: stored.refreshToken });
-
-    if (result.session === null) {
-        clearAuthSession();
-        return;
-    }
-
-    const account = accessTierAccountForEmail(result.session.user?.email);
-
-    if (account === null) {
-        clearAuthSession();
-        return;
-    }
-
-    activateLoginAccount(account, result.session);
+    if (!PODCAST_NOTES_LOCAL_PREVIEW) await refreshAuthSession();
 }
 
-// ok：換票成功。transient：失敗只是暫時連不上（斷線、逾時、429、5xx），登入狀態與 refresh token 都保留，稍後可再試；
-// 兩者都是 false 代表 Auth 明確拒絕（400／401…）或本機沒有 refresh token，Auth 拒絕時已清掉登入狀態。
-// 手機剛從背景回來時網路常常還沒好，這時換票失敗不能把人登出（2026-10-25）。
-async function refreshAuthSession() {
-    let stored;
-
-    try {
-        stored = JSON.parse(localStorage.getItem(AUTH_STORAGE_KEY));
-    } catch {
-        return { ok: false, transient: false };
+function retryAuthSession() {
+    authRetryPending = true;
+    if (!loginAccount) showAuthNotice('正在恢復登入，連線恢復後會自動重試。');
+    if (authRetryTimer === null && !document.hidden) {
+        authRetryTimer = setTimeout(() => {
+            authRetryTimer = null;
+            if (authRetryPending && !document.hidden) void restoreSession();
+        }, 5_000);
     }
+    return { ok: false, transient: true };
+}
 
+// 讀取、換發與保存使用同一把跨分頁鎖。晚到的回應不能覆蓋期間登入的新帳號。
+async function refreshStoredAuthSession() {
+    const stored = readAuthSession();
     if (!stored?.refreshToken) {
+        authRetryPending = false;
         return { ok: false, transient: false };
     }
 
     const result = await authRequest('refresh_token', { refresh_token: stored.refreshToken });
-    if (result.session === null) {
-        if (result.error !== null && isTransientAuthError(result.error)) {
-            return { ok: false, transient: true };
-        }
+    if (readAuthSession()?.refreshToken !== stored.refreshToken) {
+        return { ok: false, transient: false };
+    }
 
-        clearAuthSession();
+    if (result.session === null) {
+        if (![400, 401].includes(result.error?.status)) return retryAuthSession();
+        expireAuthSession('登入已失效，請重新登入。');
         return { ok: false, transient: false };
     }
 
     const account = accessTierAccountForEmail(result.session.user?.email);
-
     if (account === null) {
-        clearAuthSession();
+        expireAuthSession('此帳號的網站權限已失效，請重新登入。');
         return { ok: false, transient: false };
     }
 
+    // 權限確認暫時失敗時，仍可用 Supabase 已換發的新憑證重試。
+    saveAuthSession(result.session, account);
+    const storedAfterRotation = readAuthSession()?.refreshToken;
+    const policy = await checkSiteSession(result.session.access_token);
+    if (readAuthSession()?.refreshToken !== storedAfterRotation) {
+        return { ok: false, transient: false };
+    }
+
+    if (policy === 'expired') {
+        expireAuthSession('網站權限已更新，請重新登入。');
+        return { ok: false, transient: false };
+    }
+    if (policy !== 'current') return retryAuthSession();
+
+    const gainedAccess = loginAccount?.email !== account.email;
+    authRetryPending = false;
+    showAuthNotice('');
     activateLoginAccount(account, result.session);
+    if (gainedAccess && accessBarReady) afterAccessChange();
     return { ok: true, transient: false };
+}
+
+function refreshAuthSession() {
+    if (authRefreshPromise === null) {
+        const request = navigator.locks
+            ? navigator.locks.request(AUTH_STORAGE_KEY, refreshStoredAuthSession)
+            : refreshStoredAuthSession();
+        authRefreshPromise = request.finally(() => { authRefreshPromise = null; });
+    }
+    return authRefreshPromise;
 }
 
 async function refreshAuthAccessToken() {
     return (await refreshAuthSession()).ok;
+}
+
+async function recheckActiveSiteSession() {
+    if (authRetryPending) {
+        await restoreSession();
+    } else if (authAccessToken) {
+        const token = authAccessToken;
+        const policy = await checkSiteSession(token);
+        if (token !== authAccessToken) return;
+        if (policy === 'expired') {
+            expireAuthSession('網站權限已更新，請重新登入。');
+        } else if (policy === 'refresh') {
+            await refreshAuthSession();
+        }
+    }
 }
 
 const ADMIN_BGM_TABLE = 'admin_bgm';
@@ -4590,7 +4671,6 @@ async function revokeAccessShareLink(id) {
 function wireAccessBar() {
     const form = el('access-bar-login-form');
     const passwordInput = el('access-bar-password');
-    const errorLabel = el('access-bar-error');
     const logoutButton = el('access-bar-logout');
     const shareCreateButton = el('access-bar-share');
     const shareToggle = el('access-bar-share-toggle');
@@ -4600,6 +4680,9 @@ function wireAccessBar() {
         return;
     }
 
+    accessBarReady = true;
+    showAuthNotice(authNotice);
+
     form.addEventListener('submit', async event => {
         event.preventDefault();
         const password = passwordInput.value;
@@ -4608,13 +4691,12 @@ function wireAccessBar() {
             return;
         }
 
-        errorLabel.hidden = true;
+        showAuthNotice('');
         const ok = await loginWithPassword(password);
         passwordInput.value = '';
 
         if (!ok) {
-            errorLabel.textContent = '密碼錯誤。';
-            errorLabel.hidden = false;
+            if (!authNotice) showAuthNotice('密碼錯誤。');
             return;
         }
 
@@ -4623,7 +4705,7 @@ function wireAccessBar() {
 
     logoutButton.addEventListener('click', () => {
         logout();
-        errorLabel.hidden = true;
+        showAuthNotice('');
         afterAccessChange();
     });
 
@@ -26659,6 +26741,7 @@ function assetOcrBlocksSiteReload() {
 
 function startSiteVersionChecker() {
     const check = async () => {
+        if (!document.hidden && (authRetryPending || authAccessToken)) void recheckActiveSiteSession();
         if (!document.hidden && !assetOcrBlocksSiteReload()) {
             try {
                 await reloadIfStale();
@@ -37436,8 +37519,7 @@ async function start() {
                 redeemed?.type ?? 'magiclink');
             const account = accessTierAccountForEmail(session?.user?.email);
             if (session?.access_token && account !== null) {
-                activateLoginAccount(account, session);
-                sharedLogin = true;
+                sharedLogin = await acceptSignIn(account, session);
             }
         } catch (error) {
             // 邀請碼無效、已使用或已撤銷時記下錯誤訊息，之後在權限列顯示。
@@ -37460,6 +37542,7 @@ async function start() {
     }
 
     const intradayMarker = await intradayMarkerPromise;
+
     settingsMarkers.intradayDate = intradayMarker?.tradeDate ?? null;
 
     // 用過就把網址上的一次性參數拿掉，分享畫面截圖、瀏覽器歷史記錄都不會留下明文密碼，
@@ -37500,6 +37583,11 @@ async function start() {
 
     // 預設值都擺好之後才套上次選的，這樣驗不過的項目自然留在預設。
     applyStoredSettings();
+
+    window.addEventListener('online', () => void recheckActiveSiteSession());
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) void recheckActiveSiteSession();
+    });
 
     if (ASSET_EXCEL_VIEW) {
         configureKLinePopover();

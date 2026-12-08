@@ -183,6 +183,8 @@ async function fakeFetch(input, init = {}) {
         return users[token] ? json(users[token]) : json({}, 401);
     }
 
+    if (p === '/rest/v1/rpc/site_session_is_current') return json(true);
+
     if (p.startsWith('/realtime/v1/api/broadcast/')) {
         const event = decodeURIComponent(p.split('/events/')[1]);
         if (event === 'ocr_ping') {

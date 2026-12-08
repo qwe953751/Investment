@@ -1,3 +1,5 @@
+import { siteSessionIsCurrent } from '../_shared/site-session.js';
+
 // 網站裝置使用狀況（筆記 #43）。
 //
 // 這支 function 才能看到 Supabase 轉送的來源 IP；service role 只存在 Edge
@@ -197,8 +199,19 @@ function deduplicateDeviceSessions(devices, now = Date.now()) {
 }
 
 async function list(request) {
-    if (request.headers.get('x-site-access') !== 'admin') {
+    const url = Deno.env.get('SUPABASE_URL') ?? '';
+    const key = Deno.env.get('INVEST_SERVICE_ROLE_KEY') ?? Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
+    const authorization = request.headers.get('authorization') ?? '';
+    if (!url || !key) return json(request, { error: 'service unavailable' }, 503);
+    const user = await fetch(`${url}/auth/v1/user`, {
+        headers: { apikey: key, Authorization: authorization }
+    });
+    if (!user.ok) return json(request, { error: 'unauthorized' }, 401);
+    if ((await user.json())?.app_metadata?.access_role !== 'admin') {
         return json(request, { error: 'admin access required' }, 403);
+    }
+    if (!await siteSessionIsCurrent(url, key, authorization)) {
+        return json(request, { error: 'site_permission_version_changed' }, 401);
     }
 
     const response = await databaseRequest(

@@ -3,6 +3,7 @@ import { webcrypto } from 'node:crypto';
 import fs from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
+import { edgeVmSource } from './helpers/edge-vm.mjs';
 
 const edge = fs.readFileSync(new URL('../supabase/functions/asset-operation-sync/index.js', import.meta.url), 'utf8');
 const operationId = '00000000-0000-4000-8000-000000000091';
@@ -12,7 +13,7 @@ async function fixture({ loseResponse = false } = {}) {
     const context = { crypto: webcrypto, TextEncoder, Response, URL, URLSearchParams,
         console: { info() {} }, Deno: { env: { get: name => name === 'ASSET_OPERATION_WRITE_ENABLED' ? 'true' : undefined }, serve() {} } };
     vm.createContext(context);
-    vm.runInContext(edge, context);
+    vm.runInContext(edgeVmSource(edge), context);
     const groups = Array.from({ length: 48 }, (_, i) => ({ id: `g${i}`, label: i === 1 || i === 2 ? '導線架' : `族群${i}`,
         sheet_column_index: i + 5, display_order: i, active: true }));
     const header = ['=SUM(E1:EZ1)', 'Buy', 'Stock', '營收創高', ...groups.map(g => g.label)];

@@ -1,3 +1,5 @@
+import { siteSessionIsCurrent } from '../_shared/site-session.js';
+
 // 管理員送出 BGM 連結後立即啟動轉檔；排程仍可補處理漏掉的工作。
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL') ?? '';
 const SERVICE_KEY = Deno.env.get('INVEST_SERVICE_ROLE_KEY') ?? Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
@@ -41,6 +43,10 @@ Deno.serve(async request => {
         const user = await userResponse.json();
         if (user?.app_metadata?.access_role !== 'admin') {
             return json(request, 403, { error: 'forbidden' });
+        }
+
+        if (!await siteSessionIsCurrent(SUPABASE_URL, SERVICE_KEY, authorization)) {
+            return json(request, 401, { error: 'site_permission_version_changed' });
         }
 
         const body = await request.json();

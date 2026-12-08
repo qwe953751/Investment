@@ -1,3 +1,5 @@
+import { siteSessionIsCurrent } from '../_shared/site-session.js';
+
 /*
  * Google Sheet「操作(台)」的受控同步端點。
  *
@@ -508,6 +510,9 @@ async function authenticatedUser(request) {
     const user = await response.json();
     if (String(user?.app_metadata?.access_role ?? '').toLowerCase() !== 'admin') {
         throw new Error('只有最高權限可以同步台股操作表。');
+    }
+    if (!await siteSessionIsCurrent(SUPABASE_URL, SERVICE_ROLE_KEY, authorization)) {
+        throw Object.assign(new Error('網站權限已更新，請重新登入。'), { status: 401, code: 'site_permission_version_changed' });
     }
     return { id: user.id, cron: false };
 }

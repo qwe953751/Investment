@@ -742,20 +742,29 @@ test('重整後恢復：狀態查詢斷線也會重試，拿到 AI 結果並清�
 function authHarness(authResult) {
     const events = [];
     const context = {
-        AUTH_STORAGE_KEY: 'auth',
-        localStorage: { getItem: () => JSON.stringify({ refreshToken: 'refresh-token' }) },
+        authRefreshPromise: null,
+        authRetryTimer: null,
+        authRetryPending: false,
+        loginAccount: null,
+        accessBarReady: false,
+        navigator: {},
+        document: { hidden: true },
+        readAuthSession: () => ({ refreshToken: 'refresh-token' }),
+        showAuthNotice() {},
+        saveAuthSession() {},
+        checkSiteSession: async () => 'current',
         authRequest: async () => authResult,
         accessTierAccountForEmail: email => (email === 'admin@example.com' ? { email, tier: 'admin' } : null),
         activateLoginAccount: (account, session) => { events.push(['activate', account.email, session.access_token]); },
-        clearAuthSession: () => { events.push(['clear']); }
+        expireAuthSession: () => { events.push(['clear']); }
     };
     vm.createContext(context);
     vm.runInContext([
-        sourceOf('isTransientAuthError'),
+        sourceOf('retryAuthSession'),
+        sourceOf('refreshStoredAuthSession'),
         sourceOf('refreshAuthSession'),
         sourceOf('refreshAuthAccessToken')
     ].join('\n'), context);
-
     return { context, events };
 }
 
@@ -780,8 +789,8 @@ test('換票被 Auth 明確拒絕、或帳號不符：清掉登入狀態；成�
     assert.deepEqual(rejected.events, [['clear']]);
 
     const noBackend = authHarness({ session: null, error: null });
-    assert.deepEqual(JSON.parse(JSON.stringify(await noBackend.context.refreshAuthSession())), { ok: false, transient: false });
-    assert.deepEqual(noBackend.events, [['clear']]);
+    assert.deepEqual(JSON.parse(JSON.stringify(await noBackend.context.refreshAuthSession())), { ok: false, transient: true });
+    assert.deepEqual(noBackend.events, []);
 
     const wrongAccount = authHarness({
         session: { access_token: 'a', user: { email: 'stranger@example.com' } },
@@ -807,6 +816,8 @@ test('辨識進行中或校對草稿還開著時，版本檢查不整頁重載�
         document: { hidden: false },
         assetScreenshotDraft: null,
         assetAiResumePromise: null,
+        authRetryPending: false,
+        authAccessToken: null,
         reloadIfStale: async () => { reloads += 1; return true; },
         setTimeout: callback => { timeouts.push(callback); return timeouts.length; }
     };
