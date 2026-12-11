@@ -2501,12 +2501,63 @@ const CUSTOM_INTRADAY_COLUMNS = CUSTOM_COLUMNS.map(column => {
     return column;
 });
 
+// 勾選 KD／MACD 篩選時才多出來的欄位，讓人直接看到這一檔為什麼符合。
+const formatCustomTechnical = value => missing(value) ? '—' : value.toFixed(2);
+const CUSTOM_TECHNICAL_COLUMNS = [
+    {
+        key: 'kd',
+        title: 'KD',
+        hint: '上層 K、下層 D（9、3、3），週期同「條件篩選」。排序依 K 值。',
+        value: row => customTechnicalOf(row.ticker)?.kdK ?? null,
+        cell: row => {
+            const values = customTechnicalOf(row.ticker);
+
+            return {
+                cls: 'numeric metric-stack',
+                lines: [
+                    { label: 'K', text: formatCustomTechnical(values?.kdK), cls: 'metric-line metric-primary' },
+                    { label: 'D', text: formatCustomTechnical(values?.kdD), cls: 'metric-line metric-secondary' }
+                ]
+            };
+        }
+    },
+    {
+        key: 'macd',
+        title: 'MACD',
+        hint: '上層 DIF、下層柱狀體（12、26、9），週期同「條件篩選」。排序依柱狀體。',
+        value: row => customTechnicalOf(row.ticker)?.macdHistogram ?? null,
+        cell: row => {
+            const values = customTechnicalOf(row.ticker);
+
+            return {
+                cls: 'numeric metric-stack',
+                lines: [
+                    { label: 'DIF', text: formatCustomTechnical(values?.macdDif), cls: 'metric-line metric-primary' },
+                    {
+                        label: '柱',
+                        text: formatCustomTechnical(values?.macdHistogram),
+                        cls: 'metric-line metric-secondary ' + toTrendClass(values?.macdHistogram)
+                    }
+                ]
+            };
+        }
+    }
+];
+
+function customColumns() {
+    const base = state.customSource === 'intraday' ? CUSTOM_INTRADAY_COLUMNS : CUSTOM_COLUMNS;
+    const { kd, macd } = state.customScreen;
+    const technical = CUSTOM_TECHNICAL_COLUMNS.filter(column => column.key === 'kd' ? kd.enabled : macd.enabled);
+
+    return technical.length === 0 ? base : [...base, ...technical];
+}
+
 const columnsForView = view => view === 'intraday'
     ? INTRADAY_COLUMNS
     : view === 'etf'
         ? ETF_COLUMNS
     : view === 'custom'
-        ? (state.customSource === 'intraday' ? CUSTOM_INTRADAY_COLUMNS : CUSTOM_COLUMNS)
+        ? customColumns()
         : COLUMNS;
 
 const columns = () => columnsForView(state.view);
@@ -2664,6 +2715,99 @@ function defaultViewPreferences() {
     };
 }
 
+// 自訂頁條件篩選的選項與預設值（筆記 #93、#94）；畫面與判斷見 renderCustomScreen() 一段。
+const CUSTOM_SCREEN_RANGES = [
+    { key: 0, text: '全部' },
+    { key: 50, text: '前 50' },
+    { key: 100, text: '前 100' },
+    { key: 200, text: '前 200' }
+];
+const CUSTOM_SCREEN_PERIODS = [
+    { key: 'day', text: '日 K', unit: '日' },
+    { key: 'week', text: '週 K', unit: '週' },
+    { key: 'month', text: '月 K', unit: '月' }
+];
+const CUSTOM_SCREEN_MATCHES = [
+    { key: 'all', text: '同時符合' },
+    { key: 'any', text: '任一符合' }
+];
+const CUSTOM_SCREEN_KD_CONDITIONS = [
+    { key: 'golden', text: '黃金交叉（K 上穿 D）' },
+    { key: 'death', text: '死亡交叉（K 下穿 D）' },
+    { key: 'above', text: 'K 在 D 之上' },
+    { key: 'below', text: 'K 在 D 之下' },
+    { key: 'none', text: '不限（只看 K 值）' }
+];
+const CUSTOM_SCREEN_MACD_CONDITIONS = [
+    { key: 'golden', text: '黃金交叉（DIF 上穿訊號線）' },
+    { key: 'death', text: '死亡交叉（DIF 下穿訊號線）' },
+    { key: 'above', text: '柱狀體為正' },
+    { key: 'below', text: '柱狀體為負' },
+    { key: 'none', text: '不限（只看零軸）' }
+];
+const CUSTOM_SCREEN_MACD_ZERO = [
+    { key: 'none', text: '不限' },
+    { key: 'above', text: '零軸之上' },
+    { key: 'below', text: '零軸之下' }
+];
+// 連續創高幾個月（含當月）；資料庫的逐月營收摘要只有最近 20 個月。
+const CUSTOM_SCREEN_MONTHS = { min: 1, max: 20, fallback: 3 };
+const CUSTOM_SCREEN_WITHIN = { min: 1, max: 20, fallback: 3 };
+
+function defaultCustomScreen() {
+    return {
+        rangeTop: 0,
+        revenueHigh: { enabled: false, months: CUSTOM_SCREEN_MONTHS.fallback },
+        period: 'day',
+        match: 'all',
+        kd: { enabled: false, condition: 'golden', within: CUSTOM_SCREEN_WITHIN.fallback, min: null, max: null },
+        macd: { enabled: false, condition: 'golden', within: CUSTOM_SCREEN_WITHIN.fallback, zero: 'none' }
+    };
+}
+
+function customScreenInteger(value, { min, max, fallback }) {
+    const number = value === null || value === '' ? NaN : Math.round(Number(value));
+
+    return Number.isFinite(number) ? Math.min(Math.max(number, min), max) : fallback;
+}
+
+function customScreenChoice(value, options, fallback) {
+    return options.some(option => option.key === value) ? value : fallback;
+}
+
+function customScreenUsesTechnical(screen) {
+    return screen.kd.enabled || screen.macd.enabled;
+}
+
+// 記憶裡的值逐欄驗證，驗不過就用預設，壞掉的一欄不影響其他條件。
+function normalizeCustomScreen(stored) {
+    const base = defaultCustomScreen();
+    const kLimit = value => customScreenInteger(value, { min: 0, max: 100, fallback: null });
+
+    return {
+        rangeTop: customScreenInteger(stored?.rangeTop ?? null, { min: 0, max: 5_000, fallback: 0 }),
+        revenueHigh: {
+            enabled: stored?.revenueHigh?.enabled === true,
+            months: customScreenInteger(stored?.revenueHigh?.months ?? null, CUSTOM_SCREEN_MONTHS)
+        },
+        period: customScreenChoice(stored?.period, CUSTOM_SCREEN_PERIODS, base.period),
+        match: customScreenChoice(stored?.match, CUSTOM_SCREEN_MATCHES, base.match),
+        kd: {
+            enabled: stored?.kd?.enabled === true,
+            condition: customScreenChoice(stored?.kd?.condition, CUSTOM_SCREEN_KD_CONDITIONS, base.kd.condition),
+            within: customScreenInteger(stored?.kd?.within ?? null, CUSTOM_SCREEN_WITHIN),
+            min: kLimit(stored?.kd?.min ?? null),
+            max: kLimit(stored?.kd?.max ?? null)
+        },
+        macd: {
+            enabled: stored?.macd?.enabled === true,
+            condition: customScreenChoice(stored?.macd?.condition, CUSTOM_SCREEN_MACD_CONDITIONS, base.macd.condition),
+            within: customScreenInteger(stored?.macd?.within ?? null, CUSTOM_SCREEN_WITHIN),
+            zero: customScreenChoice(stored?.macd?.zero, CUSTOM_SCREEN_MACD_ZERO, base.macd.zero)
+        }
+    };
+}
+
 const state = {
     view: 'intraday',
     period: DEFAULT_PERIOD.intraday,
@@ -2692,6 +2836,8 @@ const state = {
         fullDelivery: false,
         suspended: false
     },
+    // 條件篩選（筆記 #93、#94）：成交值範圍、營收連續創高、KD／MACD。預設全部不套用。
+    customScreen: defaultCustomScreen(),
     customSearch: '',
     customSearchDraft: '',
     customSortKey: 'ticker',
@@ -2878,7 +3024,7 @@ let neighborPrefetchRunning = false;
 function rankingSelectionKey() {
     return JSON.stringify([version, typeof marketSwitchProto === 'undefined' ? 'tw' : marketSwitchProto?.market ?? 'tw',
         ...['view', 'date', 'period', 'comparisonMode', 'mode', 'market', 'threshold',
-            'customSource', 'customThreshold', 'customStatusFilters', 'customSearch',
+            'customSource', 'customThreshold', 'customStatusFilters', 'customScreen', 'customSearch',
             'etfSession', 'etfMarket', 'etfSearch'].map(key => state[key])]);
 }
 
@@ -4867,6 +5013,7 @@ function renderFilters() {
 
     renderThresholdInput();
     renderCustomControls();
+    renderCustomScreen();
     renderEtfControls();
     renderLockRow();
 
@@ -5008,77 +5155,45 @@ function renderThresholdInput() {
 }
 
 function renderCustomControls() {
+    // 交易限制：和其他條件同一種按鈕；「全部」與其餘三個互斥，其餘三個可複選。
     const statusHost = el('custom-status-options');
+    const focusedStatus = statusHost.contains(document.activeElement) ? document.activeElement.id : '';
+    const filters = state.customStatusFilters;
     statusHost.replaceChildren();
     statusHost.setAttribute('role', 'group');
     statusHost.setAttribute('aria-label', '交易限制：全部不過濾；處置股、全額交割與停止交易可複選');
-    const statusDefinitions = [
+
+    for (const [key, text] of [
         ['all', '全部'],
         ['disposition', '處置股'],
         ['fullDelivery', '全額交割'],
         ['suspended', '停止交易']
-    ];
-    const filters = state.customStatusFilters;
+    ]) {
+        const selected = filters[key] === true;
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.id = `custom-status-${key}`;
+        button.className = selected ? 'toggle-button selected' : 'toggle-button';
+        button.textContent = text;
+        button.setAttribute('aria-pressed', String(selected));
+        button.addEventListener('click', () => {
+            const next = { ...state.customStatusFilters };
 
-    const addStatusOption = (parent, key, text, className) => {
-        const label = document.createElement('label');
-        label.className = `checkbox-option ${className}`;
-
-        const input = document.createElement('input');
-        input.type = 'checkbox';
-        input.className = 'custom-checkbox';
-        input.checked = filters[key] === true;
-        input.setAttribute('aria-label', text);
-        input.addEventListener('change', () => {
-            const next = {
-                ...state.customStatusFilters,
-                [key]: input.checked
-            };
-
-            if (key === 'all' && input.checked) {
-                next.disposition = false;
-                next.fullDelivery = false;
-                next.suspended = false;
-            } else if (key !== 'all' && input.checked) {
-                // 點選任一特殊狀態時，取消「全部」，但保留其他特殊狀態，
-                // 因此處置股、全額交割與停止交易可以同時勾選。
-                next.all = false;
+            if (key === 'all') {
+                Object.assign(next, { disposition: false, fullDelivery: false, suspended: false });
+            } else {
+                next[key] = !selected;
             }
 
-            if (!next.all && !next.disposition && !next.fullDelivery && !next.suspended) {
-                next.all = true;
-            }
-
+            next.all = !next.disposition && !next.fullDelivery && !next.suspended;
             update({ customStatusFilters: next, customPage: 1 });
         });
+        statusHost.append(button);
+    }
 
-        label.append(input, text);
-        parent.append(label);
-    };
-
-    const allGroup = document.createElement('span');
-    allGroup.className = 'status-filter-group status-filter-all';
-    addStatusOption(allGroup, statusDefinitions[0][0], '全部（不過濾）', 'status-option-all');
-
-    const specialGroup = document.createElement('div');
-    specialGroup.className = 'status-filter-group status-filter-special';
-    const specialLabel = document.createElement('span');
-    specialLabel.className = 'status-filter-group-label';
-    specialLabel.textContent = '指定限制（可複選）';
-    specialGroup.append(specialLabel);
-    addStatusOption(specialGroup, statusDefinitions[1][0], statusDefinitions[1][1], 'status-option-special');
-    addStatusOption(specialGroup, statusDefinitions[2][0], statusDefinitions[2][1], 'status-option-special');
-    addStatusOption(specialGroup, statusDefinitions[3][0], statusDefinitions[3][1], 'status-option-special');
-
-    const allRow = document.createElement('div');
-    allRow.className = 'status-filter-row';
-    allRow.append(allGroup);
-
-    const specialRow = document.createElement('div');
-    specialRow.className = 'status-filter-row';
-    specialRow.append(specialGroup);
-
-    statusHost.append(allRow, specialRow);
+    if (focusedStatus !== '') {
+        el(focusedStatus)?.focus({ preventScroll: true });
+    }
 
     const searchHost = el('custom-search');
     searchHost.replaceChildren();
@@ -5109,6 +5224,521 @@ function renderCustomControls() {
     submit.setAttribute('aria-label', '確認搜尋');
     form.append(search, submit);
     searchHost.append(form);
+}
+
+// ───────────────────────── 自訂頁條件篩選：範圍、營收創高、技術指標（筆記 #93、#94） ─────────────────────────
+//
+// 順序固定：先取成交值前 N 名，再留下符合營收與技術指標條件的標的。只篩選既有資料，不產生進出場判斷。
+// KD／MACD 的數值與「距離上次交叉幾根 K 棒」都讀 data/technical/{交易日}.json，這裡不重算指標。
+function customScreenActiveCount(screen) {
+    return [screen.rangeTop > 0, screen.revenueHigh.enabled, screen.kd.enabled, screen.macd.enabled]
+        .filter(Boolean).length;
+}
+
+// 營收連續創高（筆記 #93）：最近 N 個月（含當月）每個月都比前一個月高，中間斷一個月就不算。
+// 這和「創高月數」不同——後者只看最新月是幾個月來最高，中間月份可以衰退。
+// 每個月一份「MoM > 0 的代號」，MoM 是 C# 算好存進 revenue_history 的，這裡不重算；
+// 只在勾選時抓，往回加月數只補抓缺的那幾個月。
+const customRevenueUpMonths = new Map();
+let customRevenueLoading = false;
+let customRevenueFailed = false;
+
+function customScreenMonthKeys(count) {
+    const [year, month] = eligibleMonthKey().split('-').map(Number);
+
+    return Array.from({ length: count }, (_, index) =>
+        new Date(Date.UTC(year, month - 1 - index, 1)).toISOString().slice(0, 10));
+}
+
+function customRevenueReady(screen) {
+    return customScreenMonthKeys(screen.revenueHigh.months).every(month => customRevenueUpMonths.has(month));
+}
+
+function ensureCustomRevenue() {
+    const { enabled, months } = state.customScreen.revenueHigh;
+
+    if (!enabled || customRevenueLoading) {
+        return;
+    }
+
+    // 公告期內最新月的家數還會增加，隔一段時間重抓；舊的先繼續用。
+    const wanted = customScreenMonthKeys(months);
+    const needed = wanted.filter((month, index) => {
+        const entry = customRevenueUpMonths.get(month);
+        return entry === undefined || (index === 0 && Date.now() - entry.loadedAt > REVENUE_REFRESH_MS);
+    });
+
+    if (needed.length === 0) {
+        return;
+    }
+
+    customRevenueLoading = true;
+    customRevenueFailed = false;
+    void (async () => {
+        if (supabase === null) {
+            throw new Error('Supabase is not configured');
+        }
+
+        await Promise.all(needed.map(async month => {
+            const rows = await fetchAllRows(
+                REVENUE_HISTORY_TABLE, 'ticker', `&month=eq.${month}&mom=gt.0&order=ticker.asc`);
+            customRevenueUpMonths.set(month, {
+                loadedAt: Date.now(),
+                tickers: new Set(rows.map(row => row.ticker))
+            });
+        }));
+    })().catch(error => {
+        console.warn('營收連續創高資料讀取失敗：', error);
+        customRevenueFailed = true;
+    }).finally(() => {
+        customRevenueLoading = false;
+
+        // 讀取期間又把月數加大的話，接著補抓；失敗就等下一次操作再試，不在這裡無限重試。
+        if (!customRevenueFailed) {
+            ensureCustomRevenue();
+        }
+
+        reapplyCustomScreen();
+    });
+}
+
+function customRevenueMatches(ticker, screen) {
+    return !screen.revenueHigh.enabled
+        || customScreenMonthKeys(screen.revenueHigh.months)
+            .every(month => customRevenueUpMonths.get(month)?.tickers.has(ticker) === true);
+}
+
+// 技術指標檔：一個交易日一份。讀不到要明講，不能當成「沒有符合的標的」。
+const customTechnicalCache = new Map();
+const customTechnicalLoading = new Set();
+const customTechnicalFailures = new Set();
+
+// 盤中沒有當日指標（K 棒還沒走完），一律用最近一個已收盤交易日。
+const customTechnicalDate = () => isCustomIntradayView() ? dates.at(-1) ?? '' : state.date;
+
+function ensureCustomTechnical() {
+    const date = customTechnicalDate();
+
+    if (!customScreenUsesTechnical(state.customScreen) || date === ''
+        || customTechnicalCache.has(date) || customTechnicalLoading.has(date)) {
+        return;
+    }
+
+    customTechnicalLoading.add(date);
+    customTechnicalFailures.delete(date);
+    void fetchJsonWithRetry(`data/technical/${date}.json.gz?v=${version}`, {},
+        { timeoutMs: 30_000, retryDelays: [1_000], decode: decodeStaticJson })
+        .then(payload => {
+            if (!Array.isArray(payload?.fields) || !payload.day) {
+                throw new TypeError('invalid technical payload');
+            }
+
+            customTechnicalCache.set(date, payload);
+        })
+        .catch(error => {
+            console.warn('技術指標資料讀取失敗：', error);
+            customTechnicalFailures.add(date);
+        })
+        .finally(() => {
+            customTechnicalLoading.delete(date);
+            reapplyCustomScreen();
+        });
+}
+
+// 週／月 K 用上一根走完的 K 棒，和 K 線圖一致。盤中換週／換月的第一天，最新收盤那一週／月才剛走完，
+// 檔案另外備了那一根（closed）。
+function customTechnicalSection(payload) {
+    const { period } = state.customScreen;
+    const tradeDate = intradaySummary?.trade_date;
+
+    return period !== 'day' && isCustomIntradayView() && tradeDate
+        && klinePeriodStart(tradeDate, period) !== klinePeriodStart(customTechnicalDate(), period)
+        ? payload?.closed?.[period]
+        : payload?.[period];
+}
+
+function customTechnicalOf(ticker) {
+    const payload = customTechnicalCache.get(customTechnicalDate());
+    const values = customTechnicalSection(payload)?.[ticker];
+
+    return values === undefined
+        ? null
+        : Object.fromEntries(payload.fields.map((field, index) => [field, values[index] ?? null]));
+}
+
+// gap 是快線減慢線（K − D，或 MACD 柱狀體）；age 是距離上次交叉幾根，0 代表就是最新這一根。
+function customScreenLineMatches(gap, age, condition, within) {
+    if (condition === 'none') {
+        return true;
+    }
+
+    const up = condition === 'golden' || condition === 'above';
+
+    if (missing(gap) || (up ? gap <= 0 : gap >= 0)) {
+        return false;
+    }
+
+    return condition === 'above' || condition === 'below' || (!missing(age) && age < within);
+}
+
+function customTechnicalMatches(ticker, screen) {
+    if (!customScreenUsesTechnical(screen)) {
+        return true;
+    }
+
+    const values = customTechnicalOf(ticker);
+
+    if (values === null) {
+        return false;
+    }
+
+    const results = [];
+
+    if (screen.kd.enabled) {
+        const { kdK, kdD, kdCrossAge } = values;
+        results.push(!missing(kdK) && !missing(kdD)
+            && customScreenLineMatches(kdK - kdD, kdCrossAge, screen.kd.condition, screen.kd.within)
+            && (screen.kd.min === null || kdK >= screen.kd.min)
+            && (screen.kd.max === null || kdK <= screen.kd.max));
+    }
+
+    if (screen.macd.enabled) {
+        const { macdDif, macdHistogram, macdCrossAge } = values;
+        results.push(!missing(macdDif) && !missing(macdHistogram)
+            && customScreenLineMatches(macdHistogram, macdCrossAge, screen.macd.condition, screen.macd.within)
+            && (screen.macd.zero === 'none' || (screen.macd.zero === 'above' ? macdDif > 0 : macdDif < 0)));
+    }
+
+    return screen.match === 'any' ? results.some(Boolean) : results.every(Boolean);
+}
+
+function filterCustomRows(allRows, selection) {
+    const screen = selection.customScreen;
+    const inRange = screen.rangeTop > 0
+        ? new Set(allRows
+            .filter(row => row.value > 0)
+            .sort((left, right) => right.value - left.value)
+            .slice(0, screen.rangeTop)
+            .map(row => row.ticker))
+        : null;
+
+    // 停止交易的列成交值是 0，不受成交值下限限制——否則下限一設就搜尋不到它們。
+    return allRows.filter(row =>
+        (row.suspension !== undefined || row.value >= selection.customThreshold)
+        && customStatusMatches(row.ticker, row)
+        && customSearchMatches(row)
+        && (inRange === null || inRange.has(row.ticker))
+        && customRevenueMatches(row.ticker, screen)
+        && customTechnicalMatches(row.ticker, screen));
+}
+
+// 營收或技術指標比清單晚到時，用手上的完整清單重新篩一次，不重新下載行情。
+// 自訂頁打開個股 K 線時，週期與 KD／MACD 開關跟著「技術指標」條件走，看到的就是拿來篩的那一組。
+// 其他頁籤、指數 K 線，或沒勾任何指標時回 null，沿用原本的預設；開圖後仍可自己切換。
+function customKLineIndicators() {
+    if (state.view !== 'custom' || expandedTicker === null || !customScreenUsesTechnical(state.customScreen)) {
+        return null;
+    }
+
+    const { period, kd, macd } = state.customScreen;
+
+    return { period, kd: kd.enabled, macd: macd.enabled };
+}
+
+function reapplyCustomScreen() {
+    if (state.view !== 'custom' || !Array.isArray(current?.allRows) || !rankingCanRender()) {
+        return;
+    }
+
+    current.rows = filterCustomRows(current.allRows, state);
+    current.rankedStockCount = current.rows.length;
+    renderSummary();
+    renderTable();
+}
+
+function updateCustomScreen(changes) {
+    const customScreen = { ...state.customScreen, ...changes };
+    const next = { customScreen, customPage: 1 };
+
+    // KD／MACD 欄只在勾選時出現，收掉的欄位不能繼續當排序依據。
+    if ((state.sortKey === 'kd' && !customScreen.kd.enabled)
+        || (state.sortKey === 'macd' && !customScreen.macd.enabled)) {
+        Object.assign(next, {
+            sortKey: 'ticker', sortDescending: false, customSortKey: 'ticker', customSortDescending: false
+        });
+    }
+
+    update(next);
+}
+
+function customScreenMessages() {
+    const screen = state.customScreen;
+    const messages = [];
+
+    if (screen.revenueHigh.enabled && !customRevenueReady(screen)) {
+        messages.push(customRevenueFailed
+            ? { text: '營收資料讀取失敗，營收條件暫時無法判斷。', failed: true }
+            : { text: '營收資料載入中…' });
+    }
+
+    if (customScreenUsesTechnical(screen)) {
+        const date = customTechnicalDate();
+
+        if (customTechnicalFailures.has(date)) {
+            messages.push({ text: `讀不到 ${date.replaceAll('-', '/')} 的技術指標，KD／MACD 條件暫時無法判斷。`, failed: true });
+        } else if (!customTechnicalCache.has(date)) {
+            messages.push({ text: '技術指標載入中…' });
+        } else if (isCustomIntradayView()) {
+            messages.push({ text: `盤中不計算當日指標，KD／MACD 以 ${date.replaceAll('-', '/')} 收盤為準。` });
+        }
+    }
+
+    return messages;
+}
+
+// 篩選結果只有資料畫完才知道，所以和條件控制項分開更新（由 renderSummary 呼叫）。
+function renderCustomScreenStatus() {
+    const count = el('custom-screen-count');
+    const note = el('custom-screen-note');
+
+    if (!count || !note) {
+        return;
+    }
+
+    const active = customScreenActiveCount(state.customScreen);
+    count.textContent = active === 0
+        ? '未套用'
+        : `已套用 ${active} 項` + (rankingCanRender() && Array.isArray(current?.allRows)
+            ? `，符合 ${current.rows.length} 檔`
+            : '');
+    count.classList.toggle('active', active > 0);
+
+    const messages = customScreenMessages();
+    note.hidden = messages.length === 0;
+    note.classList.toggle('failed', messages.some(message => message.failed));
+    note.textContent = messages.map(message => message.text).join('　');
+}
+
+function renderCustomScreen() {
+    const host = el('custom-screen');
+
+    if (!host || state.view !== 'custom') {
+        return;
+    }
+
+    const screen = state.customScreen;
+    const focusedId = host.contains(document.activeElement) ? document.activeElement.id : '';
+    const make = (tag, className, text) => {
+        const node = document.createElement(tag);
+        node.className = className;
+
+        if (text !== undefined) {
+            node.textContent = text;
+        }
+
+        return node;
+    };
+    const checkbox = (id, text, detail, checked, onChange) => {
+        const label = make('label', 'checkbox-option custom-screen-check');
+        const input = make('input', 'custom-checkbox');
+        input.type = 'checkbox';
+        input.id = id;
+        input.checked = checked;
+        input.addEventListener('change', () => onChange(input.checked));
+        label.append(input, text);
+
+        if (detail !== '') {
+            label.classList.add('aligned');
+            label.append(make('span', 'custom-screen-detail', detail));
+        }
+
+        return label;
+    };
+    const number = (id, value, label, { min, max, placeholder = '', disabled = false }, onChange) => {
+        const input = make('input', 'threshold-input custom-screen-number');
+        input.type = 'number';
+        input.id = id;
+        input.min = String(min);
+        input.max = String(max);
+        input.step = '1';
+        input.placeholder = placeholder;
+        input.value = value === null ? '' : String(value);
+        input.disabled = disabled;
+        input.setAttribute('aria-label', label);
+        input.addEventListener('change', () => onChange(input.value));
+        return input;
+    };
+    const select = (id, value, label, options, disabled, onChange) => {
+        const input = make('select', 'custom-select custom-screen-select');
+        input.id = id;
+        input.disabled = disabled;
+        input.setAttribute('aria-label', label);
+
+        for (const option of options) {
+            input.append(new Option(option.text, option.key, false, option.key === value));
+        }
+
+        input.addEventListener('change', () => onChange(input.value));
+        return input;
+    };
+    const buttons = (idPrefix, label, options, value, onSelect) => {
+        const group = make('div', 'button-row custom-screen-buttons');
+        group.setAttribute('role', 'group');
+        group.setAttribute('aria-label', label);
+
+        for (const option of options) {
+            const button = make('button', option.key === value ? 'toggle-button selected' : 'toggle-button', option.text);
+            button.type = 'button';
+            button.id = `${idPrefix}-${option.key}`;
+            button.setAttribute('aria-pressed', String(option.key === value));
+            button.addEventListener('click', () => onSelect(option.key));
+            group.append(button);
+        }
+
+        return group;
+    };
+    const inline = (...children) => {
+        const group = make('span', 'custom-screen-inline');
+        group.append(...children);
+        return group;
+    };
+    const row = (label, hint, ...lines) => {
+        const node = make('div', 'custom-screen-row');
+        const title = make('span', 'filter-label', label);
+        title.dataset.hint = hint;
+        const body = make('div', 'custom-screen-body');
+        body.append(...lines);
+        node.append(title, body);
+        return node;
+    };
+    const line = (enabled, ...children) => {
+        const node = make('div', enabled ? 'custom-screen-line' : 'custom-screen-line off');
+        node.append(...children);
+        return node;
+    };
+    const unit = text => make('span', 'threshold-unit', text);
+
+    const head = make('div', 'custom-screen-head');
+    const title = make('h2', 'custom-screen-title', '條件篩選');
+    title.id = 'custom-screen-title';
+    const count = make('span', 'custom-screen-count');
+    count.id = 'custom-screen-count';
+    count.setAttribute('role', 'status');
+    const clear = make('button', 'custom-screen-clear', '清除條件');
+    clear.type = 'button';
+    clear.id = 'custom-screen-clear';
+    clear.hidden = customScreenActiveCount(screen) === 0;
+    clear.addEventListener('click', () => updateCustomScreen(defaultCustomScreen()));
+    head.append(title, count, clear);
+
+    // 範圍：先縮小母體，再套下面的條件。
+    const presetRange = CUSTOM_SCREEN_RANGES.some(range => range.key === screen.rangeTop);
+    const rangeRow = row(
+        '成交值範圍',
+        '先從全部個股取成交值最大的前 N 名，再套用下面的條件。盤後看所選交易日，盤中看目前累計成交值。',
+        line(true,
+            buttons('custom-screen-range', '成交值範圍', CUSTOM_SCREEN_RANGES, screen.rangeTop,
+                rangeTop => updateCustomScreen({ rangeTop })),
+            inline(
+                unit('前'),
+                number('custom-screen-range-input', presetRange ? null : screen.rangeTop, '自訂成交值前幾名',
+                    { min: 1, max: 5_000, placeholder: '自訂' },
+                    value => updateCustomScreen({
+                        rangeTop: customScreenInteger(value, { min: 1, max: 5_000, fallback: 0 })
+                    })),
+                unit('名'))));
+
+    // 營收連續創高（筆記 #93）
+    const revenue = screen.revenueHigh;
+    const setRevenue = changes => updateCustomScreen({ revenueHigh: { ...revenue, ...changes } });
+    const revenueRow = row(
+        '營收',
+        '最近幾個月（含當月）每個月營收都比前一個月高才留下，中間斷一個月就不算；最新月還沒公告的不會列入。'
+            + '表格的「創高月數」只看最新月是幾個月來最高，兩者算法不同。',
+        line(revenue.enabled,
+            checkbox('custom-screen-revenue', '連續創高', '', revenue.enabled,
+                enabled => setRevenue({ enabled })),
+            inline(
+                number('custom-screen-revenue-months', revenue.months, '連續創高月數',
+                    { ...CUSTOM_SCREEN_MONTHS, disabled: !revenue.enabled },
+                    value => setRevenue({ months: customScreenInteger(value, CUSTOM_SCREEN_MONTHS) })),
+                unit('個月（含當月）'))));
+    revenueRow.querySelector('.custom-screen-line').classList.add('tight');
+
+    // 技術指標（筆記 #94）
+    const { kd, macd } = screen;
+    const periodUnit = CUSTOM_SCREEN_PERIODS.find(period => period.key === screen.period).unit;
+    const setKd = changes => updateCustomScreen({ kd: { ...kd, ...changes } });
+    const setMacd = changes => updateCustomScreen({ macd: { ...macd, ...changes } });
+    const isCross = condition => condition === 'golden' || condition === 'death';
+    const within = (id, label, item, set) => {
+        const group = inline(
+            unit('近'),
+            number(id, item.within, label, { ...CUSTOM_SCREEN_WITHIN, disabled: !item.enabled },
+                value => set({ within: customScreenInteger(value, CUSTOM_SCREEN_WITHIN) })),
+            unit(`${periodUnit}內`));
+        group.dataset.hint = `交叉發生在最近幾根 K 棒內；1 代表就是最新這一${periodUnit}。`;
+        return group;
+    };
+
+    const periodLine = line(true,
+        buttons('custom-screen-period', 'K 線週期', CUSTOM_SCREEN_PERIODS, screen.period,
+            period => updateCustomScreen({ period })));
+
+    if (kd.enabled && macd.enabled) {
+        periodLine.append(inline(
+            unit('KD 與 MACD'),
+            buttons('custom-screen-match', 'KD 與 MACD 的關係', CUSTOM_SCREEN_MATCHES, screen.match,
+                match => updateCustomScreen({ match }))));
+    }
+
+    const kdLine = line(kd.enabled,
+        checkbox('custom-screen-kd', 'KD', '9,3,3', kd.enabled, enabled => setKd({ enabled })),
+        select('custom-screen-kd-condition', kd.condition, 'KD 條件', CUSTOM_SCREEN_KD_CONDITIONS, !kd.enabled,
+            condition => setKd({ condition })));
+
+    if (isCross(kd.condition)) {
+        kdLine.append(within('custom-screen-kd-within', 'KD 交叉期間', kd, setKd));
+    }
+
+    const kLimit = value => customScreenInteger(value, { min: 0, max: 100, fallback: null });
+    kdLine.append(inline(
+        unit('K 值'),
+        number('custom-screen-kd-min', kd.min, 'K 值下限',
+            { min: 0, max: 100, placeholder: '0', disabled: !kd.enabled }, value => setKd({ min: kLimit(value) })),
+        unit('～'),
+        number('custom-screen-kd-max', kd.max, 'K 值上限',
+            { min: 0, max: 100, placeholder: '100', disabled: !kd.enabled }, value => setKd({ max: kLimit(value) }))));
+
+    const macdLine = line(macd.enabled,
+        checkbox('custom-screen-macd', 'MACD', '12,26,9', macd.enabled, enabled => setMacd({ enabled })),
+        select('custom-screen-macd-condition', macd.condition, 'MACD 條件', CUSTOM_SCREEN_MACD_CONDITIONS, !macd.enabled,
+            condition => setMacd({ condition })));
+
+    if (isCross(macd.condition)) {
+        macdLine.append(within('custom-screen-macd-within', 'MACD 交叉期間', macd, setMacd));
+    }
+
+    macdLine.append(inline(
+        unit('DIF'),
+        select('custom-screen-macd-zero', macd.zero, 'DIF 與零軸', CUSTOM_SCREEN_MACD_ZERO, !macd.enabled,
+            zero => setMacd({ zero }))));
+
+    const technicalRow = row(
+        '技術指標',
+        '依 C# 算好的 KD／MACD 篩選，和 K 線圖副圖是同一組數字；週 K、月 K 用上一根走完的 K 棒。這裡只篩選，不是買賣建議。',
+        periodLine, kdLine, macdLine);
+
+    const note = make('p', 'custom-screen-note');
+    note.id = 'custom-screen-note';
+    note.hidden = true;
+
+    host.replaceChildren(head, rangeRow, revenueRow, technicalRow, note);
+    renderCustomScreenStatus();
+
+    if (focusedId !== '') {
+        el(focusedId)?.focus({ preventScroll: true });
+    }
 }
 
 // ───────────────────────── 自訂頁搜尋：跨「個股／ETF」子頁籤 ─────────────────────────
@@ -5552,6 +6182,8 @@ function applyStoredSettings() {
 
         state.customStatusFilters = next;
     }
+
+    state.customScreen = normalizeCustomScreen(stored.customScreen);
 
     const storedCustomSortKey = stored.customSortKey
         ?? (stored.view === 'custom' ? stored.sortKey : null);
@@ -20850,6 +21482,7 @@ function jumpToRankedRow(ticker, forceCustomSearch = false) {
             etfSearchDraft: ticker,
             customThreshold: 0,
             customStatusFilters: { all: true, disposition: false, fullDelivery: false, suspended: false },
+            customScreen: defaultCustomScreen(),
             etfMarket: 'all',
             customPage: 1,
             etfPage: 1
@@ -23516,7 +24149,8 @@ function renderKLineTechnicalIndicators(bars, period, chartLayout, crosshair) {
     const account = loginTier === 'admin' ? loginAccount?.email ?? null : SITE_ACCESS;
     if (klineIndicatorVisibility?.account !== account) {
         const opened = klineIndicatorDefaultsOpen();
-        klineIndicatorVisibility = { account, kd: opened, macd: opened };
+        const linked = customKLineIndicators();
+        klineIndicatorVisibility = { account, kd: linked?.kd ?? opened, macd: linked?.macd ?? opened };
     }
     const section = document.createElement('section');
     section.className = 'kline-indicators';
@@ -23742,7 +24376,7 @@ async function toggleKLine(ticker, name, anchor, options = {}) {
     expandedKLineName = name;
     expandedKLineMarket = options.market ?? '';
     expandedKLineIsEtf = options.etf === true;
-    expandedKLinePeriod = 'day';
+    expandedKLinePeriod = customKLineIndicators()?.period ?? 'day';
     klineRevenueYoYVisible = REVENUE_KLINE_LOCAL_PREVIEW;
     klineUseLatestDate = options.latest === true;
     klineOverrideEndDate = options.endDate ?? null;
@@ -24842,6 +25476,8 @@ function renderTable() {
     }
     el('data-table').classList.toggle('custom-table', state.view === 'custom');
     el('data-table').classList.toggle('etf-table', state.view === 'etf');
+    el('data-table').classList.toggle('technical-table',
+        state.view === 'custom' && customScreenUsesTechnical(state.customScreen));
 
     const head = el('table-head');
     head.replaceChildren();
@@ -25143,6 +25779,7 @@ function renderSummary() {
         }
 
         summary.append(row);
+        renderCustomScreenStatus();
 
         return;
     }
@@ -27862,10 +28499,9 @@ async function loadCustomIntradayResult(context, silent, force) {
     if (!prepareRankingCommit(context)) return;
     nameByTicker = new Map(allRows.map(row => [row.ticker, row.name]));
 
-    const rows = allRows.filter(row =>
-        (row.suspension !== undefined || row.value >= selection.customThreshold)
-        && customStatusMatches(row.ticker, row)
-        && customSearchMatches(row));
+    ensureCustomRevenue();
+    ensureCustomTechnical();
+    const rows = filterCustomRows(allRows, selection);
     const marketTotal = liveRows.reduce((total, row) => total + row.value, 0);
     const progress = sessionProgress(summary.captured_at);
 
@@ -27875,6 +28511,7 @@ async function loadCustomIntradayResult(context, silent, force) {
         capturedAtIso: summary.captured_at,
         progress,
         marketTotal,
+        allRows,
         rows,
         totalStockCount: liveRows.length,
         marketCounts: customMarketCounts(liveRows),
@@ -27951,13 +28588,12 @@ async function loadCustomDailyResult(context, silent) {
     if (!prepareRankingCommit(context)) return;
     nameByTicker = new Map(allRows.map(row => [row.ticker, row.name]));
 
-    // 停止交易的列成交值是 0，不受成交值下限限制——否則下限一設就搜尋不到它們。
-    const rows = allRows.filter(row =>
-        (row.suspension !== undefined || row.value >= selection.customThreshold)
-        && customStatusMatches(row.ticker, row)
-        && customSearchMatches(row));
+    ensureCustomRevenue();
+    ensureCustomTechnical();
+    const rows = filterCustomRows(allRows, selection);
     current = {
         ...data,
+        allRows,
         rows,
         totalStockCount: tradedRows.length,
         marketCounts: customMarketCounts(tradedRows),
@@ -32857,6 +33493,7 @@ function update(changes) {
         && (changes.date !== undefined
             || changes.customThreshold !== undefined
             || changes.customStatusFilters !== undefined
+            || changes.customScreen !== undefined
             || changes.customSearch !== undefined)) {
         changes.customPage = 1;
     }

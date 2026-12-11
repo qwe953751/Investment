@@ -1221,8 +1221,10 @@ public sealed class StaticKLineAssetTests
         Assert.Contains("customSearchDraft", script, StringComparison.Ordinal);
         Assert.Contains("submit.type = 'submit'", script, StringComparison.Ordinal);
         Assert.Contains("event.preventDefault()", script, StringComparison.Ordinal);
-        Assert.Contains("指定限制（可複選）", script, StringComparison.Ordinal);
-        Assert.Contains("status-filter-row", script, StringComparison.Ordinal);
+        // 2026-12-11 使用者要求改成和其他條件一致的按鈕列；三種限制仍可複選。
+        Assert.Contains("處置股、全額交割與停止交易可複選", script, StringComparison.Ordinal);
+        Assert.Contains("button.id = `custom-status-${key}`", script, StringComparison.Ordinal);
+        Assert.DoesNotContain("status-filter-row", script, StringComparison.Ordinal);
         Assert.DoesNotContain("status-filter-guide", script, StringComparison.Ordinal);
         Assert.DoesNotContain("營收月份", script, StringComparison.Ordinal);
 

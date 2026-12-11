@@ -142,7 +142,8 @@ public sealed class StaticSiteExporter(
                 dataSet.PriceAdjustments,
                 tradingDates[^1],
                 cancellationToken,
-                periodHistoryStore);
+                periodHistoryStore,
+                Path.Combine(dataDirectory, "technical"));
 
             etfFileCount = await WriteEtfExportsAsync(
                 Path.Combine(dataDirectory, "etf"),
@@ -1648,7 +1649,8 @@ public sealed class StaticSiteExporter(
         IReadOnlyList<StockPriceAdjustment> adjustments,
         DateOnly adjustmentThroughDate,
         CancellationToken cancellationToken,
-        PeriodHistoryStore? historyStore = null)
+        PeriodHistoryStore? historyStore = null,
+        string? technicalDirectory = null)
     {
         if (selectableDates.Count == 0)
         {
@@ -1656,6 +1658,7 @@ public sealed class StaticSiteExporter(
         }
 
         Directory.CreateDirectory(directory);
+        var technicalScreens = technicalDirectory is null ? null : new TechnicalScreenExports(selectableDates);
         var startDate = selectableDates[0].AddMonths(-DailyKLineSelector.DefaultMonths);
         var endDate = selectableDates[^1];
         var klineMarketDates = dataSet.DailyTrading.Select(row => row.TradingDate).Distinct().Order().ToArray();
@@ -1742,9 +1745,153 @@ public sealed class StaticSiteExporter(
                 export,
                 cancellationToken);
             count++;
+
+            // ETF 子頁沒有條件篩選，不必佔檔案。
+            if (kind != StockKind.Etf)
+            {
+                technicalScreens?.Add(
+                    ticker,
+                    trading.Select(row => row.TradingDate).ToHashSet(),
+                    [.. points.Select(point => point.TradingDate)],
+                    indicatorDates,
+                    dailyIndicators,
+                    weeks,
+                    weekIndicators,
+                    months,
+                    monthIndicators);
+            }
+        }
+
+        if (technicalScreens is not null)
+        {
+            Directory.CreateDirectory(technicalDirectory!);
+
+            foreach (var (date, export) in technicalScreens.Build())
+            {
+                await WriteGzipJsonAsync(
+                    Path.Combine(technicalDirectory!, KLineDate(date) + ".json.gz"),
+                    export,
+                    cancellationToken);
+            }
         }
 
         return count;
+    }
+
+    /// <summary>
+    /// 自訂頁「技術指標」篩選用的檔案（筆記 #94）：一個可選交易日一份 <c>data/technical/{日期}.json.gz</c>，
+    /// 裝全市場個股在那一天的 KD、MACD。K 線檔是一檔標的一份，篩全市場得下載兩千多個、上百 MB，所以另外彙整。
+    ///
+    /// 只收那一天真的有行情的標的：停牌、還沒掛牌的日期不寫，也不拿別天的數字頂替。
+    /// </summary>
+    private sealed class TechnicalScreenExports(IReadOnlyList<DateOnly> dates)
+    {
+        private readonly TechnicalScreenExport[] _exports =
+            [.. dates.Select(date => new TechnicalScreenExport(KLineDate(date)))];
+
+        public void Add(
+            string ticker,
+            IReadOnlySet<DateOnly> tradedDates,
+            IReadOnlyList<DateOnly> barDates,
+            IReadOnlyList<DateOnly> indicatorDates,
+            IReadOnlyList<KLineTechnicalIndicator> dailyIndicators,
+            IReadOnlyList<PeriodKLinePoint> weeks,
+            IReadOnlyList<KLineTechnicalIndicator> weekIndicators,
+            IReadOnlyList<PeriodKLinePoint> months,
+            IReadOnlyList<KLineTechnicalIndicator> monthIndicators)
+        {
+            var daily = TechnicalScreenCalculator.Calculate(dailyIndicators);
+            var dailyIndex = indicatorDates.Select((date, index) => (date, index))
+                .ToDictionary(item => item.date, item => item.index);
+            var weekly = TechnicalScreenCalculator.Calculate(weekIndicators);
+            var monthly = TechnicalScreenCalculator.Calculate(monthIndicators);
+            var next = 0;
+
+            for (var index = 0; index < dates.Count; index++)
+            {
+                var date = dates[index];
+
+                while (next < barDates.Count && barDates[next] <= date)
+                {
+                    next++;
+                }
+
+                // next - 1 是這一天（含）以前最後一根日 K。
+                if (next == 0 || !tradedDates.Contains(date))
+                {
+                    continue;
+                }
+
+                var lastBar = barDates[next - 1];
+                var export = _exports[index];
+
+                if (lastBar == date)
+                {
+                    Put(export.Day, ticker, daily, dailyIndex[date]);
+                }
+
+                Put(export.Week, ticker, weekly,
+                    TechnicalScreenCalculator.LastCompletedIndex(weeks, lastBar, KLinePeriod.Week));
+                Put(export.Month, ticker, monthly,
+                    TechnicalScreenCalculator.LastCompletedIndex(months, lastBar, KLinePeriod.Month));
+
+                if (index == dates.Count - 1)
+                {
+                    Put(export.Closed.Week, ticker, weekly, TechnicalScreenCalculator.LastIndexThrough(weeks, lastBar));
+                    Put(export.Closed.Month, ticker, monthly, TechnicalScreenCalculator.LastIndexThrough(months, lastBar));
+                }
+            }
+        }
+
+        public IEnumerable<(DateOnly Date, TechnicalScreenExport Export)> Build()
+            => dates.Select((date, index) => (date, _exports[index]));
+
+        private static void Put(
+            SortedDictionary<string, object?[]> target,
+            string ticker,
+            IReadOnlyList<TechnicalScreenValue> values,
+            int index)
+        {
+            if (index < 0 || !values[index].HasAny)
+            {
+                return;
+            }
+
+            var value = values[index];
+            target[ticker] =
+            [
+                CompactKLine(value.KdK), CompactKLine(value.KdD), value.KdCrossAge,
+                CompactKLine(value.MacdDif), CompactKLine(value.MacdSignal), CompactKLine(value.MacdHistogram),
+                value.MacdCrossAge
+            ];
+        }
+    }
+
+    /// <summary>
+    /// 一個交易日的技術指標篩選檔；每一列是 <see cref="Fields"/> 順序的位置陣列。
+    /// <see cref="Closed"/> 只有最新一個交易日有內容：盤中遇到換週／換月的第一天時，最新收盤那一週／月已經走完。
+    /// </summary>
+    private sealed record TechnicalScreenExport(string TradingDate)
+    {
+        public int SchemaVersion { get; } = 1;
+
+        public string[] Fields { get; } =
+            ["kdK", "kdD", "kdCrossAge", "macdDif", "macdSignal", "macdHistogram", "macdCrossAge"];
+
+        public SortedDictionary<string, object?[]> Day { get; } = new(StringComparer.Ordinal);
+
+        public SortedDictionary<string, object?[]> Week { get; } = new(StringComparer.Ordinal);
+
+        public SortedDictionary<string, object?[]> Month { get; } = new(StringComparer.Ordinal);
+
+        public TechnicalScreenClosedExport Closed { get; } = new();
+    }
+
+    private sealed record TechnicalScreenClosedExport
+    {
+        public SortedDictionary<string, object?[]> Week { get; } = new(StringComparer.Ordinal);
+
+        public SortedDictionary<string, object?[]> Month { get; } = new(StringComparer.Ordinal);
     }
 
     /// <summary>

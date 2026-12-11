@@ -176,12 +176,15 @@ public sealed class StaticRankingGzipTests
     }
 
     [Fact]
-    public void 排行檔只有兩個寫出點使用gzip且其他輸出維持json()
+    public void 只有排行檔與技術指標篩選檔使用gzip且其他輸出維持json()
     {
         var exporter = ReadRepositoryFile("src", "Invest.Web", "Infrastructure", "StaticSite", "StaticSiteExporter.cs");
 
-        // 呼叫點恰好兩個：期間檔與單日比較檔。
-        Assert.Equal(2, Regex.Count(exporter, @"await WriteGzipJsonAsync\("));
+        // 呼叫點恰好三個：期間檔、單日比較檔、自訂頁的技術指標篩選檔。
+        Assert.Equal(3, Regex.Count(exporter, @"await WriteGzipJsonAsync\("));
+        Assert.Matches(
+            """WriteGzipJsonAsync\(\s*Path\.Combine\(technicalDirectory!, KLineDate\(date\) \+ "\.json\.gz"\)""",
+            exporter);
         Assert.Matches(
             """WriteGzipJsonAsync\(\s*Path\.Combine\(dataDirectory, \$"single-\{comparison\.PeriodDays\}-\{date:yyyy-MM-dd\}\.json\.gz"\)""",
             exporter);

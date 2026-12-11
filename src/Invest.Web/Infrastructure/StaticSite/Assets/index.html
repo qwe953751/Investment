@@ -264,14 +264,18 @@
             </div>
 
             <div class="filter-group" data-view="custom">
-                <span class="filter-label" data-hint="可同時勾選處置股與全額交割；全部代表不依交易限制篩選。">交易限制</span>
-                <div class="checkbox-row" id="custom-status-options"></div>
+                <span class="filter-label" data-hint="處置股、全額交割、停止交易可複選；全部代表不依交易限制篩選。">交易限制</span>
+                <div class="button-row" id="custom-status-options"></div>
             </div>
 
             <div class="filter-group" data-view="custom">
                 <span class="filter-label">搜尋</span>
                 <span class="custom-control" id="custom-search"></span>
             </div>
+
+            <!-- 條件篩選：成交值範圍、營收連續創高（筆記 #93）、KD／MACD（筆記 #94）。內容由 site.js 的 renderCustomScreen() 畫。 -->
+            <section class="custom-screen" id="custom-screen" data-view="custom"
+                     aria-labelledby="custom-screen-title"></section>
 
             <div class="filter-group etf-filter-group" data-view="etf">
                 <span class="filter-label" data-hint="ETF 只依上市／上櫃市場篩選，不套用個股成交值門檻。">市場</span>

@@ -6,6 +6,8 @@ import vm from 'node:vm';
 
 const source = fs.readFileSync(new URL('../src/Invest.Web/Infrastructure/StaticSite/Assets/site.js', import.meta.url), 'utf8');
 const styleSource = fs.readFileSync(new URL('../src/Invest.Web/Infrastructure/StaticSite/Assets/site.css', import.meta.url), 'utf8');
+// 條件篩選的選項、預設值與記憶驗證（筆記 #93、#94）：跳轉與設定還原都會用到。
+const customScreenDefaults = source.slice(source.indexOf('const CUSTOM_SCREEN_RANGES'), source.indexOf('const state = {'));
 function fn(name) {
     const start = source.indexOf(`function ${name}(`);
     assert.ok(start >= 0);
@@ -56,7 +58,7 @@ function defaultsHarness({ daily = '2026-10-13', intraday = '2026-10-14', availa
         TOPIC_SCOPES: [], TOPIC_HEAT_PRESENTATIONS: [], CUSTOM_COLUMNS: [], ETF_COLUMNS: []
     };
     vm.createContext(c);
-    vm.runInContext(['defaultViewForMarkers', 'applyDefaultDataSessions', 'applyStoredSettings'].map(fn).join('\n'), c);
+    vm.runInContext([customScreenDefaults, ...['defaultViewForMarkers', 'applyDefaultDataSessions', 'applyStoredSettings'].map(fn)].join('\n'), c);
     c.applyStoredSettings();
     return c.state;
 }
@@ -94,7 +96,7 @@ function jumpHarness(view, row = null, extra = {}) {
         update(changes) { c.changes = changes; Object.assign(c.state, changes); }
     };
     vm.createContext(c);
-    vm.runInContext(['isCustomIntradayView', 'isEtfIntradayView', 'isIntradayTopicDataView', 'flushPendingTableRows', 'jumpToRankedRow'].map(fn).join('\n'), c);
+    vm.runInContext([customScreenDefaults, ...['isCustomIntradayView', 'isEtfIntradayView', 'isIntradayTopicDataView', 'flushPendingTableRows', 'jumpToRankedRow'].map(fn)].join('\n'), c);
     return c;
 }
 
@@ -119,7 +121,7 @@ function topicRankHarness({ intraday = false, row = null } = {}) {
     vm.runInContext([
         'isCustomIntradayView', 'isEtfIntradayView', 'isIntradayTopicDataView',
         'flushPendingTableRows', 'jumpToRankedRow', 'finishTopicRankingJump', 'jumpToTopicMemberRank'
-    ].map(fn).join('\n'), c);
+    ].map(fn).concat(customScreenDefaults).join('\n'), c);
     return c;
 }
 
@@ -192,7 +194,7 @@ function rankingJumpRenderHarness({ lockedTickers = [], rowTicker = '3081' } = {
         vm.runInContext(`const RANKING_JUMP_HIGHLIGHT_MS = ${duration}; let rankingJumpHighlight = null;`, c);
     vm.runInContext([
         'rankingJumpHighlightForCurrentSelection', 'clearRankingJumpHighlight', 'renderTable', 'jumpToRankedRow'
-    ].map(fn).join('\n'), c);
+    ].map(fn).concat(customScreenDefaults).join('\n'), c);
     return {
         c, timers, tableBody,
         get now() { return now; },
@@ -225,6 +227,7 @@ for (const view of ['daily', 'intraday']) {
         assert.equal(c.state.customThreshold, 0);
         assert.equal(c.state.customPage, 1);
         assert.equal(c.state.customStatusFilters.all, true);
+        assert.deepEqual(JSON.parse(JSON.stringify(c.state.customScreen)), JSON.parse(JSON.stringify(c.defaultCustomScreen())));
     });
 }
 test('自訂盤中其他分頁的鎖定標的仍用盤中搜尋', () => {
@@ -313,6 +316,7 @@ test('離開排行後的舊計時器不會清除新頁籤同代號的搜尋閃�
     const timer = h.timers[0];
 
     h.c.state.view = 'custom';
+    h.c.state.customScreen = h.c.defaultCustomScreen();
     h.c.renderTable();
     const customRow = h.currentRow();
     customRow.classList.add('jump-highlight');

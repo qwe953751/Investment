@@ -976,6 +976,143 @@ body {
     background: var(--surface-hover);
 }
 
+/* 自訂頁的條件篩選：一列一類條件，左邊標籤同寬，右邊控制項換行時仍對齊。 */
+.custom-screen {
+    display: flex;
+    flex-basis: 100%;
+    flex-direction: column;
+    gap: 14px;
+    min-width: 0;
+    padding-top: 16px;
+    border-top: 1px solid var(--border);
+}
+
+.custom-screen-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+}
+
+.custom-screen-title {
+    margin: 0;
+    font-size: 16px;
+}
+
+.custom-screen-count {
+    padding: 2px 10px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    color: var(--text-muted);
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
+}
+
+.custom-screen-count.active {
+    border-color: var(--accent-border);
+    background: var(--accent-bg);
+    color: var(--accent-strong);
+}
+
+.custom-screen-clear {
+    padding: 2px 4px;
+    border: 0;
+    background: none;
+    color: var(--accent);
+    font: inherit;
+    font-size: 13px;
+    cursor: pointer;
+}
+
+.custom-screen-clear:hover,
+.custom-screen-clear:focus-visible {
+    text-decoration: underline;
+}
+
+.custom-screen-row {
+    display: grid;
+    grid-template-columns: 88px minmax(0, 1fr);
+    align-items: start;
+    gap: 12px;
+}
+
+.custom-screen-row > .filter-label {
+    justify-self: start;
+    line-height: 38px;
+}
+
+.custom-screen-body {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 0;
+}
+
+.custom-screen-line,
+.custom-screen-inline {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 16px;
+    min-height: 38px;
+}
+
+.custom-screen-inline {
+    display: inline-flex;
+    flex-wrap: nowrap;
+    gap: 8px;
+}
+
+.custom-screen-line.off .custom-screen-inline,
+.custom-screen-line.off .custom-screen-select {
+    opacity: 0.5;
+}
+
+/* 只有 KD／MACD 兩列對齊下拉選單；營收要連成一句「連續創高 3 個月」，不留空格。 */
+.custom-screen-check.aligned {
+    min-width: 132px;
+}
+
+.custom-screen-line.tight {
+    gap: 8px;
+}
+
+.custom-screen-detail {
+    color: var(--text-muted);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+}
+
+.custom-screen-number {
+    box-sizing: border-box;
+    width: 76px;
+    color: inherit;
+}
+
+.custom-screen-select {
+    box-sizing: border-box;
+}
+
+#custom-screen-kd-condition,
+#custom-screen-macd-condition {
+    width: 248px;
+}
+
+.custom-screen-number:disabled,
+.custom-screen-select:disabled {
+    cursor: not-allowed;
+}
+
+.custom-screen-note {
+    margin: 0;
+    color: var(--text-muted);
+    font-size: 13px;
+}
+
+.custom-screen-note.failed {
+    color: var(--danger);
+}
+
 /* 筆記頁：左邊是可篩選的清單，右邊是固定編輯區。
    資料直接讀寫 notes 表，任何裝置開啟同一站點都會看到相同內容。 */
 .notes-page {
@@ -3152,39 +3289,6 @@ body {
     background: #f3fbf5;
 }
 
-.checkbox-row {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 6px;
-}
-
-.status-filter-row {
-    display: flex;
-    align-items: center;
-    min-height: 22px;
-}
-
-.status-filter-group {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-}
-
-.status-filter-special {
-    padding-left: 0;
-}
-
-.status-filter-group-label {
-    color: var(--text-muted);
-    font-size: 12px;
-    white-space: nowrap;
-}
-
-.status-filter-group-label {
-    font-weight: 600;
-}
-
 .checkbox-option {
     display: inline-flex;
     align-items: center;
@@ -4628,6 +4732,26 @@ button.market-structure-weight-cell {
 .ranking-table.custom-table .col-revenueHigh,
 .ranking-table.custom-table .col-value {
     width: 15%;
+}
+
+/* 勾選 KD／MACD 時多一到兩欄，把原本的欄寬讓一些出來。 */
+.ranking-table.custom-table.technical-table {
+    min-width: 1040px;
+}
+
+.ranking-table.custom-table.technical-table .col-ticker,
+.ranking-table.custom-table.technical-table .col-name,
+.ranking-table.custom-table.technical-table .col-price,
+.ranking-table.custom-table.technical-table .col-revenue {
+    width: 12%;
+}
+
+.ranking-table.custom-table.technical-table .col-close,
+.ranking-table.custom-table.technical-table .col-revenueHigh,
+.ranking-table.custom-table.technical-table .col-value,
+.ranking-table.custom-table.technical-table .col-kd,
+.ranking-table.custom-table.technical-table .col-macd {
+    width: 10%;
 }
 
 .ranking-table.etf-table {
@@ -6457,6 +6581,38 @@ body.revenue-kline-preview-active .kline-popover {
         width: 100%;
     }
 
+    .custom-screen-row {
+        grid-template-columns: minmax(0, 1fr);
+        gap: 4px;
+    }
+
+    .custom-screen-row > .filter-label {
+        line-height: 1.5;
+    }
+
+    .custom-screen-line {
+        gap: 8px 12px;
+    }
+
+    .custom-screen-check.aligned {
+        min-width: 0;
+    }
+
+    .custom-screen-buttons {
+        width: 100%;
+    }
+
+    .custom-screen-inline {
+        flex-wrap: wrap;
+    }
+
+    #custom-screen-kd-condition,
+    #custom-screen-macd-condition {
+        flex: 1 1 170px;
+        width: auto;
+        min-width: 0;
+    }
+
     .etf-time-row {
         gap: 14px;
     }
@@ -6567,6 +6723,10 @@ body.revenue-kline-preview-active .kline-popover {
 
     .ranking-table.custom-table {
         min-width: 780px;
+    }
+
+    .ranking-table.custom-table.technical-table {
+        min-width: 960px;
     }
 
     .ranking-table.etf-table {
