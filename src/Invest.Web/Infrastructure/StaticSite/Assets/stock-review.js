@@ -6,7 +6,7 @@ globalThis.assetStockReviewPreview = (() => {
     const decimals = new Intl.NumberFormat('zh-TW', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     const imported = new Set();
     let accountId = '';
-    let open = false;
+    let reviewRoutePending = query.get('section') === 'stock-review';
     let panel;
 
     function el(tag, text = '', classes = '') {
@@ -456,20 +456,26 @@ globalThis.assetStockReviewPreview = (() => {
 
     function mount(container, view) {
         if (!reviewAccess() || !['台股', '美股'].includes(view.market)) return false;
+
+        if (reviewRoutePending) {
+            state.assetSubtab = 'stock-review';
+            writeSettings();
+            reviewRoutePending = false;
+        }
+
         if (accountId !== view.id) {
             accountId = view.id;
-            open = query.get('section') === 'stock-review';
             panel = undefined;
         }
+        const open = state.assetSubtab === 'stock-review';
         const tabs = el('nav', '', 'stock-review-tabs');
         tabs.setAttribute('aria-label', '帳戶內容');
-        for (const [title, selected] of [['資產與持倉', false], ['選股復盤', true]]) {
+        for (const [title, section] of [['資產與持倉', 'holdings'], ['選股復盤', 'stock-review']]) {
             const button = assetButton(title, 'stock-review-tab', () => {
-                open = selected;
-                renderAssetsDashboard();
+                update({ assetSubtab: section });
                 document.querySelector('.stock-review-tab[aria-current="page"]')?.focus({ preventScroll: true });
             });
-            if (open === selected) button.setAttribute('aria-current', 'page');
+            if (state.assetSubtab === section) button.setAttribute('aria-current', 'page');
             tabs.append(button);
         }
         container.append(tabs);

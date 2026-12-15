@@ -264,7 +264,7 @@ function writeSettingsHarness({ fakeNowIso, markers, marketKey = 'tw' } = {}) {
         SETTINGS_STORAGE_KEY,
         settingsMarkers: markers ?? { dailyDate: '2026-09-16', intradayDate: '2026-09-17' },
         marketSwitchProto: { market: marketKey },
-        state: { view: 'daily', period: 1, sortKey: 'rank', sortDescending: false },
+        state: { view: 'daily', period: 1, sortKey: 'rank', sortDescending: false, assetSubtab: 'stock-review' },
         sessionStorage,
         localStorage,
         Date: fakeNowIso ? FixedDate(fakeNowIso) : Date
@@ -310,6 +310,7 @@ test('writeSettings：兩個 storage 都寫，內容帶著標記、存檔時間�
         assert.equal(record.savedAt, '2026-09-17T10:00:00.000Z');
         assert.equal(record.marketSwitch, 'us');
         assert.equal(record.view, 'daily');
+        assert.equal(record.assetSubtab, 'stock-review');
     }
 });
 
@@ -352,17 +353,17 @@ async function runUrlCleanup({ href, hostname = 'frank-invest.github.io', autolo
     return context.replacedUrl ?? null;
 }
 
-test('網址清理：view／account 用完即清，access 在正式網址上也一併清掉', async () => {
+test('網址清理：view／account／section 用完即清，access 在正式網址上也一併清掉', async () => {
     const result = await runUrlCleanup({
-        href: 'https://frank-invest.github.io/?view=assets&account=a1&access=admin&v=123'
+        href: 'https://frank-invest.github.io/?view=assets&account=a1&section=stock-review&access=admin&v=123'
     });
 
     assert.equal(result, '/?v=123');
 });
 
-test('網址清理：localhost 保留 access 與其他本機專用參數', async () => {
+test('網址清理：localhost 清除一次性的 section，保留 access 與其他本機專用參數', async () => {
     const result = await runUrlCleanup({
-        href: 'http://localhost:5199/?view=assets&account=a1&access=admin&preview=asset-annualized-v1',
+        href: 'http://localhost:5199/?view=assets&account=a1&section=stock-review&access=admin&preview=asset-annualized-v1',
         hostname: 'localhost'
     });
 
@@ -379,9 +380,9 @@ test('網址清理：view=excel 是 Excel 頁本身的網址，不清掉 view／
     assert.equal(result, null);
 });
 
-test('網址清理：key／invite 用完即清，且與 view／account 的清理同一次 replaceState', async () => {
+test('網址清理：key／invite 用完即清，且與 view／account／section 的清理同一次 replaceState', async () => {
     const result = await runUrlCleanup({
-        href: 'https://frank-invest.github.io/?key=secret&view=assets&account=a1',
+        href: 'https://frank-invest.github.io/?key=secret&view=assets&account=a1&section=stock-review',
         autologin: 'secret'
     });
 

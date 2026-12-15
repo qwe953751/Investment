@@ -42,7 +42,7 @@ test('price sorting is limited to the original periods and ETF labels stay week/
 
 function defaultsHarness({ daily = '2026-10-13', intraday = '2026-10-14', available = true, stored = null } = {}) {
     const c = {
-        state: { view: 'intraday', customSource: 'daily', etfSession: 'daily', topicPeriod: 'intraday' },
+        state: { view: 'intraday', customSource: 'daily', etfSession: 'daily', topicPeriod: 'intraday', assetSubtab: 'holdings' },
         settingsMarkers: { dailyDate: daily, intradayDate: intraday },
         hasIntradaySnapshotSource: () => available,
         INTRADAY_TOPIC_PERIOD: 'intraday', DEFAULT_PERIOD: { daily: 1 },
@@ -85,6 +85,11 @@ test('有效手動記憶保留，缺少的欄位採共同預設；CDN-only可恢
     assert.equal(state.etfSession, 'daily');
     assert.equal(state.topicPeriod, 5);
     assert.equal(defaultsHarness({ stored: { view: 'custom' } }).customSource, 'intraday');
+});
+test('資產子頁籤預設資產與持倉，沿用有效記憶並略過未知值', () => {
+    assert.equal(defaultsHarness().assetSubtab, 'holdings');
+    assert.equal(defaultsHarness({ stored: { view: 'custom', assetSubtab: 'stock-review' } }).assetSubtab, 'stock-review');
+    assert.equal(defaultsHarness({ stored: { view: 'custom', assetSubtab: 'unknown' } }).assetSubtab, 'holdings');
 });
 function jumpHarness(view, row = null, extra = {}) {
     const c = {

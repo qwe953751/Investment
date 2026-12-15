@@ -2857,6 +2857,7 @@ const state = {
     sortKey: 'rank',
     sortDescending: false,
     priceSortPeriod: 'day',
+    assetSubtab: 'holdings',
     // 每個主頁籤各記自己的期間與排序。盤中 5 日、盤後前一交易日是不同問題，
     // 不能在切換時硬套預設，也不能讓自訂頁或 ETF 頁的排序污染排行榜。
     viewPreferences: defaultViewPreferences()
@@ -6078,6 +6079,10 @@ function applyStoredSettings() {
             state.sortKey = state.etfSortKey;
             state.sortDescending = state.etfSortDescending;
         }
+    }
+
+    if (['holdings', 'stock-review'].includes(stored.assetSubtab)) {
+        state.assetSubtab = stored.assetSubtab;
     }
 
     if (CUSTOM_DATA_SOURCES.some(source => source.key === stored.customSource)
@@ -38195,7 +38200,7 @@ async function start() {
     // 之後每次重新整理、版本自動重載也不會被這些一次性參數蓋掉操作記憶。
     //
     // - key／invite：沒有 key 時則靠 restoreSession() 的 refresh token 記得住，不用再帶著這段網址。
-    // - view／account：Excel「返回持倉」等導頁動作用的一次性指令，2026-09-17 查出
+    // - view／account／section：Excel「返回持倉」與復盤導頁等一次性指令，2026-09-17 查出
     //   套用後不清掉的話會一路蓋掉操作記憶——切到別的頁籤、重新整理又被這個網址參數帶回去。
     //   `view=excel` 例外，那是 Excel 頁本身的網址，不能清。
     // - access：只有 localhost 會讀它做權限預覽，正式網址上這個參數本來就不起作用，
@@ -38210,7 +38215,7 @@ async function start() {
     }
 
     if (!ASSET_EXCEL_VIEW) {
-        for (const param of ['view', 'account']) {
+        for (const param of ['view', 'account', 'section']) {
             if (cleanUrl.searchParams.has(param)) {
                 cleanUrl.searchParams.delete(param);
                 cleanUrlChanged = true;
