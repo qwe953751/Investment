@@ -1,0 +1,91 @@
+/* Uses the existing site tokens, account cards, buttons, and table styles. */
+.stock-review-tabs { display:flex; gap:20px; border-bottom:1px solid var(--line, #dbe4ef); }
+.stock-review-tab { background:none; border:0; color:var(--text-secondary); cursor:pointer; padding:10px 4px; font:inherit; }
+.stock-review-tab[aria-current] { border-bottom:3px solid var(--accent); color:var(--accent); font-weight:700; }
+.stock-review-card { min-width:0; display:grid; grid-template-columns:minmax(0,1fr); gap:18px; }
+.stock-review-header,.stock-review-controls,.stock-review-ranges,.stock-review-block-heading {
+    display:flex; align-items:center; flex-wrap:wrap; gap:8px;
+}
+.stock-review-header,.stock-review-block-heading { justify-content:space-between; }
+.stock-review-header h2,.stock-review-block h3 { margin:0 0 4px; }
+.stock-review-ranges { gap:4px; }
+.stock-review-ranges [aria-pressed="true"] { color:var(--accent); border-color:var(--accent); background:#eff6ff; }
+.stock-review-date-control { display:flex; gap:5px; align-items:center; font-size:.85rem; color:var(--text-secondary); }
+.stock-review-through { max-width:140px; min-height:38px; padding:5px; border:1px solid #aeb8c8; border-radius:6px; font:inherit; }
+.stock-review-copy,.stock-review-status { margin:0; color:var(--text-secondary); font-size:.875rem; }
+.stock-review-status:not(:empty) { padding:9px 12px; border-radius:7px; background:#eff6ff; }
+.stock-review-status:empty { display:none; }
+.stock-review-metrics { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:10px; }
+.stock-review-metric,.stock-review-block,.stock-review-memo { border:1px solid #dbe4ef; border-radius:8px; min-width:0; }
+.stock-review-metric { padding:13px 14px; background:#f8fafc; display:grid; gap:5px; }
+.stock-review-metric strong { font-size:1.24rem; font-variant-numeric:tabular-nums; }
+.stock-review-metric h3 { margin:0; font-size:.9rem; }
+.stock-review-metric small,.stock-review-symbol small { color:var(--text-secondary); }
+.stock-review-split { display:grid; grid-template-columns:minmax(0,1.45fr) minmax(0,1fr); gap:12px; align-items:start; }
+.stock-review-block { padding:13px; }
+.stock-review-block-heading,.stock-review-detail-copy { margin-bottom:8px; }
+.stock-review-detail-meta { display:flex; align-items:baseline; gap:4px 9px; flex-wrap:wrap; margin:8px 0 12px;
+    padding:8px; background:#f4f8ff; border-radius:6px; color:var(--text-secondary); font-size:.85rem; }
+.stock-review-scroll { width:100%; overflow-x:auto; }
+.stock-review-table { margin:0; font-variant-numeric:tabular-nums; }
+.stock-review-table td,.stock-review-table th { text-align:left; white-space:nowrap; }
+.stock-review-date-button { padding:3px 6px; min-height:30px; white-space:nowrap; border-color:transparent; color:var(--accent); }
+.stock-review-date-button[aria-pressed="true"] { border-color:var(--accent); background:#eff6ff; font-weight:700; }
+.stock-review-symbol { display:grid; gap:2px; white-space:normal; min-width:70px; overflow-wrap:anywhere; }
+.stock-review-label { border:1px solid #bfd0e5; border-radius:5px; padding:2px 5px; color:var(--text-secondary); font-size:.82rem; }
+.stock-review-return-compact { display:none; }
+.stock-review-block .stock-review-scroll { max-height:32rem; }
+.stock-review-block .stock-review-table thead th { position:sticky; top:0; z-index:1; }
+.stock-review-empty,.stock-review-exits { margin:10px 0 0; padding:9px; background:#f8fafc; border-radius:6px; }
+.stock-review-memo { padding:10px 13px; }
+.stock-review-memo summary { cursor:pointer; }
+.stock-review-memo-form { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:end; gap:8px; margin-top:10px; }
+.stock-review-memo-form label { min-width:0; display:grid; gap:4px; }
+.stock-review-memo-form input { width:100%; font:inherit; padding:7px; min-height:38px; border:1px solid #aeb8c8; border-radius:6px; }
+@media (max-width:840px) {
+    .stock-review-split { grid-template-columns:minmax(0,1fr); }
+    .stock-review-metrics { grid-template-columns:repeat(2,minmax(0,1fr)); }
+    .stock-review-details { scroll-margin-top:12px; }
+}
+@media (max-width:520px) {
+    .stock-review-cell-quantity,.stock-review-return-full { display:none; }
+    .stock-review-return-compact { display:inline; }
+    .stock-review-cell-date,.stock-review-cell-count,.stock-review-cell-move,.stock-review-cell-return {
+        padding-inline:5px !important; white-space:nowrap !important;
+    }
+    .stock-review-cell-return { font-variant-numeric:tabular-nums; }
+}
+@media (max-width:400px) {
+    .stock-review-metric { padding:8px; }
+    .stock-review-block { padding:9px; }
+    .stock-review-controls,.stock-review-header { align-items:flex-start; }
+}
+
+.stock-review-date-cell { display:flex; align-items:center; gap:4px; }
+.stock-review-simulated { color:#526681; font-size:.72rem; padding:1px 4px; border-radius:3px; background:#eef3fa; }
+@media (max-width:520px) {
+    .stock-review-date-cell { display:grid; gap:0; justify-items:start; }
+    .stock-review-simulated { margin-inline-start:6px; }
+}
+
+
+.stock-review-note-button { display:block; max-width:100%; min-height:30px; padding:3px 6px; text-align:left;
+    border-color:transparent; color:var(--accent); white-space:pre-wrap; white-space:break-spaces; overflow-wrap:anywhere; }
+.stock-review-note-dialog { box-sizing:border-box; width:min(480px,calc(100% - 32px)); border:1px solid #dbe4ef;
+    border-radius:10px; padding:18px; color:var(--text); background:var(--surface); }
+.stock-review-note-dialog::backdrop { background:rgba(18,34,53,.45); }
+.stock-review-note-form { display:grid; gap:10px; }
+.stock-review-note-form h3,.stock-review-day-note { margin:0; }
+.stock-review-note-form label { display:grid; gap:6px; }
+.stock-review-note-form textarea { box-sizing:border-box; width:100%; padding:8px; border:1px solid #aeb8c8;
+    border-radius:6px; color:inherit; font:inherit; resize:vertical; }
+.stock-review-note-actions { display:flex; justify-content:flex-end; gap:8px; }
+.stock-review-day-note { margin-bottom:10px; white-space:pre-wrap; white-space:break-spaces; overflow-wrap:anywhere; }
+@media (max-width:520px) {
+    .stock-review-table .stock-review-cell-note { padding-inline:3px; }
+    .stock-review-cell-note .stock-review-note-button { padding-inline:3px; }
+}
+
+.stock-review-table .stock-review-cell-count,
+.stock-review-simulated { white-space:nowrap; }
+.stock-review-table .stock-review-cell-count { min-width:2.75rem; }

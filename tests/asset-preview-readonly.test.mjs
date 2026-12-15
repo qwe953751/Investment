@@ -16,11 +16,13 @@ test('本機資產樣版阻止外部寫入，只允許讀取與本機計算', as
     }
     await assert.rejects(context.window.fetch('https://example.test/preview/calculate',{method:'POST'}),/阻止寫入/);
     await assert.rejects(context.window.fetch('https://example.test/preview/value-flows',{method:'POST'}),/阻止寫入/);
+    await assert.rejects(context.window.fetch('https://example.test/preview/stock-review',{method:'POST'}),/阻止寫入/);
     assert.equal(calls.length,0);
     await context.window.fetch('https://example.test/rest/v1/assets');
     await context.window.fetch('/preview/calculate',{method:'POST'});
     await context.window.fetch('/preview/value-flows',{method:'POST'});
-    assert.equal(calls.length,3);
+    await context.window.fetch('/preview/stock-review',{method:'POST'});
+    assert.equal(calls.length,4);
 });
 
 test('舊版出入金開關切換兩種曲線口徑，補登仍按入帳日計算績效', () => {

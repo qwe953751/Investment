@@ -34,7 +34,9 @@ LEGACY_PROTECTED = (
     'ocr_jobs', 'ocr_user_routing', 'ocr_workers',
 )
 PERFORMANCE_VALUATIONS = 'asset_performance_valuations'
-PROTECTED = (*LEGACY_PROTECTED, PERFORMANCE_VALUATIONS)
+STOCK_REVIEW = 'asset_stock_review'
+VALUATION_PROTECTED = (*LEGACY_PROTECTED, PERFORMANCE_VALUATIONS)
+PROTECTED = (*VALUATION_PROTECTED, STOCK_REVIEW)
 # material_events 不在 pg_dump 裡，但有自己的每日檔案（見 export_material_events），不是不備份。
 MATERIAL_EVENTS = 'material_events'
 OMITTED = ('daily_quotes', 'intraday_quotes', 'intraday_runs', 'intraday_topic_heat',
@@ -372,7 +374,7 @@ def create(directory):
               and d.objid=c.oid and d.deptype='e');"""))
         public_tables = sorted(set(tables) - set(OMITTED + PRIVATE + PROTECTED))
         audit_rls(public, public_tables + [MATERIAL_EVENTS])
-        protected_tables = PROTECTED if PERFORMANCE_VALUATIONS in tables else LEGACY_PROTECTED
+        protected_tables = (*LEGACY_PROTECTED, *(name for name in (PERFORMANCE_VALUATIONS, STOCK_REVIEW) if name in tables))
         audit_rls(protected, protected_tables)
         public_counts = read_counts(public, public_tables)
         protected_counts = read_counts(protected, protected_tables)
@@ -454,7 +456,7 @@ def validate(path, max_age=None, decrypt=False):
         if digest(data) != info['sha256'] or len(data) != info['bytes']:
             raise ValueError('backup file digest/size mismatch')
         content[name] = data
-    if set(manifest['protectedRows']) not in (set(LEGACY_PROTECTED), set(PROTECTED)):
+    if set(manifest['protectedRows']) not in (set(LEGACY_PROTECTED), set(VALUATION_PROTECTED), set(PROTECTED)):
         raise ValueError('protected table coverage mismatch')
     if manifest.get('materialEvents'):
         verify_material_chain(path.parent, manifest['materialEvents'])

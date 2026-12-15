@@ -1073,6 +1073,7 @@ const AUTHENTICATED_FETCH_TABLES = new Set([
     'asset_operation_group_columns',
     'asset_operation_sync_state',
     'asset_operation_snapshots',
+    'asset_stock_review',
     'asset_performance_valuations'
 ]);
 
@@ -11130,7 +11131,8 @@ async function fetchAssetLatestUsdTwdRate() {
 // 失敗也記一次時間，否則連不上資料庫時每一格 tick 都會再試一遍。
 // 失敗時刻意保留上一次讀到的東西：畫面不該因為一次讀取失敗就整個清空。
 async function refreshAssets({ persistSnapshots = true } = {}) {
-    lastAssetsLoadedAt = Date.now();
+    const requestedAt = Date.now();
+    lastAssetsLoadedAt = requestedAt;
 
     if (ASSET_ANNUALIZED_LOCAL_PREVIEW) {
         loadAssetAnnualPreviewData();
@@ -11205,6 +11207,10 @@ async function refreshAssets({ persistSnapshots = true } = {}) {
         }
 
         assetsLoadError = null;
+        if (globalThis.assetStockReviewPreview) {
+            const owner = assetActiveOwner();
+            if (owner) void globalThis.assetStockReviewPreview.sync(assetAccountsOf(owner.id), data.holdings, requestedAt);
+        }
     } catch {
         assetsLoadError = '讀不到資產資料，可能是資料庫連線問題；稍後會自動重試。';
     }
@@ -20972,6 +20978,9 @@ function makeAssetAccountDetails(owner, view) {
     copy.append(title, subtitle);
     heading.append(assetButton('← 返回 Dashboard', 'asset-secondary-button', returnToAssetDashboard), copy);
 
+    content.append(heading);
+    if (globalThis.assetStockReviewPreview?.mount(content, view)) return content;
+
     const metrics = document.createElement('section');
     metrics.className = 'asset-preview-metrics asset-account-metrics';
     const annualPreviewRows = assetAnnualPreviewRowsFor(view);
@@ -21013,7 +21022,7 @@ function makeAssetAccountDetails(owner, view) {
     const lower = document.createElement('div');
     lower.className = 'asset-account-lower';
     lower.append(makeAssetHoldings(view), makeAssetScreenshotFlow(view));
-    content.append(heading, metrics);
+    content.append(metrics);
 
     if (assetAnnualPreviewExpanded) {
         content.append(makeAssetAnnualPreviewSection(view, annualPreviewRows));

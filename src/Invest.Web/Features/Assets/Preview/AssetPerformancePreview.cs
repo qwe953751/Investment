@@ -14,12 +14,20 @@ public static class AssetPerformancePreview
             app.Environment.ContentRootPath, "..", "..", "artifacts", "asset-preview-private", "cash-flow-valuations.json")));
         using var client = new HttpClient(new HttpClientHandler { UseProxy = false,
             AutomaticDecompression = DecompressionMethods.All });
+        var journalPath = Path.GetFullPath(Path.Combine(app.Environment.ContentRootPath, "..", "..",
+            "artifacts", "asset-preview-private", "stock-review-daily.json"));
+        using var stockReview = new StockReviewPreview(client, journalPath);
         app.Urls.Clear();
         app.Urls.Add("http://127.0.0.1:5263");
         app.Run(async context =>
         {
             context.Response.Headers.CacheControl = "no-store";
             var path = context.Request.Path.Value ?? "/";
+            if (path == "/preview/stock-review" && context.Request.Method == "POST")
+            {
+                await stockReview.HandleAsync(context);
+                return;
+            }
             if (path == "/preview/value-flows" && context.Request.Method == "POST")
             {
                 var input = await context.Request.ReadFromJsonAsync<AssetCashFlowValuationStore.Input>();
@@ -41,6 +49,8 @@ public static class AssetPerformancePreview
             {
                 context.Response.ContentType = "application/javascript; charset=utf-8";
                 await context.Response.WriteAsync(await File.ReadAllTextAsync(Path.Combine(directory, "readonly.js"))
+                    + "\n" + await File.ReadAllTextAsync(Path.Combine(directory, "stock-review-records.js"))
+                    + "\n" + await File.ReadAllTextAsync(Path.Combine(assets, "stock-review.js"))
                     + "\n" + AssetPerformanceFormulas.BrowserModule()
                     + "\n" + await File.ReadAllTextAsync(Path.Combine(assets, "site.js"))
                     + "\n" + await File.ReadAllTextAsync(Path.Combine(assets, "asset-performance-ui.js"))
@@ -58,12 +68,20 @@ public static class AssetPerformancePreview
                     var html = await response.Content.ReadAsStringAsync();
                     await context.Response.WriteAsync(html);
                 }
+                else if (path == "/site.css" && response.IsSuccessStatusCode)
+                {
+                    await context.Response.WriteAsync(await response.Content.ReadAsStringAsync()
+                        + "\n" + await File.ReadAllTextAsync(Path.Combine(assets, "stock-review.css")));
+                }
                 else await response.Content.CopyToAsync(context.Response.Body);
             }
             catch (HttpRequestException)
             { context.Response.StatusCode = 502; await context.Response.WriteAsync("無法讀取正式網站的公開靜態資產，請檢查網路。"); }
         });
-        await app.RunAsync();
+        using var stopDaily = CancellationTokenSource.CreateLinkedTokenSource(app.Lifetime.ApplicationStopping);
+        var daily = stockReview.RunDailyAsync(stopDaily.Token);
+        try { await app.RunAsync(); }
+        finally { await stopDaily.CancelAsync(); await daily; }
     }
 
 }

@@ -1,0 +1,37 @@
+name: 持倉復盤快照
+
+on:
+  schedule:
+    - cron: '17 18,23 * * *'
+      timezone: Asia/Taipei
+    - cron: '23 18,23 * * *'
+      timezone: America/New_York
+  workflow_dispatch:
+    inputs:
+      market:
+        description: '同步市場'
+        type: choice
+        options: [all, tw, us]
+        default: all
+
+permissions:
+  contents: read
+
+concurrency:
+  group: asset-stock-review
+  cancel-in-progress: false
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - name: 保存正式持倉與計算復盤
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+          REVIEW_MARKET: ${{ inputs.market || (github.event.schedule == '17 18,23 * * *' && 'tw' || 'us') }}
+        run: dotnet run --project src/Invest.Web -c Release -- stock-review-sync "$REVIEW_MARKET"

@@ -1302,7 +1302,7 @@ public sealed class StaticSiteExporter(
             }
 
             var fileName = resourceName[prefix.Length..];
-            if (fileName == "asset-performance-ui.js") continue;
+            if (fileName is "asset-performance-ui.js" or "stock-review.js" or "stock-review.css") continue;
             var path = Path.Combine(outputDirectory, fileName);
 
             await using var source = assembly.GetManifestResourceStream(resourceName)!;
@@ -1324,10 +1324,21 @@ public sealed class StaticSiteExporter(
                 using var reader = new StreamReader(source);
                 await using var uiSource = assembly.GetManifestResourceStream(prefix + "asset-performance-ui.js")!;
                 using var uiReader = new StreamReader(uiSource);
+                await using var reviewSource = assembly.GetManifestResourceStream(prefix + "stock-review.js")!;
+                using var reviewReader = new StreamReader(reviewSource);
                 await File.WriteAllTextAsync(path,
                     Invest.Web.Features.Assets.Services.AssetPerformanceFormulas.BrowserModule()
+                    + await reviewReader.ReadToEndAsync(cancellationToken) + "\n"
                     + await reader.ReadToEndAsync(cancellationToken) + "\n"
                     + await uiReader.ReadToEndAsync(cancellationToken), cancellationToken);
+            }
+            else if (fileName == "site.css")
+            {
+                using var reader = new StreamReader(source);
+                await using var reviewCss = assembly.GetManifestResourceStream(prefix + "stock-review.css")!;
+                using var reviewReader = new StreamReader(reviewCss);
+                await File.WriteAllTextAsync(path, await reader.ReadToEndAsync(cancellationToken) + "\n"
+                    + await reviewReader.ReadToEndAsync(cancellationToken), cancellationToken);
             }
             else
             {
