@@ -604,7 +604,15 @@ jobs:
               echo "MOPS 公告快取取自公開版本 $version；export 會驗證格式與日期範圍。"
               sha256sum "$REVENUE_ANNOUNCEMENTS_CACHE_FILE"
           fi
-          dotnet run -c Release --project src/Invest.Web -- export "$GITHUB_WORKSPACE/publish/site"
+          # 無增量重建避免以過期的內嵌前端資源產生靜態網站；export 明確使用剛建好的組件。
+          dotnet build -c Release --no-restore --no-incremental src/Invest.Web/Invest.Web.csproj
+          dotnet run --no-build -c Release --project src/Invest.Web -- export "$GITHUB_WORKSPACE/publish/site"
+          bundle="$GITHUB_WORKSPACE/publish/site/site.js"
+          if ! grep -Fq "assetSubtab: 'holdings'" "$bundle" \
+              || ! grep -Fq "reviewRoutePending" "$bundle"; then
+              echo "::error::匯出的 site.js 未包含資產子頁籤預設／記憶邏輯，中止發布。" >&2
+              exit 1
+          fi
           # 驗真正要發布的檔案，不能只驗收集階段的暫存投影。
           manifest="$GITHUB_WORKSPACE/publish/site/manifest.json"
           payload="$GITHUB_WORKSPACE/publish/site/data/etf-dividends.json"

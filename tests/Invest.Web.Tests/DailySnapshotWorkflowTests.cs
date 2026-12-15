@@ -548,6 +548,12 @@ public sealed class DailySnapshotWorkflowTests
         Assert.True(
             text.IndexOf("name: 驗證前端與工作流程契約", StringComparison.Ordinal) < text.IndexOf("name: 輸出靜態網站", StringComparison.Ordinal));
 
+        var export = Step(steps, "輸出靜態網站");
+        Assert.Contains("dotnet build -c Release --no-restore --no-incremental src/Invest.Web/Invest.Web.csproj", export, StringComparison.Ordinal);
+        Assert.Contains("dotnet run --no-build -c Release --project src/Invest.Web -- export", export, StringComparison.Ordinal);
+        Assert.Contains("assetSubtab: 'holdings'", export, StringComparison.Ordinal);
+        Assert.Contains("reviewRoutePending", export, StringComparison.Ordinal);
+
         // 凡是依賴 export 成功、會把結果送到網站或盤中 CDN 的步驟，都必須帶同一段門檻。
         var downstream = steps.Where(step => step.Contains("steps.export_site.outcome == 'success'", StringComparison.Ordinal)).ToArray();
         Assert.Equal(4, downstream.Length);
