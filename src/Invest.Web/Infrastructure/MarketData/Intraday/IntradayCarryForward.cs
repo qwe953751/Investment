@@ -189,3 +189,13 @@ public sealed class IntradayCarryForward
         return carried.Count == 0 ? fresh : [.. fresh, .. carried];
     }
 }
+
+/// <summary>個股盤中輪次的通知與完整行情品質條件。</summary>
+internal readonly record struct IntradayStockCoverage(int Requested, int Available, IntradayCarryForward.CarryReport Carry)
+{
+    internal const double MinimumQuoteShare = 0.8;
+    internal bool HasMinimumQuotes => Requested > 0 && Available >= Math.Ceiling(Requested * MinimumQuoteShare);
+    internal bool HasExcessiveBatchLoss => Carry.Missing > Requested * MisIntradayClient.BatchLossWarningShare;
+    internal bool CanPublish => HasMinimumQuotes && Carry.CarriedMissing >= Carry.Missing * IntradayCarryForward.MinCarryShare;
+    internal bool NeedsWarning => HasExcessiveBatchLoss || !CanPublish;
+}

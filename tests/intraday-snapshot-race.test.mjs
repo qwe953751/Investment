@@ -139,3 +139,71 @@ test('當日盤中快照逾時才顯示提醒，復原和正常收盤後不提�
     assert.equal(staleText('2026-12-16', '2026-12-16T15:04:00+08:00', new Date('2026-12-16T15:20:00+08:00')), '');
     assert.equal(staleText('2026-12-18', '2026-12-18T13:34:00+08:00', new Date('2026-12-19T11:04:00+08:00')), '');
 });
+
+test('盤中榜單採用當日開盤後有成交的快照，盤前或昨日資料改用盤後備援', () => {
+    const context = {
+        SESSION_START_MINUTE: 9 * 60,
+        TAIPEI_CLOCK: new Intl.DateTimeFormat('en-GB', {
+            timeZone: 'Asia/Taipei', hour: '2-digit', minute: '2-digit', hour12: false
+        }),
+        TAIPEI_DATE: new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei' }),
+        isRankedIntradayRawRow: row => row.kind !== 'etf'
+    };
+    vm.runInNewContext([
+        functionSource('parseHourMinute'),
+        functionSource('hasUsableIntradayRanking')
+    ].join('\n'), context);
+
+    const now = new Date('2026-12-16T11:04:00+08:00');
+    const today = { trade_date: '2026-12-16', captured_at: '2026-12-16T09:01:00+08:00' };
+    const rows = [{ symbol: '2330', turnover: 500 }];
+    assert.equal(context.hasUsableIntradayRanking(rows, today, now), true);
+    assert.equal(context.hasUsableIntradayRanking(rows, { ...today, captured_at: '2026-12-16T08:57:00+08:00' }, now), false);
+    assert.equal(context.hasUsableIntradayRanking(rows, { ...today, trade_date: '2026-12-15' }, now), false);
+    assert.equal(context.hasUsableIntradayRanking([{ symbol: '0050', kind: 'etf', turnover: 500 }], today, now), false);
+    assert.equal(context.hasUsableIntradayRanking([{ symbol: '2330', turnover: 0 }], today, now), false);
+    assert.equal(context.hasUsableIntradayRanking(null, today, now), false);
+});
+
+test('設定 CDN 的盤中排行遇到 CDN 失敗時保留快照並按原週期重試，零全市場 REST 請求', async () => {
+    let cdnRequests = 0;
+    let restRequests = 0;
+    const context = {
+        intradayCdn: {}, supabase: {}, intradayCdnDegraded: false,
+        intradayRaw: null, intradaySummary: null,
+        intradayRefreshMs: 120_000, intradayRawLoadedAt: 0, lastIntradayLoadedAt: 0,
+        console: { warn() {}, info() {} },
+        fetchIntradayCdnSnapshot: async () => { cdnRequests += 1; throw new Error('CDN offline'); },
+        fetchIntradayRows: async () => { restRequests += 1; return []; },
+        fetchIntradaySummary: async () => ({})
+    };
+    vm.runInNewContext([
+        functionSource('intradayIsStale'),
+        'async ' + functionSource('ensureIntradaySnapshotResult')
+    ].join('\n'), context);
+    assert.equal(await context.ensureIntradaySnapshotResult(true, false, false), false);
+    assert.equal(await context.ensureIntradaySnapshotResult(true, false, false), false);
+    assert.equal(cdnRequests, 1);
+
+    context.intradayRaw = [{ symbol: '2330', turnover: 500 }];
+    context.intradaySummary = { trade_date: '2026-12-16' };
+    assert.equal(await context.ensureIntradaySnapshotResult(true, true, false), true);
+    assert.equal(cdnRequests, 2);
+    assert.equal(restRequests, 0);
+});
+
+test('盤中無有效快照會保持盤中頁籤並載入最近一個完整盤後交易日', async () => {
+    const calls = [];
+    const context = {
+        dates: ['2026-12-14', '2026-12-15'], intradayRawRevision: 3, intradayRaw: null, intradaySummary: null,
+        state: { view: 'intraday' },
+        ensureIntradaySnapshot: async () => false,
+        rankingJobIsCurrent: () => true,
+        hasUsableIntradayRanking: () => false,
+        loadCloseRanking: async (job, fallbackDate) => { calls.push([job.selection.view, fallbackDate]); }
+    };
+    vm.runInNewContext('async ' + functionSource('loadIntradayResult'), context);
+    await context.loadIntradayResult({ selection: context.state }, false);
+    assert.deepEqual(calls, [['intraday', '2026-12-15']]);
+    assert.equal(context.state.view, 'intraday');
+});

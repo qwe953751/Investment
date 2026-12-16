@@ -399,16 +399,7 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      # 先用正式收集器的完整市場清單與批次邏輯探測一次。
-      # 單問 2330 只能證明單一小請求可用，不能代表 150 檔批次都能通；
-      # 正常模式先探測。復原模式由正式收集的首輪直接做全市場驗證，避免重複向 MIS 取同一批資料。
-      - name: 探一下 MIS 全市場批次
-        id: probe
-        if: steps.wait.outputs.collect == 'true' && steps.wait.outputs.mode != 'tail' && vars.INTRADAY_MIS_RECOVERY != 'true'
-        env:
-          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
-        run: dotnet run -c Release --project src/Invest.Web -- intraday --probe
-
+      # 直接進入實際收集。覆蓋率由同一輪資料判斷，缺漏告警不影響下一輪。
       # 收集器自己撐到 13:35；單輪失敗會在連續三輪後快速退出，
       # 讓警報步驟留下線索並交給下一個 runner。整場都問得到 MIS、只是日期一直停在上一個交易日，
       # 才算休市、正常結束。
@@ -445,7 +436,6 @@ jobs:
           SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           INTRADAY_ALERT_DIAGNOSTIC: ${{ runner.temp }}/intraday-alert.txt
-          PROBE_OUTCOME: ${{ steps.probe.outcome }}
           COLLECT_OUTCOME: ${{ steps.collect.outcome }}
           TAIL_OUTCOME: ${{ steps.tail.outcome }}
         run: |
@@ -456,7 +446,6 @@ jobs:
                   message="$(cat "$INTRADAY_ALERT_DIAGNOSTIC")"
               else
                   step="前置步驟或收集流程"
-                  if [ "$PROBE_OUTCOME" = failure ]; then step="MIS 全市場批次探測"; fi
                   if [ "$COLLECT_OUTCOME" = failure ]; then step="收集盤中報價"; fi
                   if [ "$TAIL_OUTCOME" = failure ]; then step="收集興櫃尾段"; fi
                   message="$step 未正常完成，未取得詳細診斷，請查看執行紀錄。"

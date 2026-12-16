@@ -238,7 +238,7 @@ public class MisIntradayBatchingTests
 /// <summary>
 /// 2026-10-05 實測：單批在三次重試後仍失敗的機率約 2%，十四批一輪就有約四分之一的機率整輪作廢。
 /// 失敗的批次現在記為缺席、其他批次照常收，由呼叫端沿用上一輪報價補洞；
-/// 缺席太多（MIS 本身不健康）仍然讓整輪失敗。
+/// 大量缺漏會交給收集器告警，仍回傳已取得的行情。
 /// </summary>
 public class MisIntradayFailureToleranceTests
 {
@@ -289,22 +289,57 @@ public class MisIntradayFailureToleranceTests
     }
 
     [Fact]
-    public async Task 缺席超過兩成五代表MIS不健康整輪照舊失敗()
+    public async Task 缺席超過兩成五仍回傳已取得的報價供收集器告警()
     {
         var universe = StockUniverse(600);
-
-        // 一半的請求都失敗。
-        var calls = 0;
-        var handler = new ScriptedHandler(_ => ++calls % 2 == 0 ? Reply.Blank : Reply.Ok);
-        // 每一批都會重試，所以改成「某幾批永遠失敗」：這裡讓第 2、4 批永遠失敗（5 批裡 2 批）。
         var batches = MisIntradayClient.BuildBatches(universe, includeMarketIndices: true);
         var failing = batches[1].Concat(batches[3]).Select(item => item.Ticker).ToHashSet();
-        handler = new ScriptedHandler(exCh => failing.Any(t => exCh.Contains(t)) ? Reply.Blank : Reply.Ok);
+        var handler = new ScriptedHandler(exCh => failing.Any(t => exCh.Contains(t)) ? Reply.Blank : Reply.Ok);
 
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
-            () => NewClient(handler).GetQuotesAsync(universe));
+        var snapshot = await NewClient(handler).GetQuotesAsync(universe);
 
-        Assert.Contains("整批讀取失敗", exception.Message, StringComparison.Ordinal);
+        Assert.Equal(failing, snapshot.MissingTickers.Select(item => item.Ticker).ToHashSet());
+        Assert.Equal(universe.Length - failing.Count, snapshot.Quotes.Count);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(50)]
+    public async Task 復原拆成兩半時只列出失敗的半批(int failedOffset)
+    {
+        var universe = StockUniverse(100);
+        var failed = universe.Skip(failedOffset).Take(50).ToHashSet();
+        var handler = new ScriptedHandler(channels =>
+            failed.Any(item => channels.Contains(item.Ticker, StringComparison.Ordinal)) ? Reply.Blank : Reply.Ok);
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["IntradayMis:Recovery"] = "true"
+        }).Build();
+        var client = new MisIntradayClient(new HttpClient(handler), NullLogger<MisIntradayClient>.Instance, config)
+        {
+            RetryDelayUnit = TimeSpan.Zero
+        };
+
+        var snapshot = await client.GetQuotesAsync(universe);
+
+        Assert.Equal(failed, snapshot.MissingTickers.ToHashSet());
+        Assert.Equal(universe.Where(item => !failed.Contains(item)).Select(item => item.Ticker),
+            snapshot.Quotes.Select(quote => quote.Ticker));
+    }
+
+    [Theory]
+    [InlineData(25, 25, 100, false, true)]
+    [InlineData(30, 30, 100, true, true)]
+    [InlineData(30, 0, 70, true, false)]
+    [InlineData(10, 0, 90, true, false)]
+    public void 兩成五門檻只決定告警_發布依覆蓋率與補足品質(
+        int missing, int carried, int available, bool shouldWarn, bool canPublish)
+    {
+        var coverage = new IntradayStockCoverage(100, available,
+            new IntradayCarryForward.CarryReport(missing, carried, 0, 0));
+
+        Assert.Equal(shouldWarn, coverage.NeedsWarning);
+        Assert.Equal(canPublish, coverage.CanPublish);
     }
 
     [Fact]

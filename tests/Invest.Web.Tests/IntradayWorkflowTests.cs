@@ -14,17 +14,15 @@ public sealed class IntradayWorkflowTests
     }
 
     [Fact]
-    public void MIS探測必須驗證全市場而不是只問單一2330()
+    public void 正式收集用同一輪檢查覆蓋率_前置探測不得擋住正式收集()
     {
         var workflow = ReadIntradayWorkflow();
+        var program = File.ReadAllText(Path.Combine(FindRepositoryRoot(), "src", "Invest.Web", "Program.cs"));
 
-        Assert.Contains("intraday --probe", workflow, StringComparison.Ordinal);
-        Assert.Contains("SUPABASE_DB_URL", workflow, StringComparison.Ordinal);
-        Assert.DoesNotContain("ex_ch=tse_2330.tw", workflow, StringComparison.Ordinal);
-        Assert.DoesNotContain(
-            "continue-on-error: true",
-            Slice(workflow, "- name: 探一下 MIS 全市場批次", "- name: 收集盤中報價"),
-            StringComparison.Ordinal);
+        Assert.DoesNotContain("intraday --probe", workflow, StringComparison.Ordinal);
+        Assert.Contains("intraday --loop", workflow, StringComparison.Ordinal);
+        Assert.Contains("if (snapshot.TradeDate == today && coverage.NeedsWarning)", program, StringComparison.Ordinal);
+        Assert.Contains("await UpdateCoverageAlertAsync(warning)", program, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -339,7 +337,7 @@ public sealed class IntradayWorkflowTests
     /// <summary>
     /// 2026-10-05：十四批請求裡任何一批在重試三次後仍失敗，整輪 2,400 檔就全部丟掉，
     /// 125 輪裡丟了 30 輪、最長畫面停 12 分鐘。個股那一路改成沿用上一輪剛收到的報價補洞，
-    /// 補不齊（required: true）才照舊作廢。
+    /// 補不齊時保留網站的有效排行，收集器繼續執行下一輪。
     /// </summary>
     [Fact]
     public void 單批失敗沿用上一輪報價補洞而不是整輪丟掉()
@@ -347,7 +345,7 @@ public sealed class IntradayWorkflowTests
         var intraday = ReadIntradayProgramSection();
 
         Assert.Contains("carryForward.Complete(", intraday, StringComparison.Ordinal);
-        Assert.Contains("required: true", intraday, StringComparison.Ordinal);
+        Assert.Contains("if (!coverage.CanPublish)", intraday, StringComparison.Ordinal);
         Assert.Contains("carryForward.CompleteIndices(", intraday, StringComparison.Ordinal);
         // ETF、TDR 是額外資料源，補不齊只是少那幾檔。
         Assert.Contains("required: false", intraday, StringComparison.Ordinal);
@@ -405,7 +403,7 @@ public sealed class IntradayWorkflowTests
     {
         var program = File.ReadAllText(Path.Combine(FindRepositoryRoot(), "src", "Invest.Web", "Program.cs"));
         var intraday = ReadIntradayProgramSection();
-        var probe = Slice(program, "static async Task RunIntradayProbeAsync", "static void ValidateIntradaySnapshot");
+        var probe = Slice(program, "static async Task RunIntradayProbeAsync", "static async Task RunIntradayAsync");
 
         foreach (var section in new[] { intraday, probe })
         {
@@ -572,9 +570,6 @@ public sealed class IntradayWorkflowTests
         Assert.Equal(new TimeOnly(15, 5), Invest.Web.Infrastructure.MarketData.CollectionSchedule.EmergingIntradayEnd);
         Assert.Contains("in_tail()", workflow, StringComparison.Ordinal);
         Assert.Contains("echo \"mode=tail\" >> \"$GITHUB_OUTPUT\"", workflow, StringComparison.Ordinal);
-
-        var probe = Slice(workflow, "- name: 探一下 MIS 全市場批次", "- name: 收集盤中報價");
-        Assert.Contains("steps.wait.outputs.mode != 'tail'", probe, StringComparison.Ordinal);
 
         var regular = Slice(workflow, "- name: 收集盤中報價", "- name: 收集興櫃尾段");
         Assert.Contains("steps.wait.outputs.mode != 'tail'", regular, StringComparison.Ordinal);

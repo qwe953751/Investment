@@ -31,6 +31,8 @@ export function harness(overrides = {}, functions = []) {
         isCalibrationMarketRow: row => row.market !== 'emerging',
         order: selector => (a, b) => (selector(b) ?? -Infinity) - (selector(a) ?? -Infinity) || a.ticker.localeCompare(b.ticker),
         ensureIntradaySnapshot: async () => true, mapIntradayRows: rows => rows.map(row => ({ ...row })),
+        // 此 harness 固定測榜單載入的競速與選項，資料新鮮度有獨立測試。
+        hasUsableIntradayRanking: (rows, summary) => rows?.length > 0 && summary !== null,
         isRankedIntradayRawRow: () => true, sessionProgress: () => .5,
         toTaipeiText: value => value, readIntradayMarketHeat: () => null,
         applyKnownEmergingMarkets() {}, intradayYearToDatePercent: () => 0,

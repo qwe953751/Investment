@@ -43,10 +43,9 @@ public sealed class MisIntradayClient(
     private const string RejectedMessage = "參數不足";
 
     /// <summary>
-    /// 個股那一路最多容許多少比例的代號因為整批失敗而缺席。超過代表 MIS 本身不健康（或被擋），
-    /// 沿用上一輪補洞只會掩蓋它，整輪照舊作廢。十四批裡的三批約 21%。
+    /// 個股整批失敗超過這個比例時通知維運。成功回來的報價仍交給收集器檢查。
     /// </summary>
-    private const double MaxMissingShareForStocks = 0.25;
+    internal const double BatchLossWarningShare = 0.25;
 
     /// <summary>
     /// 一批重試之間的間隔單位，第 n 次失敗後等 n 倍。10/05 實測空白回應（只有空白行、
@@ -88,7 +87,6 @@ public sealed class MisIntradayClient(
             universe,
             StockKind.CommonStock,
             includeMarketIndices: true,
-            maxMissingShare: MaxMissingShareForStocks,
             cancellationToken: cancellationToken);
 
     public async Task<IntradaySnapshot> GetEtfQuotesAsync(
@@ -98,7 +96,6 @@ public sealed class MisIntradayClient(
             universe,
             StockKind.Etf,
             includeMarketIndices: false,
-            maxMissingShare: 1d,
             cancellationToken: cancellationToken);
 
     /// <summary>
@@ -112,14 +109,12 @@ public sealed class MisIntradayClient(
             universe,
             StockKind.Tdr,
             includeMarketIndices: false,
-            maxMissingShare: 1d,
             cancellationToken: cancellationToken);
 
     private async Task<IntradaySnapshot> GetQuotesCoreAsync(
         IReadOnlyList<(Market Market, string Ticker)> universe,
         StockKind expectedKind,
         bool includeMarketIndices,
-        double maxMissingShare,
         CancellationToken cancellationToken)
     {
         var quotes = new List<IntradayQuote>(universe.Count);
@@ -131,7 +126,7 @@ public sealed class MisIntradayClient(
 
         // 開盤後首次復原沒有新鮮的上一輪可補洞。等全市場收完後，只補抓少量失敗的代號。
         if (RecoveryMode && expectedKind == StockKind.CommonStock && tradeDate is { } roundDate
-            && missing.Count is > 0 and <= RecoveryBatchSize && missing.Count <= universe.Count * maxMissingShare)
+            && missing.Count is > 0 and <= RecoveryBatchSize && missing.Count <= universe.Count * BatchLossWarningShare)
         {
             var repairUniverse = missing.ToArray();
             missing.Clear();
@@ -144,14 +139,6 @@ public sealed class MisIntradayClient(
         if (tradeDate is null)
         {
             throw new InvalidOperationException("盤中 API 沒有回傳任何可用的報價，無法判斷交易日。");
-        }
-
-        // 缺席太多代表 MIS 本身不健康或被擋，補洞只會掩蓋它，整輪照舊作廢。
-        if (universe.Count > 0 && missing.Count > universe.Count * maxMissingShare)
-        {
-            throw new InvalidOperationException(
-                $"盤中{KindLabel(expectedKind)}有 {missing.Count}/{universe.Count} 檔整批讀取失敗，"
-                + $"超過 {maxMissingShare:P0} 的容忍上限；整輪不寫入。");
         }
 
         // 現價的來源分布是這支收集器最重要的健康指標：
@@ -197,42 +184,56 @@ public sealed class MisIntradayClient(
         {
             foreach (var batch in BuildBatches(tickers, fetchIndices, maxBatchSize))
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                try
-                {
-                    var (batchQuotes, batchDate, batchIndices) = await ReadBatchAsync(
-                        batch, fetchIndices, expectedKind, cancellationToken);
-                    if (requiredDate is not null && batchDate != requiredDate)
-                    {
-                        logger.LogWarning("MIS 復原補抓 {Count} 檔未回傳本輪 {Expected:yyyy-MM-dd} 的報價。",
-                            batch.Length, requiredDate);
-                        missing.AddRange(batch);
-                    }
-                    else
-                    {
-                        quotes.AddRange(batchQuotes);
-                        foreach (var index in batchIndices)
-                        {
-                            marketIndices[index.Market] = index;
-                        }
-
-                        // 少數停牌個股不回報價，交易日取實際回應中的最新日期。
-                        if (batchDate is { } date && (tradeDate is null || date > tradeDate))
-                        {
-                            tradeDate = date;
-                        }
-                    }
-                }
-                catch (Exception exception) when (IsTransient(exception, cancellationToken))
-                {
-                    logger.LogWarning(
-                        "盤中{Kind}這批 {Count} 檔重試用盡仍失敗，記為缺席，交給呼叫端沿用上一輪或放棄本輪：{Message}",
-                        KindLabel(expectedKind), batch.Length, exception.Message);
-                    missing.AddRange(batch);
-                }
-
+                await CollectBatchAsync(batch, fetchIndices, requiredDate);
                 fetchIndices = false;
                 await Task.Delay(BatchDelayMilliseconds, cancellationToken);
+            }
+        }
+
+        async Task CollectBatchAsync((Market Market, string Ticker)[] batch, bool fetchIndices, DateOnly? requiredDate)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                var (batchQuotes, batchDate, batchIndices) = await ReadBatchWithRetryAsync(
+                    batch, fetchIndices, expectedKind, cancellationToken);
+                if (requiredDate is not null && batchDate != requiredDate)
+                {
+                    logger.LogWarning("MIS 復原補抓 {Count} 檔未回傳本輪 {Expected:yyyy-MM-dd} 的報價。",
+                        batch.Length, requiredDate);
+                    missing.AddRange(batch);
+                    return;
+                }
+
+                quotes.AddRange(batchQuotes);
+                foreach (var index in batchIndices)
+                {
+                    marketIndices[index.Market] = index;
+                }
+
+                // 少數停牌個股不回報價，交易日取實際回應中的最新日期。
+                if (batchDate is { } date && (tradeDate is null || date > tradeDate))
+                {
+                    tradeDate = date;
+                }
+            }
+            catch (Exception exception) when (batch.Length > 1 && (exception is BatchRejectedException
+                || (RecoveryMode && batch.Length > RecoverySplitThreshold && IsTransient(exception, cancellationToken))))
+            {
+                logger.LogWarning(
+                    "盤中 API 這批 {Count} 檔失敗（{Message}），拆成兩半重送。",
+                    batch.Length, exception.Message);
+                var half = batch.Length / 2;
+                // 分別收下兩半的成功結果，某一半失敗只列出該半的代號。
+                await CollectBatchAsync(batch[..half], fetchIndices, requiredDate);
+                await CollectBatchAsync(batch[half..], false, requiredDate);
+            }
+            catch (Exception exception) when (IsTransient(exception, cancellationToken))
+            {
+                logger.LogWarning(
+                    "盤中{Kind}這批 {Count} 檔重試用盡仍失敗，記為缺席：{Message}",
+                    KindLabel(expectedKind), batch.Length, exception.Message);
+                missing.AddRange(batch);
             }
         }
     }
@@ -257,7 +258,7 @@ public sealed class MisIntradayClient(
     {
         try
         {
-            var (_, tradeDate, _) = await ReadBatchAsync(
+            var (_, tradeDate, _) = await ReadBatchWithRetryAsync(
                 [(Market.Twse, "2330")],
                 includeMarketIndices: false,
                 expectedKind: StockKind.CommonStock,
@@ -269,55 +270,6 @@ public sealed class MisIntradayClient(
         {
             logger.LogWarning(exception, "探測交易日失敗，視為無法判斷。");
             return null;
-        }
-    }
-
-    /// <summary>
-    /// 打一批，抖一下就重試。
-    ///
-    /// 只有「這一次沒拿到東西」才重試——逾時、連線被切、JSON 被截斷。
-    /// 這些都是傳輸層的抖動，同一個請求再打一次通常就好了。
-    /// 回應本身合法但內容有問題（例如 rtmessage 說參數不足）不在此列：
-    /// 那種重打幾次都一樣，<see cref="ReadBatchOnceAsync"/> 自己會略過並回空的。
-    ///
-    /// 打完還是不行就往外丟，讓整輪失敗——寧可少一輪，也不要寫進少了 150 檔的殘缺快照：
-    /// 那會讓全市場合計、市場成交比、量能曲線同時失真，而且事後看不出來。
-    /// </summary>
-    private async Task<(
-        IReadOnlyList<IntradayQuote> Quotes,
-        DateOnly? TradeDate,
-        IReadOnlyList<MarketIndexQuote> MarketIndices)> ReadBatchAsync(
-        (Market Market, string Ticker)[] batch,
-        bool includeMarketIndices,
-        StockKind expectedKind,
-        CancellationToken cancellationToken)
-    {
-        try
-        {
-            return await ReadBatchWithRetryAsync(batch, includeMarketIndices, expectedKind, cancellationToken);
-        }
-        catch (Exception exception) when (batch.Length > 1 && (exception is BatchRejectedException
-            || (RecoveryMode && batch.Length > RecoverySplitThreshold && IsTransient(exception, cancellationToken))))
-        {
-            // 正常時遇到查詢長度上限就拆批。復原時大型請求傳輸失敗也直接縮批，
-            // 讓後續請求有機會完成，同時避免對同一大批送出多次請求。
-            logger.LogWarning(
-                "盤中 API 這批 {Count} 檔失敗（{Message}），拆成兩半重送。",
-                batch.Length,
-                exception.Message);
-
-            var half = batch.Length / 2;
-            var first = await ReadBatchAsync(batch[..half], includeMarketIndices, expectedKind, cancellationToken);
-            var second = await ReadBatchAsync(batch[half..], false, expectedKind, cancellationToken);
-
-            var tradeDate = first.TradeDate is { } a && second.TradeDate is { } b
-                ? (a > b ? a : b)
-                : first.TradeDate ?? second.TradeDate;
-
-            return (
-                [.. first.Quotes, .. second.Quotes],
-                tradeDate,
-                [.. first.MarketIndices, .. second.MarketIndices]);
         }
     }
 

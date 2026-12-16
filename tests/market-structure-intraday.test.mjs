@@ -121,7 +121,7 @@ test('等待與未提供來源均有可見文字，摘要無結果時仍保留�
     const card = context.renderMarketStructure(null, true, '盤中市場結構暫時無法載入，將自動重試。');
     assert.match(allText(card), /自動重試/);
     assert.match(allText(context.renderMarketStructure(null, false)), /尚無/);
-    assert.match(slice('function renderSummary(', 'function marketStructurePercent('), /if \(structure \|\| state.view === 'intraday' \|\| state.view === 'daily'\)/);
+    assert.match(slice('function renderSummary(', 'function marketStructurePercent('), /if \(structure \|\| displayView === 'intraday' \|\| displayView === 'daily'\)/);
     assert.match(slice('function renderSummary(', 'function marketStructurePercent('), /current.marketStructure/);
 });
 

@@ -136,6 +136,32 @@ if (!process.env.RANKING_SCRIPT) {
         assert.equal(h.context.pendingTableRows, null);
         assert.equal(h.context.rankingCanRender(), false);
     });
+    test('盤後備援保留盤中選項並渲染完整榜單，下一份當日快照到達後切回', async () => {
+        const requests = [];
+        const h = harness({
+            intradayRaw: null,
+            fetchPeriod: async key => {
+                requests.push(key);
+                return { key, periodDays: 1, hasSufficientData: true, rows: [{ ticker: '2454', value: 200 }] };
+            }
+        }, [...loaders, 'loadCloseRanking', 'rankingDisplayView']);
+        await h.context.loadIntraday();
+        assert.equal(h.context.state.view, 'intraday');
+        assert.equal(h.context.rankingDisplayView(), 'daily');
+        assert.equal(h.context.current.closeFallbackDate, '2026-10-15');
+        assert.equal(h.context.current.rows[0].ticker, '2454');
+        assert.equal(h.nodes.get('ranking').hidden, false);
+        assert.deepEqual(requests, ['1-2026-10-15', 'single-1-2026-10-15']);
+
+        h.context.intradayRawRevision++;
+        h.context.intradayRaw = [{ ticker: '2330', value: 600 }];
+        await h.context.loadIntraday(true);
+        assert.equal(h.context.rankingDisplayView(), 'intraday');
+        assert.equal(h.context.current.closeFallbackDate, undefined);
+        assert.equal(h.context.current.rows[0].ticker, '2330');
+        assert.equal(h.nodes.get('ranking').hidden, false);
+    });
+
     test('反方向跨頁：盤後、自訂、ETF晚回不能覆寫盤中', async () => {
         for (const loader of ['loadCloseRanking', 'loadCustomDailyResult', 'loadEtfDailyResult']) {
             const d = deferred();

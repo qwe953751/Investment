@@ -882,7 +882,7 @@ public sealed class StaticKLineAssetTests
         var end = script.IndexOf("function showNotice", start, StringComparison.Ordinal);
         var marketHeat = script[start..end];
 
-        Assert.Contains("state.view === 'intraday'", marketHeat, StringComparison.Ordinal);
+        Assert.Contains("view === 'intraday'", marketHeat, StringComparison.Ordinal);
         Assert.Contains("marketTurnover", marketHeat, StringComparison.Ordinal);
         Assert.Contains("marketTurnoverChangeRate", marketHeat, StringComparison.Ordinal);
         Assert.Contains("全市場預估成交額", marketHeat, StringComparison.Ordinal);
@@ -1500,7 +1500,7 @@ public sealed class StaticKLineAssetTests
             script,
             StringComparison.Ordinal);
         Assert.Contains(
-            "state.view === 'intraday' ? current.tradeDate : state.date",
+            "displayView === 'intraday' ? current.tradeDate : closeDate",
             script,
             StringComparison.Ordinal);
     }

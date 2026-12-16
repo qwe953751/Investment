@@ -910,7 +910,7 @@ static async Task RunAssetOperationSheetImportAsync(IServiceProvider services, s
 /// <summary>
 /// 只探測一次全市場 MIS，不寫入資料庫或公開快照。
 ///
-/// 這是 workflow 開始正式收集前的健康檢查；不能用單一熱門股代表整個
+/// 手動診斷 MIS 的健康狀態。單一熱門股無法代表整個
 /// 一批約 150 檔的請求路徑，因此沿用正式收集器的完整清單與批次邏輯。
 /// </summary>
 static async Task RunIntradayProbeAsync(IServiceProvider services)
@@ -940,7 +940,14 @@ static async Task RunIntradayProbeAsync(IServiceProvider services)
     var universe = await universeClient.GetTickersAsync(knownEmerging, cts.Token);
     var snapshot = await quoteClient.GetQuotesAsync(universe, cts.Token);
 
-    ValidateIntradaySnapshot(universe, snapshot);
+    var coverage = new IntradayStockCoverage(universe.Count,
+        snapshot.Quotes.Count(quote => quote.Kind == StockKind.CommonStock),
+        new IntradayCarryForward.CarryReport(snapshot.MissingTickers.Count, 0, 0, 0));
+    if (!coverage.HasMinimumQuotes || coverage.HasExcessiveBatchLoss)
+    {
+        throw new InvalidOperationException(
+            $"MIS 全市場探測收到 {coverage.Available}/{coverage.Requested} 檔，整批失敗 {coverage.Carry.Missing} 檔。");
+    }
 
     var taipei = TimeZoneInfo.FindSystemTimeZoneById("Asia/Taipei");
     var today = DateOnly.FromDateTime(
@@ -955,36 +962,6 @@ static async Task RunIntradayProbeAsync(IServiceProvider services)
         + $"清單 {universe.Count} 檔、報價 {snapshot.Quotes.Count} 檔、"
         + $"整批失敗缺席 {snapshot.MissingTickers.Count} 檔、"
         + $"指數 {snapshot.MarketIndices.Count} 個；{dateNote}");
-}
-
-/// <summary>
-/// 防止合法但殘缺的 MIS 回應被當成一輪健康資料寫入。
-/// 停牌或暫無成交的標的仍會由 MIS 回傳昨收，因此 80% 是保守的故障門檻，
-/// 不是要求每一檔都必須有最新成交價。
-/// </summary>
-static void ValidateIntradaySnapshot(
-    IReadOnlyCollection<(Market Market, string Ticker)> universe,
-    IntradaySnapshot snapshot)
-{
-    const double minimumQuoteCoverage = 0.8;
-
-    if (universe.Count == 0)
-    {
-        throw new InvalidOperationException("盤中個股清單為空，不能判定 MIS 健康。 ");
-    }
-
-    var minimumQuotes = Math.Max(
-        1,
-        (int)Math.Ceiling(universe.Count * minimumQuoteCoverage));
-
-    var commonQuoteCount = snapshot.Quotes.Count(quote => quote.Kind == StockKind.CommonStock);
-
-    if (commonQuoteCount < minimumQuotes)
-    {
-        throw new InvalidOperationException(
-            $"MIS 全市場回應只有 {commonQuoteCount}/{universe.Count} 檔，"
-            + $"低於 {minimumQuoteCoverage:P0} 健康門檻；整輪不寫入。 ");
-    }
 }
 
 /// <summary>
@@ -1018,6 +995,7 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
     var topicWorker = scope.ServiceProvider.GetRequiredService<IntradayTopicHeatWorker>();
     var marketStructureWorker = scope.ServiceProvider.GetRequiredService<IntradayMarketStructureWorker>();
     var curveStore = scope.ServiceProvider.GetRequiredService<IntradayCurveStore>();
+    var alertStore = scope.ServiceProvider.GetRequiredService<SiteAlertStore>();
     var twseQuoteClient = scope.ServiceProvider.GetRequiredService<TwseDailyQuoteClient>();
     var corporateActionClient = scope.ServiceProvider.GetRequiredService<CorporateActionClient>();
     var referenceStore = scope.ServiceProvider.GetRequiredService<DailyReferenceStore>();
@@ -1037,6 +1015,7 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
     var staleRounds = 0;
     var failedRounds = 0;
     var rejectedRounds = 0;
+    var withheldCoverageRounds = 0;
     var cdnPublishFailures = 0;
     var diagnosticPath = Environment.GetEnvironmentVariable("INTRADAY_ALERT_DIAGNOSTIC");
     string? pendingCdnDiagnostic = null;
@@ -1055,6 +1034,39 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
     }
 
     var failureCircuitBreaker = new IntradayFailureCircuitBreaker();
+    const string coverageAlertSource = "盤中報價缺漏";
+    bool? coverageAlertOpen = null;
+    var coverageAlertRetryAt = DateTimeOffset.MinValue;
+
+    async Task UpdateCoverageAlertAsync(string? warning)
+    {
+        var open = warning is not null;
+        if (coverageAlertOpen == open || DateTimeOffset.UtcNow < coverageAlertRetryAt)
+        {
+            return;
+        }
+
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(5));
+        try
+        {
+            if (warning is not null)
+            {
+                await alertStore.RaiseAsync(coverageAlertSource, "warning", warning, null, timeout.Token);
+            }
+            else
+            {
+                await alertStore.ResolveAsync(coverageAlertSource, timeout.Token);
+            }
+
+            coverageAlertOpen = open;
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException || !cts.IsCancellationRequested)
+        {
+            coverageAlertRetryAt = DateTimeOffset.UtcNow.AddMinutes(10);
+            Console.WriteLine($"盤中報價缺漏通知更新失敗（{exception.GetType().Name}），收集繼續。");
+        }
+    }
 
     // 成交金額的逐輪累加狀態。必須活過整個迴圈，不能每輪重建，
     // 否則每一輪都變回「現價 × 全日累計量」。
@@ -1223,8 +1235,45 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
             : "抓一輪後結束。");
         Console.WriteLine();
 
-        while (true)
+        for (var firstRound = true; ; firstRound = false)
         {
+            if (!firstRound)
+            {
+                if (!loop)
+                {
+                    break;
+                }
+
+                // 下一輪的時刻對齊時鐘，不是「從現在起再等 interval」：
+                // 後者會把每一輪的工作時間疊進輪距裡，說好的 2 分鐘會走成 2 分半。
+                var now = TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, taipei);
+                var next = CollectionSchedule.NextRound(now);
+
+                if (TimeOnly.FromDateTime(next.DateTime) > sessionEnd)
+                {
+                    Console.WriteLine("已過收盤時間，結束。");
+                    break;
+                }
+
+                // 颱風假這種臨時休市不會事先知道，但長相很好認：MIS 一直答得出來，
+                // 日期卻始終停在上一個交易日。開盤一小時後還是這樣就收工，不空轉到 13:35。
+                // 只要有任何一輪是「失敗」而不是「日期對不上」，就分不出休市與故障，繼續跑。
+                if (writtenRounds == 0
+                    && staleRounds > 0
+                    && withheldCoverageRounds == 0
+                    && failedRounds == 0
+                    && rejectedRounds == 0
+                    && TimeOnly.FromDateTime(next.DateTime) > CollectionSchedule.IntradayGiveUp)
+                {
+                    Console.WriteLine(
+                        $"到 {CollectionSchedule.IntradayGiveUp:HH\\:mm} 為止 {staleRounds} 輪都是上一個交易日的資料，"
+                        + "判定今天沒有開盤，提早收工。");
+                    break;
+                }
+
+                await Task.Delay(next - now, cts.Token);
+            }
+
             var capturedAt = DateTimeOffset.UtcNow;
             var localTime = TimeZoneInfo.ConvertTime(capturedAt, taipei);
             var today = DateOnly.FromDateTime(localTime.DateTime);
@@ -1233,6 +1282,7 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
             {
                 IntradaySnapshot snapshot;
                 var etfDegraded = false;
+                var stockCoverageWarning = false;
 
                 // 這一輪「查詢失敗」的代號，以及 ETF／TDR 這一路有沒有併進來。判斷停止交易時，
                 // 查詢失敗的代號只是這一輪沒讀到，不是停牌，必須排除；沒併進來的 ETF／TDR 整路都不判斷。
@@ -1333,8 +1383,7 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
 
                     snapshot = await quoteClient.GetQuotesAsync(universe, cts.Token);
 
-                    // 整批失敗、或回應正常卻悄悄少了幾檔的代號，沿用上一輪剛收到的報價；
-                    // 整批失敗補不齊就丟例外，這一輪照舊作廢（見 IntradayCarryForward）。
+                    // 先嘗試沿用同日剛收到的報價，再檢查能否產生全市場排行與量能。
                     snapshot = snapshot with
                     {
                         Quotes = carryForward.Complete(
@@ -1343,13 +1392,33 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
                             capturedAt,
                             snapshot.Quotes,
                             snapshot.MissingTickers,
-                            required: true),
+                            required: false),
                         MarketIndices = carryForward.CompleteIndices(
                             snapshot.TradeDate, capturedAt, snapshot.MarketIndices)
                     };
                     ReportCarry(localTime, "個股", carryForward.LastReport);
                     roundFailed.UnionWith(snapshot.MissingTickers.Select(item => item.Ticker));
-                    ValidateIntradaySnapshot(universe, snapshot);
+                    var coverage = new IntradayStockCoverage(universe.Count,
+                        snapshot.Quotes.Count(quote => quote.Kind == StockKind.CommonStock), carryForward.LastReport);
+                    if (snapshot.TradeDate == today && coverage.NeedsWarning)
+                    {
+                        stockCoverageWarning = true;
+                        var loss = coverage.HasExcessiveBatchLoss
+                            ? $"整批取價缺漏 {coverage.Carry.Missing}/{coverage.Requested} 檔，超過 {MisIntradayClient.BatchLossWarningShare:P0}。"
+                            : $"整批取價缺漏 {coverage.Carry.Missing}/{coverage.Requested} 檔。";
+                        var warning = $"{localTime:MM/dd HH:mm} {loss} 補回 {coverage.Carry.CarriedMissing} 檔，"
+                            + $"共取得 {coverage.Available} 檔個股報價。"
+                            + (coverage.CanPublish ? "本輪繼續驗證並發布。"
+                                : "盤中繼續收集，網站沿用有效的盤中或盤後排行。");
+                        Console.WriteLine(warning);
+                        await UpdateCoverageAlertAsync(warning);
+                        if (!coverage.CanPublish)
+                        {
+                            withheldCoverageRounds++;
+                            failureCircuitBreaker.RecordSuccess();
+                            continue;
+                        }
+                    }
 
                     // 這一輪 ETF 是否不完整：名冊讀不到、查詢失敗、日期不符或覆蓋率偏低都算。
                     etfDegraded = etfUniverse is not { Count: > 0 };
@@ -1659,6 +1728,11 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
                                             + $"\n資料恢復：{recovered:yyyy-MM-dd HH:mm:ss}（台北），輪次 {publishedRunId} 成功發布。");
                                         pendingCdnDiagnostic = null;
                                     }
+                                    if (!tail && !stockCoverageWarning && result.Total > 0)
+                                    {
+                                        await UpdateCoverageAlertAsync(null);
+                                    }
+
                                     marketStructureWorker.Signal(new PublishedIntradaySnapshot(
                                         publishedRunId,
                                         snapshot.TradeDate,
@@ -1740,39 +1814,6 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
                         exception);
                 }
             }
-
-            if (!loop)
-            {
-                break;
-            }
-
-            // 下一輪的時刻對齊時鐘，不是「從現在起再等 interval」：
-            // 後者會把每一輪的工作時間疊進輪距裡，說好的 2 分鐘會走成 2 分半。
-            var now = TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, taipei);
-            var next = CollectionSchedule.NextRound(now);
-
-            if (TimeOnly.FromDateTime(next.DateTime) > sessionEnd)
-            {
-                Console.WriteLine("已過收盤時間，結束。");
-                break;
-            }
-
-            // 颱風假這種臨時休市不會事先知道，但長相很好認：MIS 一直答得出來，
-            // 日期卻始終停在上一個交易日。開盤一小時後還是這樣就收工，不空轉到 13:35。
-            // 只要有任何一輪是「失敗」而不是「日期對不上」，就分不出休市與故障，繼續跑。
-            if (writtenRounds == 0
-                && staleRounds > 0
-                && failedRounds == 0
-                && rejectedRounds == 0
-                && TimeOnly.FromDateTime(next.DateTime) > CollectionSchedule.IntradayGiveUp)
-            {
-                Console.WriteLine(
-                    $"到 {CollectionSchedule.IntradayGiveUp:HH\\:mm} 為止 {staleRounds} 輪都是上一個交易日的資料，"
-                    + "判定今天沒有開盤，提早收工。");
-                break;
-            }
-
-            await Task.Delay(next - now, cts.Token);
         }
     }
     catch (OperationCanceledException) when (cts.IsCancellationRequested)
@@ -1792,6 +1833,10 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
         $"收工：寫入 {writtenRounds} 輪、日期對不上 {staleRounds} 輪、"
         + $"失敗 {failedRounds} 輪、金額倒退丟掉 {rejectedRounds} 輪、"
         + $"CDN 發佈失敗 {cdnPublishFailures} 輪、ETF 缺漏 {etfDegradedRounds} 輪。");
+    if (withheldCoverageRounds > 0)
+    {
+        Console.WriteLine($"盤中報價不足以產生全市場排行 {withheldCoverageRounds} 輪，網站沿用有效排行。");
+    }
 
     if (!loop && cdnPublishFailures > 0)
     {
@@ -1845,7 +1890,10 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
             + "——這不是休市，是收集失敗。");
     }
 
-    Console.WriteLine("整場 MIS 都正常回應、但日期一直不是今天，判定為休市。");
+    if (withheldCoverageRounds == 0)
+    {
+        Console.WriteLine("整場 MIS 都正常回應、但日期一直不是今天，判定為休市。");
+    }
 }
 
 /// <summary>

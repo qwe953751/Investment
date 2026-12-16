@@ -2417,7 +2417,7 @@ function rankingColumnTitle(column) {
         return isEtfIntradayView() ? '現價' : '收盤價';
     }
 
-    return state.view === 'daily' && state.comparisonMode === 'single' && column.key === 'value'
+    return isSingleDayRanking() && column.key === 'value'
         ? '單日成交值（億）'
         : column.title;
 }
@@ -2437,7 +2437,7 @@ function rankingColumnHint(column) {
         return etfHints[column.key] ?? column.hint;
     }
 
-    return state.view === 'daily' && state.comparisonMode === 'single'
+    return isSingleDayRanking()
         ? SINGLE_DAY_COLUMN_HINTS[column.key] ?? column.hint
         : column.hint;
 }
@@ -2561,7 +2561,16 @@ const columnsForView = view => view === 'intraday'
         ? customColumns()
         : COLUMNS;
 
-const columns = () => columnsForView(state.view);
+function rankingDisplayView() {
+    return state.view === 'intraday' && current?.closeFallbackDate ? 'daily' : state.view;
+}
+
+function isSingleDayRanking() {
+    return rankingDisplayView() === 'daily'
+        && (state.view === 'intraday' || state.comparisonMode === 'single');
+}
+
+const columns = () => columnsForView(rankingDisplayView());
 
 const VIEW_PREFERENCE_VIEWS = ['daily', 'intraday', 'custom', 'etf'];
 
@@ -3499,9 +3508,8 @@ let marketOverviewIntradayCdn = null;
 // 全市場成交金額排行也走同一套版本化 Storage；未通過公開授權時 manifest 不會帶這個值。
 let marketTurnoverCdn = null;
 
-// CDN 是省流量的正路，但它掛掉時不能讓盤中頁變成一片空白——那是這個網站最常被看的一頁。
-// 抓不到就自動退回 Supabase 直連（貴很多，每輪整份重抓，所以只當救命用），並把這個旗標
-// 立起來讓畫面上的資料來源顯示得出來。每一輪都會重新試 CDN，恢復了就自己切回去。
+// 盤中排行遇到 CDN 讀取失敗時沿用有效盤中快照，或使用 GitHub Pages 的盤後排行。
+// 其他檢視仍有既有資料庫備援。排程會照原週期再試 CDN。
 let intradayCdnDegraded = false;
 
 function hasIntradaySnapshotSource() {
@@ -22399,7 +22407,7 @@ function selectedIndexKLineBars(market) {
     const startDate = klineStartDate(endDate);
     const bars = (data.bars ?? [])
         .filter(bar => bar.date >= startDate && bar.date <= endDate);
-    const liveBar = isIntradayDataView() ? intradayIndexKLineBar(market) : null;
+    const liveBar = isIntradayDataView() && !current?.closeFallbackDate ? intradayIndexKLineBar(market) : null;
 
     if (!liveBar) {
         return bars;
@@ -22875,7 +22883,7 @@ function scaleKLineBar(bar, factor) {
 // 不是排行榜的 current.rows，否則從資產頁開的彈窗會永遠停在最近一個已收盤日。
 // 沒有即時棒或欄位不完整時回傳 null。日 K、週 K、月 K 都從這裡取，才會接上同一根當日棒。
 function klineLiveBar(ticker) {
-    const liveBar = isIntradayDataView() || isEtfIntradayView()
+    const liveBar = (isIntradayDataView() && !current?.closeFallbackDate) || isEtfIntradayView()
         ? current?.rows.find(row => row.ticker === ticker)?.liveKLine
         : topicUsesIntradayData()
             ? topicIntradayKLines.get(ticker)
@@ -25482,6 +25490,12 @@ function buildEtfPayoutHistoryRow(row, columnCount) {
 
 function renderTable() {
     if (!rankingCanRender()) return;
+    if (state.view === 'intraday') {
+        const displayView = rankingDisplayView();
+        for (const note of el('ranking').querySelectorAll('footer [data-view="daily"], footer [data-view="intraday"]')) {
+            note.hidden = note.dataset.view !== displayView;
+        }
+    }
     if (state.view === 'etf') {
         if (!etfDividendPayload && !etfDividendPayloadLoading && !etfDividendPayloadError) {
             void ensureEtfDividendPayload();
@@ -25798,7 +25812,9 @@ function renderSummary() {
         return;
     }
 
-    const baseItems = state.view === 'intraday'
+    const displayView = rankingDisplayView();
+    const closeDate = current.closeFallbackDate ?? state.date;
+    const baseItems = displayView === 'intraday'
         ? [
             ['交易日', current.tradeDate.replaceAll('-', '/')],
             ['資料時間', current.capturedAt + intradayAgeText()],
@@ -25807,7 +25823,7 @@ function renderSummary() {
             ['對照期間', current.referencePeriod],
             ['符合條件', `${current.rankedStockCount} 檔，顯示前 ${current.rows.length} 名`]
         ]
-        : state.comparisonMode === 'single'
+        : isSingleDayRanking()
             ? [
                 ['選定日', current.currentPeriod],
                 ['前期平均', current.previousPeriod],
@@ -25821,20 +25837,20 @@ function renderSummary() {
                 ['符合條件', `${current.rankedStockCount} 檔，顯示前 ${current.rows.length} 名`]
             ];
 
-    const index = state.view === 'intraday'
+    const index = displayView === 'intraday'
         ? current.marketIndices
-        : marketIndices.get(state.date);
+        : marketIndices.get(closeDate);
     const displayIndex = index
         ? {
             ...index,
             twseYearToDateChangePercent: resolveMarketIndexYearToDatePercent(
                 index,
                 'twse',
-                state.view === 'intraday' ? current.tradeDate : state.date),
+                displayView === 'intraday' ? current.tradeDate : closeDate),
             tpexYearToDateChangePercent: resolveMarketIndexYearToDatePercent(
                 index,
                 'tpex',
-                state.view === 'intraday' ? current.tradeDate : state.date)
+                displayView === 'intraday' ? current.tradeDate : closeDate)
         }
         : null;
 
@@ -25896,27 +25912,27 @@ function renderSummary() {
     }
 
     if (current.marketHeat) {
-        summary.append(renderMarketHeat(current.marketHeat, displayIndex));
+        summary.append(renderMarketHeat(current.marketHeat, displayIndex, displayView));
     }
 
     if (!current.marketHeat) {
         summary.append(indexRow);
     }
 
-    const structure = state.view === 'intraday'
+    const structure = displayView === 'intraday'
         ? current.marketStructure
-        : state.view === 'daily'
+        : displayView === 'daily'
             ? current.marketStructure
             : null;
-    if (structure || state.view === 'intraday' || state.view === 'daily') {
+    if (structure || displayView === 'intraday' || displayView === 'daily') {
         const pending = current.marketStructurePending === true;
         summary.append(renderMarketStructure(
             structure,
             pending,
-            state.view === 'daily' && !structure && !pending
+            displayView === 'daily' && !structure && !pending
                 ? '這個交易日的市場結構暫時無法讀取，請重新載入。'
                 : current.marketStructureMessage,
-            marketStructureExpanded));
+            marketStructureExpanded, displayView));
     }
 
     const filterPanel = rankingHost.querySelector(':scope > .filter-panel');
@@ -26121,7 +26137,7 @@ function makeMarketStructureWeightStrip(market) {
     return strip;
 }
 
-function renderMarketStructure(result, pending = false, message = null, expanded = false) {
+function renderMarketStructure(result, pending = false, message = null, expanded = false, view = state.view) {
     const panel = document.createElement('details');
     panel.className = 'market-structure-panel';
     panel.open = expanded;
@@ -26133,7 +26149,7 @@ function renderMarketStructure(result, pending = false, message = null, expanded
     title.textContent = '市場結構';
     const mode = document.createElement('span');
     mode.className = 'market-structure-mode';
-    mode.textContent = state.view === 'intraday' ? '盤中' : '盤後';
+    mode.textContent = view === 'intraday' ? '盤中' : '盤後';
     const quickMarkets = document.createElement('span');
     quickMarkets.className = 'market-structure-quick-markets';
     for (const [marketName, market] of [['上市', result?.twse], ['上櫃', result?.tpex]]) {
@@ -26432,7 +26448,7 @@ function refreshIntradayMarketStructure(tradeDate, runId, capturedAt, context = 
     void loadSameSnapshot();
 }
 
-function renderMarketHeat(heat, index) {
+function renderMarketHeat(heat, index, view = state.view) {
     const panel = document.createElement('section');
     panel.className = 'market-heat-panel';
 
@@ -26443,7 +26459,8 @@ function renderMarketHeat(heat, index) {
 
     const title = document.createElement('span');
     title.className = 'market-heat-title';
-    title.textContent = `市場熱絡程度 · ${state.view === 'intraday' ? '盤中' : '盤後'}`;
+    const isIntraday = view === 'intraday';
+    title.textContent = `市場熱絡程度 · ${isIntraday ? '盤中' : '盤後'}`;
     title.dataset.hint = '熱絡分數由短期趨勢 35%、參與廣度 35%、量能 30% 加權而成。每項先換算為 0～10 分，畫面顯示四捨五入後的整數；它是市場狀態參考，不是買賣訊號。';
 
     const levelTag = document.createElement('span');
@@ -26674,9 +26691,8 @@ function renderMarketHeat(heat, index) {
     };
 
     addMeta('交易日', heat.tradingDate.replaceAll('-', '/'));
-    addMeta('資料時間', state.view === 'intraday' ? (current?.capturedAt ?? '—') : '盤後資料');
-    addMeta('時段進度', state.view === 'intraday' ? '盤中' : '已收盤');
-    const isIntraday = state.view === 'intraday';
+    addMeta('資料時間', isIntraday ? (current?.capturedAt ?? '—') : '盤後資料');
+    addMeta('時段進度', isIntraday ? '盤中' : '已收盤');
     const displayedTurnover = missing(heat.marketTurnover) ? null : Number(heat.marketTurnover);
     const turnoverChangeRate = !missing(heat.marketTurnoverChangeRate)
         ? Number(heat.marketTurnoverChangeRate)
@@ -26799,7 +26815,7 @@ function marketHeatIndexKLineBars(market, endDate) {
     const bars = (data.bars ?? [])
         .filter(bar => bar.date >= startDate && bar.date <= endDate)
         .sort((left, right) => left.date.localeCompare(right.date));
-    const liveBar = isIntradayDataView() ? intradayIndexKLineBar(market) : null;
+    const liveBar = isIntradayDataView() && !current?.closeFallbackDate ? intradayIndexKLineBar(market) : null;
 
     if (!liveBar || liveBar.date !== endDate) {
         return bars;
@@ -27449,7 +27465,9 @@ function wireRefreshButton() {
                 } else {
                     await loadEtf(true);
                 }
-                const status = state.view === 'etf'
+                const status = state.view === 'intraday' && current?.closeFallbackDate
+                    ? `目前顯示 ${current.closeFallbackDate.replaceAll('-', '/')} 盤後排行。`
+                    : state.view === 'etf'
                     ? current ? `已更新（資料時間 ${current.capturedAt || current.tradeDate}）` : '還沒有 ETF 盤中資料'
                     : revenueLoadFailed
                         ? '盤中行情已更新；營收暫時讀取失敗，保留上一份資料'
@@ -27834,12 +27852,13 @@ async function ensureIntradaySnapshot(silent = false, force = false, loadSupport
     if (intradaySnapshotLoading && force && !intradaySnapshotLoadingForced) intradaySnapshotForcePending = true;
     if (!intradaySnapshotLoading) {
         intradaySnapshotLoadingForced = force;
+        const allowDatabaseFallback = (context?.selection?.view ?? state.view) !== 'intraday';
         const pending = (async () => {
-            let loaded = await ensureIntradaySnapshotResult(true, force, false);
+            let loaded = await ensureIntradaySnapshotResult(true, force, allowDatabaseFallback);
             if (intradaySnapshotForcePending) {
                 intradaySnapshotForcePending = false;
                 intradaySnapshotLoadingForced = true;
-                loaded = await ensureIntradaySnapshotResult(true, true, false);
+                loaded = await ensureIntradaySnapshotResult(true, true, allowDatabaseFallback);
             }
             return loaded;
         })();
@@ -27860,7 +27879,12 @@ async function ensureIntradaySnapshot(silent = false, force = false, loadSupport
     return loaded;
 }
 
-async function ensureIntradaySnapshotResult(silent, force) {
+async function ensureIntradaySnapshotResult(_silent, force, allowDatabaseFallback = true) {
+    if (!force && intradayCdn !== null && intradayCdnDegraded && !allowDatabaseFallback
+        && !intradayIsStale()) {
+        return intradayRaw !== null && intradaySummary !== null;
+    }
+
     // 切回盤中頁時最常見的情況是「幾十秒前才剛看過」。上一輪的原始資料還在手上、
     // 而且還沒到下一輪收集時間的話就直接重畫，不要把表格藏起來換成「載入中…」
     // 再等一次網路來回——使用者說的「切換頁籤時卡很久才跳出內容」就是這個。
@@ -27890,11 +27914,14 @@ async function ensureIntradaySnapshotResult(silent, force) {
                         intradayCdnDegraded = false;
                     }
                 } catch (error) {
-                    // bucket 空掉、指標指向被清掉的檔名、Storage 出事、CDN 傳播中——
-                    // 任何一種都不該讓盤中頁只剩一行錯誤訊息。退回資料庫直連把畫面救回來，
-                    // 下一輪再試 CDN。這條路徑很貴，所以要留下記錄也要讓來源標記看得出來。
-                    console.warn('盤中 CDN 讀取失敗，改用資料庫直連：', error);
                     intradayCdnDegraded = true;
+                    if (!allowDatabaseFallback) {
+                        // 以既有輪詢週期重試。盤中排行可用本分頁的有效快照或靜態盤後排行。
+                        lastIntradayLoadedAt = Date.now();
+                        console.warn('盤中 CDN 讀取失敗，保留有效排行：', error);
+                        return intradayRaw !== null && intradaySummary !== null;
+                    }
+                    console.warn('盤中 CDN 讀取失敗，改用資料庫直連：', error);
                 }
             }
 
@@ -28022,18 +28049,29 @@ function intradayTradingVolume(price, turnover) {
 }
 
 function loadIntraday(silent = false, force = false, background = silent) {
-    return runRankingJob('intraday', force, (context, forced) => loadIntradayResult(context, silent, forced), background);
+    return runRankingJob('intraday', force, (context, forced) => loadIntradayResult(context, forced), background);
 }
 
-async function loadIntradayResult(context, silent, force) {
+function hasUsableIntradayRanking(raw, summary, now = new Date()) {
+    const capturedAt = new Date(summary?.captured_at ?? '');
+    return summary?.trade_date === TAIPEI_DATE.format(now)
+        && Number.isFinite(capturedAt.getTime())
+        && TAIPEI_DATE.format(capturedAt) === summary.trade_date
+        && parseHourMinute(TAIPEI_CLOCK.format(capturedAt)) >= SESSION_START_MINUTE
+        && raw?.some(row => isRankedIntradayRawRow(row) && Number(row.turnover) > 0) === true;
+}
+
+async function loadIntradayResult(context, force) {
     const selection = context.selection;
-    if (!await ensureIntradaySnapshot(silent, force, true, context)) return;
+    await ensureIntradaySnapshot(true, force, true, context);
     if (!rankingJobIsCurrent(context, false)) return;
     context.sourceRevision = intradayRawRevision;
     const raw = intradayRaw;
     const summary = intradaySummary;
-    if (raw === null || raw.length === 0 || summary === null) {
-        rankingNotice(context, '今天還沒有盤中資料。', true);
+    if (!hasUsableIntradayRanking(raw, summary)) {
+        const fallbackDate = dates.at(-1);
+        if (fallbackDate) return loadCloseRanking(context, fallbackDate);
+        rankingNotice(context, '正在等待可用的盤中或盤後排行。');
         return;
     }
     const rows = mapIntradayRows(raw.filter(isRankedIntradayRawRow), summary, true);
@@ -28119,7 +28157,7 @@ async function loadIntradayResult(context, silent, force) {
         }).catch(() => {});
     }
     if ((!projection || !comparison) && await fetchIntradayRankingProjection(context)) {
-        if (rankingJobIsCurrent(context)) return loadIntradayResult(context, true, false);
+        if (rankingJobIsCurrent(context)) return loadIntradayResult(context, false);
         return;
     }
     if (!rankingJobIsCurrent(context)) return;
@@ -33346,11 +33384,13 @@ async function load() {
         return;
     }
 
-    return runRankingJob('daily', false, loadCloseRanking);
+    return runRankingJob('daily', false, context => loadCloseRanking(context));
 }
 
-async function loadCloseRanking(context) {
-    const selection = context.selection;
+async function loadCloseRanking(context, fallbackDate = null) {
+    const selection = fallbackDate
+        ? { ...context.selection, view: 'daily', date: fallbackDate, comparisonMode: 'single' }
+        : context.selection;
     const structureDate = selection.date;
     const singleDay = selection.view === 'daily' && selection.comparisonMode === 'single';
     const key = singleDay
@@ -33414,6 +33454,7 @@ async function loadCloseRanking(context) {
     const structure = peekCloseMarketStructure(structureDate);
     const shown = {
         ...data,
+        ...(fallbackDate ? { closeFallbackDate: fallbackDate, tradeDate: fallbackDate } : {}),
         marketStructure: structure ?? null,
         marketStructurePending: structure === undefined,
         marketStructureMessage: structure === undefined ? '正在讀取這個交易日的市場結構。' : null,
@@ -33431,7 +33472,7 @@ async function loadCloseRanking(context) {
     renderSummary();
     renderTable();
     renderLockRow();
-    prefetchNeighborCloseDay(selection.date, [key, singleKey].filter(Boolean));
+    if (!fallbackDate) prefetchNeighborCloseDay(selection.date, [key, singleKey].filter(Boolean));
 
     if (!shown.marketStructurePending) {
         return;
@@ -33614,7 +33655,7 @@ function renderSnapshotNote() {
     }
 
     el('snapshot-note').textContent = state.view === 'intraday'
-        ? `盤中資料使用${intradaySourceLabel()}，每 ${Math.round(intradayRefreshMs / 60_000)} 分鐘自動重讀一次。` + collector
+        ? `盤中排行每 ${Math.round(intradayRefreshMs / 60_000)} 分鐘檢查一次最新行情。` + collector
         : snapshotNote;
 }
 
@@ -33704,14 +33745,16 @@ function renderStaleBanner() {
     if (banner === null) return;
 
     const stockIntraday = isIntradayDataView();
-    const text = !ETF_LOCAL_PREVIEW && (stockIntraday || isEtfIntradayView()) && current !== null
-        ? intradayStaleText(current.tradeDate, current.capturedAtIso)
-        : '';
-
+    const fallbackDate = state.view === 'intraday' ? current?.closeFallbackDate : null;
+    const text = fallbackDate
+        ? `盤中行情尚未就緒，目前顯示 ${fallbackDate.replaceAll('-', '/')} 盤後排行。交易時段會自動檢查盤中資料。`
+        : !ETF_LOCAL_PREVIEW && (stockIntraday || isEtfIntradayView()) && current !== null
+            ? intradayStaleText(current.tradeDate, current.capturedAtIso)
+            : '';
     const message = el('stale-banner-text') ?? banner;
     if (message.textContent !== text) message.textContent = text;
     const dailyLink = el('stale-banner-daily');
-    if (dailyLink !== null) dailyLink.hidden = !stockIntraday;
+    if (dailyLink !== null) dailyLink.hidden = !stockIntraday || Boolean(fallbackDate);
     banner.hidden = text === '';
 }
 
