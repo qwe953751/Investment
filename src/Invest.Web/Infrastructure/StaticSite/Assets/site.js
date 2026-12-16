@@ -33694,7 +33694,7 @@ function intradayStaleText(tradeDate, capturedAtIso, now = new Date()) {
     }
 
     if (isTaiwanIntradaySession(now) && now - capturedAt >= INTRADAY_STALE_MINUTES * 60_000) {
-        return `盤中行情暫停更新，目前顯示 ${toTaipeiText(capturedAtIso)} 的快照。`;
+        return `盤中行情更新延遲，目前顯示 ${toTaipeiText(capturedAtIso)} 的快照。`;
     }
     return '';
 }

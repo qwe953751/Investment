@@ -134,7 +134,7 @@ test('開盤後停在今天的盤前快照時顯示中斷提醒', () => {
 test('當日盤中快照逾時才顯示提醒，復原和正常收盤後不提示', () => {
     const staleText = loadStaleText();
     const capture = '2026-12-16T11:00:00+08:00';
-    assert.match(staleText('2026-12-16', capture, new Date('2026-12-16T11:11:00+08:00')), /暫停更新/);
+    assert.match(staleText('2026-12-16', capture, new Date('2026-12-16T11:11:00+08:00')), /更新延遲/);
     assert.equal(staleText('2026-12-16', capture, new Date('2026-12-16T11:02:00+08:00')), '');
     assert.equal(staleText('2026-12-16', '2026-12-16T15:04:00+08:00', new Date('2026-12-16T15:20:00+08:00')), '');
     assert.equal(staleText('2026-12-18', '2026-12-18T13:34:00+08:00', new Date('2026-12-19T11:04:00+08:00')), '');
