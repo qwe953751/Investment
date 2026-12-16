@@ -22,6 +22,7 @@ globalThis.assetStockReviewPreview = (() => {
 
     const reviewTable = 'asset_stock_review';
     const pendingReviewOutcome = { status: 'pending', nextDate: null, heat: null, excess: null };
+    const holdingChangeLabels = { added: '新增', removed: '移出', adjusted: '股數變動' };
 
     async function reviewRows(filter, columns) {
         return fetchAuthenticatedAllRows(reviewTable, columns, filter, 15000);
@@ -68,7 +69,14 @@ globalThis.assetStockReviewPreview = (() => {
             added: row.comparison?.added ?? [], removed: row.comparison?.removed ?? [],
             adjusted: row.comparison?.adjusted ?? [], outcome: row.comparison?.outcome ?? pendingReviewOutcome
         }));
-        return { from, through, days, summary: facts?.summary ?? null, strategies: facts?.strategies ?? [],
+        const baselineDate = days.at(-1)?.previousDate;
+        let baseline = null;
+        if (baselineDate && baselineDate < from) {
+            const [prior] = await reviewRows(filter + '&snapshot_date=eq.' + baselineDate
+                + '&captured_at=not.is.null', 'holdings');
+            if (prior) baseline = { date: baselineDate, holdings: prior.holdings };
+        }
+        return { from, through, days, baseline, summary: facts?.summary ?? null, strategies: facts?.strategies ?? [],
             reason: latest[0]?.reason ?? '', reasonDate: latest[0]?.snapshot_date ?? null };
     }
 
@@ -120,9 +128,10 @@ globalThis.assetStockReviewPreview = (() => {
         region.setAttribute('aria-label', label);
         const grid = el('table', '', 'asset-preview-table stock-review-table');
         const header = grid.createTHead().insertRow();
-        for (const [index, text] of headers.entries()) {
-            const cell = el('th', text, columns[index] ?? '');
+        for (const [index, content] of headers.entries()) {
+            const cell = el('th', '', columns[index] ?? '');
             cell.scope = 'col';
+            cell.append(content);
             header.append(cell);
         }
         const body = grid.createTBody();
@@ -151,6 +160,53 @@ globalThis.assetStockReviewPreview = (() => {
 
     function signed(value, unit) {
         return el('span', percent(value, unit), assetSignClass(value));
+    }
+
+    function holdingDetailRows(row, previousHoldings) {
+        const previous = new Map(previousHoldings.map(holding => [holding.ticker, holding]));
+        const current = new Map(row.day.holdings.map(holding => [holding.ticker, holding]));
+        const rows = [];
+        for (const kind of Object.keys(holdingChangeLabels)) {
+            for (const ticker of row[kind]) {
+                const holding = kind === 'removed' ? previous.get(ticker) : current.get(ticker);
+                const before = kind === 'added' ? 0 : previous.get(ticker)?.quantity;
+                const after = kind === 'removed' ? 0 : holding?.quantity;
+                rows.push({ ticker, name: holding?.name || ticker, kind, before, after, cost: holding?.cost });
+                current.delete(ticker);
+            }
+        }
+        for (const holding of current.values()) {
+            rows.push({ ticker: holding.ticker, name: holding.name || holding.ticker, kind: '',
+                before: previous.get(holding.ticker)?.quantity, after: holding.quantity, cost: holding.cost });
+        }
+        return rows;
+    }
+
+    function compareHoldingDetails(a, b, key, descending) {
+        const value = row => key === 'cost' ? row.cost
+            : row.before == null || row.after == null ? null : row.after - row.before;
+        const left = value(a);
+        const right = value(b);
+        if (left == null) return right == null ? 0 : 1;
+        if (right == null) return -1;
+        return descending ? right - left : left - right;
+    }
+
+    function shareText(quantity) {
+        return quantity == null ? '—' : basic.format(quantity);
+    }
+
+    function holdingDetailCells(row, market) {
+        const symbol = el('div', row.name, 'stock-review-symbol');
+        if (row.name !== row.ticker) symbol.append(el('small', row.ticker));
+        const cost = el('span', row.cost == null ? '—' : assetCurrencyForMarket(row.cost, market), 'stock-review-holding-value');
+        if (row.kind === 'removed') cost.append(el('small', '原成本'));
+        const change = el('span', '—', 'stock-review-holding-value');
+        if (row.kind) {
+            change.replaceChildren(el('strong', holdingChangeLabels[row.kind], 'stock-review-change-' + row.kind),
+                el('small', shareText(row.before) + ' → ' + shareText(row.after)));
+        }
+        return [symbol, shareText(row.after), cost, change];
     }
 
     function makePanel(view) {
@@ -246,6 +302,9 @@ globalThis.assetStockReviewPreview = (() => {
         let range = example ? 60 : 30;
         let report;
         let selected = '';
+        let holdingFilter = '';
+        let holdingSortKey = '';
+        let holdingSortDescending = true;
         let editingDay;
         let request;
         let refreshingAt = 0;
@@ -318,11 +377,6 @@ globalThis.assetStockReviewPreview = (() => {
                 return;
             }
             const { day, outcome } = row;
-            const change = new Map([
-                ...row.added.map(ticker => [ticker, '新增']),
-                ...row.adjusted.map(ticker => [ticker, '股數變動'])
-            ]);
-            const names = new Map(report.days.flatMap(entry => entry.day.holdings.map(holding => [holding.ticker, holding.name])));
             const time = day.capturedAt ? new Intl.DateTimeFormat('zh-TW', {
                 timeZone: view.market === '美股' ? 'America/New_York' : 'Asia/Taipei',
                 hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
@@ -337,25 +391,87 @@ globalThis.assetStockReviewPreview = (() => {
             if (outcome.status === 'missing') meta.append(el('span', '行情 ' + outcome.covered + '／' + day.holdings.length + ' 檔'));
             if (outcome.status === 'complete') meta.append(el('span',
                 '持股 ' + percent(outcome.basket) + ' ／ 基準 ' + percent(outcome.benchmark)));
-            const holdings = day.holdings.map(holding => {
-                const symbol = el('div', holding.name, 'stock-review-symbol');
-                if (holding.name !== holding.ticker) symbol.append(el('small', holding.ticker));
-                const kind = change.get(holding.ticker);
-                return [symbol, holding.quantity == null ? '—' : basic.format(holding.quantity),
-                    holding.cost == null ? '—' : assetCurrencyForMarket(holding.cost, view.market),
-                    kind ? el('span', kind, 'stock-review-label') : '—'];
-            });
             const savedNote = noteText(day);
             const notes = savedNote ? [el('p', '備註 '+savedNote, 'stock-review-copy stock-review-day-note')] : [];
-            detail.replaceChildren(copy, meta, ...notes, holdings.length
-                ? table(['標的', '股數', '成本', '變動'], holdings, '當日持股明細')
-                : el('p', '這天的紀錄是空倉。', 'stock-review-empty'));
-            if (row.removed.length) {
-                const exited = el('p', '', 'stock-review-copy stock-review-exits');
-                exited.append(el('strong', '移出 ' + row.removed.length + ' 檔 '),
-                    document.createTextNode(row.removed.map(ticker => names.get(ticker) || ticker).join('、')));
-                detail.append(exited);
+            detail.replaceChildren(copy, meta, ...notes, renderHoldingDetails(row));
+        }
+
+        function renderHoldingDetails(row) {
+            const section = el('div');
+            const body = el('div', '', 'stock-review-holdings');
+            const caption = el('p', row.previousDate ? '與 ' + row.previousDate + ' 持股比較' : '首份持股紀錄', 'stock-review-copy');
+            const previous = report.days.find(entry => entry.day.date === row.previousDate)?.day
+                ?? (report.baseline?.date === row.previousDate ? report.baseline : null);
+            const rows = holdingDetailRows(row, previous?.holdings ?? []);
+            const hasChanges = rows.some(entry => entry.kind);
+            const filters = new Map();
+            const toolbar = el('div', '', 'stock-review-holding-toolbar');
+            toolbar.append(caption);
+            section.append(toolbar);
+            if (row.previousDate) {
+                const group = el('div', '', 'stock-review-holding-filters');
+                group.setAttribute('role', 'group');
+                group.setAttribute('aria-label', '異動篩選');
+                const options = [
+                    ['holdings', '當日持股'],
+                    ['changes', '全部異動'],
+                    ...Object.entries(holdingChangeLabels).map(([kind, label]) => [kind, label + ' ' + row[kind].length])
+                ];
+                for (const [key, label] of options) {
+                    const button = assetButton(label, 'stock-review-holding-filter', () => {
+                        holdingFilter = key;
+                        renderTable();
+                    });
+                    button.dataset.filter = key;
+                    filters.set(key, button);
+                    (key === 'holdings' ? toolbar : group).append(button);
+                }
+                section.append(group);
             }
+            section.append(body);
+
+            function renderTable(focusKey) {
+                const defaultFilter = hasChanges ? 'changes' : 'holdings';
+                const filter = (row.previousDate && holdingFilter) || defaultFilter;
+                for (const [key, button] of filters) button.setAttribute('aria-pressed', String(key === filter));
+                const visible = rows.filter(entry => filter === 'holdings' ? entry.kind !== 'removed'
+                    : filter === 'changes' ? Boolean(entry.kind) : entry.kind === filter);
+                if (holdingSortKey) visible.sort((a, b) => compareHoldingDetails(a, b, holdingSortKey, holdingSortDescending));
+                if (!visible.length) {
+                    const text = filter === 'holdings' ? '這天的紀錄是空倉。' : filter === 'changes'
+                        ? '這天沒有持股異動。' : '這天沒有' + holdingChangeLabels[filter] + '的標的。';
+                    body.replaceChildren(el('p', text, 'stock-review-empty'));
+                    return;
+                }
+                const sortButtons = [
+                    ['cost', '成本', '依投資總成本排序，移出標的使用原成本'],
+                    ['change', '變動', '依增減股數排序']
+                ].map(([key, label, description]) => {
+                    const active = key === holdingSortKey;
+                    const button = assetButton(label, 'asset-table-sort-button', () => {
+                        holdingSortDescending = !active || !holdingSortDescending;
+                        holdingSortKey = key;
+                        renderTable(key);
+                    });
+                    button.title = description;
+                    const arrow = el('span', active ? (holdingSortDescending ? '↓' : '↑') : '↕', 'stock-review-sort-arrow');
+                    arrow.setAttribute('aria-hidden', 'true');
+                    button.append(arrow);
+                    return { key, button };
+                });
+                const region = table(['標的', '股數', ...sortButtons.map(({ button }) => button)],
+                    visible.map(entry => holdingDetailCells(entry, view.market)), '持股明細');
+                for (const { key, button } of sortButtons) {
+                    if (key === holdingSortKey) button.parentElement.setAttribute('aria-sort', holdingSortDescending ? 'descending' : 'ascending');
+                }
+                const scrollLeft = focusKey ? body.firstElementChild?.scrollLeft : 0;
+                body.replaceChildren(region);
+                region.scrollLeft = scrollLeft ?? 0;
+                sortButtons.find(({ key }) => key === focusKey)?.button.focus({ preventScroll: true });
+            }
+
+            renderTable();
+            return section;
         }
 
         function render() {
@@ -372,12 +488,16 @@ globalThis.assetStockReviewPreview = (() => {
                     ? data.pricedDays + ' 天行情齊全 · 跑贏 ' + decimals.format(data.beatRate) + '%'
                     : '等次日行情齊全後納入', assetSignClass(data.averageExcess)));
             }
-            if (!report.days.some(row => row.day.date === selected)) selected = report.days[0]?.day.date ?? '';
+            if (!report.days.some(row => row.day.date === selected)) {
+                selected = report.days[0]?.day.date ?? '';
+                holdingFilter = '';
+            }
 
             const scroll = timelineBody.firstElementChild?.scrollTop ?? 0;
             if (report.days.length) {
                 const entries = report.days.map(row => {
                     const button = assetButton(row.day.date, 'stock-review-date-button', () => {
+                        if (selected !== row.day.date) holdingFilter = '';
                         selected = row.day.date;
                         render();
                         if (window.matchMedia('(max-width: 840px)').matches)

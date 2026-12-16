@@ -79,9 +79,12 @@ internal sealed class StockReviewPreview(HttpClient client, string journalPath) 
         if (!request.Example && report.Days.Any(row => row.Day.Valuation is null && row.Outcome.Status == "complete"))
             await journal.KeepValuationsAsync(request.AccountId, report.Days, token);
 
+        var baselineDate = report.Days.LastOrDefault()?.PreviousDate;
+        var baseline = days.FirstOrDefault(day => day.Date < from && day.Date == baselineDate);
         await context.Response.WriteAsJsonAsync(new
         {
-            report.Days, report.Summary, report.Strategies, From = from, Through = anchor, Reason = account?.Reason ?? ""
+            report.Days, report.Summary, report.Strategies, From = from, Through = anchor, Reason = account?.Reason ?? "",
+            Baseline = baseline is null ? null : new { baseline.Date, baseline.Holdings }
         }, token);
     }
 
