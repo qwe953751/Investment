@@ -366,6 +366,34 @@ public class MisIntradayFailureToleranceTests
         Assert.Equal(4, handler.CallsFor(channels => channels.Split('|').Length <= 52));
     }
 
+    [Fact]
+    public async Task 復原模式只補抓同輪未成功且已恢復的批次()
+    {
+        var universe = StockUniverse(400);
+        var firstTicker = universe[0].Ticker;
+        var othersStarted = false;
+        var handler = new ScriptedHandler(channels =>
+        {
+            if (channels.Contains(universe[100].Ticker, StringComparison.Ordinal)) othersStarted = true;
+            return !othersStarted && channels.Contains(firstTicker, StringComparison.Ordinal) ? Reply.Blank : Reply.Ok;
+        });
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["IntradayMis:Recovery"] = "true"
+        }).Build();
+        var client = new MisIntradayClient(new HttpClient(handler), NullLogger<MisIntradayClient>.Instance, config)
+        {
+            RetryDelayUnit = TimeSpan.Zero
+        };
+
+        var snapshot = await client.GetQuotesAsync(universe);
+
+        Assert.Empty(snapshot.MissingTickers);
+        Assert.Equal(2, snapshot.MarketIndices.Count);
+        Assert.Equal(universe.Select(item => item.Ticker).Order(), snapshot.Quotes.Select(quote => quote.Ticker).Order());
+        Assert.Equal(1, handler.CallsFor(channels => channels.Contains(universe[100].Ticker, StringComparison.Ordinal)));
+    }
+
     private static MisIntradayClient NewClient(HttpMessageHandler handler) => new(
         new HttpClient(handler),
         NullLogger<MisIntradayClient>.Instance)

@@ -22,6 +22,7 @@ public sealed class MisIntradayClient(
     private const int BatchSize = 150;
     private const int RecoveryBatchSize = 100;
     private const int RecoverySplitThreshold = 50;
+    private const int RecoveryRepairBatchSize = 25;
     private const int BatchDelayMilliseconds = 300;
 
     internal bool RecoveryMode { get; } = bool.TryParse(configuration?["IntradayMis:Recovery"], out var enabled) && enabled;
@@ -126,56 +127,18 @@ public sealed class MisIntradayClient(
         var marketIndices = new Dictionary<Market, MarketIndexQuote>();
         var missing = new List<(Market Market, string Ticker)>();
 
-        var batchNumber = 0;
+        await CollectBatchesAsync(universe, includeMarketIndices, RecoveryMode ? RecoveryBatchSize : BatchSize);
 
-        foreach (var batch in BuildBatches(universe, includeMarketIndices, RecoveryMode ? RecoveryBatchSize : BatchSize))
+        // 開盤後首次復原沒有新鮮的上一輪可補洞。等全市場收完後，只補抓少量失敗的代號。
+        if (RecoveryMode && expectedKind == StockKind.CommonStock && tradeDate is { } roundDate
+            && missing.Count is > 0 and <= RecoveryBatchSize && missing.Count <= universe.Count * maxMissingShare)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            (IReadOnlyList<IntradayQuote> Quotes, DateOnly? TradeDate, IReadOnlyList<MarketIndexQuote> MarketIndices) result;
-
-            try
-            {
-                result = await ReadBatchAsync(
-                    batch,
-                    includeMarketIndices: includeMarketIndices && batchNumber == 0,
-                    expectedKind: expectedKind,
-                    cancellationToken: cancellationToken);
-            }
-            catch (Exception exception) when (IsTransient(exception, cancellationToken))
-            {
-                // 這一批重試用盡仍失敗。以前直接讓整輪失敗，十四批裡任何一批就足以丟掉全市場 2,400 檔；
-                // 現在記下缺哪些代號，由呼叫端決定沿用上一輪剛收到的報價補洞，還是放棄本輪。
-                // 失敗的批次不會影響其他批次，指數若在失敗的第一批裡就只是這一輪沒有指數。
-                logger.LogWarning(
-                    "盤中{Kind}這批 {Count} 檔重試用盡仍失敗，記為缺席，交給呼叫端沿用上一輪或放棄本輪：{Message}",
-                    KindLabel(expectedKind),
-                    batch.Length,
-                    exception.Message);
-
-                missing.AddRange(batch);
-                batchNumber++;
-                await Task.Delay(BatchDelayMilliseconds, cancellationToken);
-                continue;
-            }
-
-            var (batchQuotes, batchDate, batchIndices) = result;
-
-            batchNumber++;
-
-            quotes.AddRange(batchQuotes);
-            foreach (var index in batchIndices)
-            {
-                marketIndices[index.Market] = index;
-            }
-
-            // 少數個股停牌時不會回傳，日期以有回應的為準，取最新的一天。
-            if (batchDate is { } date && (tradeDate is null || date > tradeDate))
-            {
-                tradeDate = date;
-            }
-
-            await Task.Delay(BatchDelayMilliseconds, cancellationToken);
+            var repairUniverse = missing.ToArray();
+            missing.Clear();
+            logger.LogInformation("MIS 復原：本輪缺席 {Count} 檔，改以 {BatchSize} 檔補抓。",
+                repairUniverse.Length, RecoveryRepairBatchSize);
+            await CollectBatchesAsync(repairUniverse, includeMarketIndices && marketIndices.Count < 2,
+                RecoveryRepairBatchSize, roundDate);
         }
 
         if (tradeDate is null)
@@ -225,6 +188,53 @@ public sealed class MisIntradayClient(
             MarketIndices = [.. marketIndices.Values.OrderBy(index => index.Market)],
             MissingTickers = missing
         };
+
+        async Task CollectBatchesAsync(
+            IReadOnlyList<(Market Market, string Ticker)> tickers,
+            bool fetchIndices,
+            int maxBatchSize,
+            DateOnly? requiredDate = null)
+        {
+            foreach (var batch in BuildBatches(tickers, fetchIndices, maxBatchSize))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                try
+                {
+                    var (batchQuotes, batchDate, batchIndices) = await ReadBatchAsync(
+                        batch, fetchIndices, expectedKind, cancellationToken);
+                    if (requiredDate is not null && batchDate != requiredDate)
+                    {
+                        logger.LogWarning("MIS 復原補抓 {Count} 檔未回傳本輪 {Expected:yyyy-MM-dd} 的報價。",
+                            batch.Length, requiredDate);
+                        missing.AddRange(batch);
+                    }
+                    else
+                    {
+                        quotes.AddRange(batchQuotes);
+                        foreach (var index in batchIndices)
+                        {
+                            marketIndices[index.Market] = index;
+                        }
+
+                        // 少數停牌個股不回報價，交易日取實際回應中的最新日期。
+                        if (batchDate is { } date && (tradeDate is null || date > tradeDate))
+                        {
+                            tradeDate = date;
+                        }
+                    }
+                }
+                catch (Exception exception) when (IsTransient(exception, cancellationToken))
+                {
+                    logger.LogWarning(
+                        "盤中{Kind}這批 {Count} 檔重試用盡仍失敗，記為缺席，交給呼叫端沿用上一輪或放棄本輪：{Message}",
+                        KindLabel(expectedKind), batch.Length, exception.Message);
+                    missing.AddRange(batch);
+                }
+
+                fetchIndices = false;
+                await Task.Delay(BatchDelayMilliseconds, cancellationToken);
+            }
+        }
     }
 
     /// <summary>日誌用的種類標籤：ETF／TDR 加後置空格，個股不加（維持原本的訊息格式）。</summary>
