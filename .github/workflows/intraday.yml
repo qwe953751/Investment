@@ -69,6 +69,7 @@ jobs:
     env:
       TZ: Asia/Taipei
       INTRADAY_SOURCE: github-actions
+      IntradayMis__Recovery: ${{ vars.INTRADAY_MIS_RECOVERY || 'false' }}
 
       # 提早 20 分鐘開跑：checkout、setup-dotnet、還原套件要幾分鐘，
       # 要讓第一輪快照落在 09:00 而不是 09:05。
@@ -400,9 +401,10 @@ jobs:
 
       # 先用正式收集器的完整市場清單與批次邏輯探測一次。
       # 單問 2330 只能證明單一小請求可用，不能代表 150 檔批次都能通；
-      # 全市場探測失敗就讓本棒立即紅掉，警報步驟會留下線索，下一棒換 runner。
+      # 正常模式先探測。復原模式由正式收集的首輪直接做全市場驗證，避免重複向 MIS 取同一批資料。
       - name: 探一下 MIS 全市場批次
-        if: steps.wait.outputs.collect == 'true' && steps.wait.outputs.mode != 'tail'
+        id: probe
+        if: steps.wait.outputs.collect == 'true' && steps.wait.outputs.mode != 'tail' && vars.INTRADAY_MIS_RECOVERY != 'true'
         env:
           SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
         run: dotnet run -c Release --project src/Invest.Web -- intraday --probe
@@ -443,6 +445,7 @@ jobs:
           SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           INTRADAY_ALERT_DIAGNOSTIC: ${{ runner.temp }}/intraday-alert.txt
+          PROBE_OUTCOME: ${{ steps.probe.outcome }}
           COLLECT_OUTCOME: ${{ steps.collect.outcome }}
           TAIL_OUTCOME: ${{ steps.tail.outcome }}
         run: |
@@ -453,6 +456,7 @@ jobs:
                   message="$(cat "$INTRADAY_ALERT_DIAGNOSTIC")"
               else
                   step="前置步驟或收集流程"
+                  if [ "$PROBE_OUTCOME" = failure ]; then step="MIS 全市場批次探測"; fi
                   if [ "$COLLECT_OUTCOME" = failure ]; then step="收集盤中報價"; fi
                   if [ "$TAIL_OUTCOME" = failure ]; then step="收集興櫃尾段"; fi
                   message="$step 未正常完成，未取得詳細診斷，請查看執行紀錄。"

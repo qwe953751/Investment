@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using Invest.Web.Domain.Stocks;
 using Invest.Web.Infrastructure.MarketData.Intraday;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Invest.Web.Tests;
@@ -341,6 +342,28 @@ public class MisIntradayFailureToleranceTests
 
         Assert.Empty(snapshot.MarketIndices);
         Assert.Equal(batches[0].Length, snapshot.MissingTickers.Count);
+    }
+
+    [Fact]
+    public async Task 復原模式遇到大型請求回空白時直接拆成小批並保留全市場驗證資料()
+    {
+        var universe = StockUniverse(200);
+        var handler = new ScriptedHandler(channels => channels.Split('|').Length > 52 ? Reply.Blank : Reply.Ok);
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["IntradayMis:Recovery"] = "true"
+        }).Build();
+        var client = new MisIntradayClient(new HttpClient(handler), NullLogger<MisIntradayClient>.Instance, config)
+        {
+            RetryDelayUnit = TimeSpan.Zero
+        };
+
+        var snapshot = await client.GetQuotesAsync(universe);
+
+        Assert.Equal(universe.Select(item => item.Ticker), snapshot.Quotes.Select(quote => quote.Ticker));
+        Assert.Empty(snapshot.MissingTickers);
+        Assert.Equal(2, handler.CallsFor(channels => channels.Split('|').Length > 52));
+        Assert.Equal(4, handler.CallsFor(channels => channels.Split('|').Length <= 52));
     }
 
     private static MisIntradayClient NewClient(HttpMessageHandler handler) => new(

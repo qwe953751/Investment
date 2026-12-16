@@ -29,7 +29,8 @@ public sealed class IntradayStaleBannerTests
         // 橫幅放在排行上方而不是取代排行：資料本身仍然讀得出來、也仍然有參考價值，
         // 只是不是今天的。
         Assert.Contains("id=\"stale-banner\"", html, StringComparison.Ordinal);
-        Assert.Contains("function intradayStaleText(tradeDate, capturedAtIso)", script, StringComparison.Ordinal);
+        Assert.Contains("id=\"stale-banner-daily\" href=\"?view=daily\"", html, StringComparison.Ordinal);
+        Assert.Contains("function intradayStaleText(tradeDate, capturedAtIso, now = new Date())", script, StringComparison.Ordinal);
         Assert.Contains("function renderStaleBanner()", script, StringComparison.Ordinal);
         Assert.Contains(".stale-banner", styles, StringComparison.Ordinal);
     }
@@ -79,7 +80,7 @@ public sealed class IntradayStaleBannerTests
         // 開盤前本來就還停在上一個交易日。多留十五分鐘給誤點的收集器寫進第一輪，
         // 免得每天九點整那一下都閃一次警告。
         Assert.Contains("const INTRADAY_STALE_AFTER = '09:15';", script, StringComparison.Ordinal);
-        Assert.Contains("TAIPEI_CLOCK.format(new Date()) < INTRADAY_STALE_AFTER", script, StringComparison.Ordinal);
+        Assert.Contains("TAIPEI_CLOCK.format(now) < INTRADAY_STALE_AFTER", script, StringComparison.Ordinal);
 
         // 週末是唯一不需要休市日曆就能確定不開盤的日子。靜態站手上沒有日曆
         // （manifest 的 dates 要等當天盤後才會多出一天，正好在需要判斷時還沒有），
@@ -141,7 +142,7 @@ public sealed class IntradayStaleBannerTests
     public void 盤中自動更新的下限要跟收集器實際開始時間一致而不是寫死九點()
     {
         var script = ReadAsset("site.js");
-        var fn = Slice(script, "function isTaiwanIntradaySession() {", "/// 這一輪走到整個交易時段的幾成");
+        var fn = Slice(script, "function isTaiwanIntradaySession(at = new Date()) {", "/// 這一輪走到整個交易時段的幾成");
 
         Assert.Contains("schedule?.intradayStart ?? '07:00'", fn, StringComparison.Ordinal);
         Assert.Contains("now >= start && now <= end", fn, StringComparison.Ordinal);

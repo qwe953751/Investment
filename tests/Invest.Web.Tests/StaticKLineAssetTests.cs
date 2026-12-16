@@ -739,7 +739,7 @@ public sealed class StaticKLineAssetTests
         Assert.Contains("intradayCdn = manifest.intradayCdn ?? null;", script, StringComparison.Ordinal);
         Assert.Contains("async function fetchIntradayCdnSnapshot()", script, StringComparison.Ordinal);
         Assert.Contains("function initializeIntradayBroadcastChannel()", script, StringComparison.Ordinal);
-        Assert.Contains("function isTaiwanIntradaySession()", script, StringComparison.Ordinal);
+        Assert.Contains("function isTaiwanIntradaySession(at = new Date())", script, StringComparison.Ordinal);
         Assert.Contains("void Promise.all([loadMarketFlags(), loadRevenue(force)])", script, StringComparison.Ordinal);
     }
 

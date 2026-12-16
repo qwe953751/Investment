@@ -14,10 +14,17 @@ namespace Invest.Web.Infrastructure.MarketData.Intraday;
 /// 所以全市場要拆成十幾次請求。回傳的成交量是自開盤累計，
 /// 因此任何時間點開始抓都拿得到當日完整數字，不必從九點就掛著。
 /// </summary>
-public sealed class MisIntradayClient(HttpClient httpClient, ILogger<MisIntradayClient> logger)
+public sealed class MisIntradayClient(
+    HttpClient httpClient,
+    ILogger<MisIntradayClient> logger,
+    IConfiguration? configuration = null)
 {
     private const int BatchSize = 150;
+    private const int RecoveryBatchSize = 100;
+    private const int RecoverySplitThreshold = 50;
     private const int BatchDelayMilliseconds = 300;
+
+    internal bool RecoveryMode { get; } = bool.TryParse(configuration?["IntradayMis:Recovery"], out var enabled) && enabled;
 
     /// <summary>
     /// 單次請求 <c>ex_ch</c> 參數的長度上限。MIS 對查詢字串有硬上限：
@@ -52,7 +59,8 @@ public sealed class MisIntradayClient(HttpClient httpClient, ILogger<MisIntraday
     /// 對這裡太長了：單批一次卡住就會讓整輪無法完成。實測一批 150 檔約 0.3～2 秒，
     /// 15 秒已經是八倍餘裕，超過就當它不會回來了，重試比等它划算。
     /// </summary>
-    private static readonly TimeSpan AttemptTimeout = TimeSpan.FromSeconds(15);
+    // 2026-12-16 實測 25／50 檔在 21～28 秒才完整回應。復原模式保留多一點時間讓回應完成。
+    private TimeSpan AttemptTimeout => RecoveryMode ? TimeSpan.FromSeconds(35) : TimeSpan.FromSeconds(15);
 
     /// <summary>
     /// 一批最多打幾次。
@@ -120,7 +128,7 @@ public sealed class MisIntradayClient(HttpClient httpClient, ILogger<MisIntraday
 
         var batchNumber = 0;
 
-        foreach (var batch in BuildBatches(universe, includeMarketIndices))
+        foreach (var batch in BuildBatches(universe, includeMarketIndices, RecoveryMode ? RecoveryBatchSize : BatchSize))
         {
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -278,15 +286,15 @@ public sealed class MisIntradayClient(HttpClient httpClient, ILogger<MisIntraday
         {
             return await ReadBatchWithRetryAsync(batch, includeMarketIndices, expectedKind, cancellationToken);
         }
-        catch (BatchRejectedException) when (batch.Length > 1)
+        catch (Exception exception) when (batch.Length > 1 && (exception is BatchRejectedException
+            || (RecoveryMode && batch.Length > RecoverySplitThreshold && IsTransient(exception, cancellationToken))))
         {
-            // MIS 回「參數不足」代表這一批的查詢字串超過它的上限。照長度切批之後本來不該發生，
-            // 但上限是實測出來的、不是文件承諾的；萬一它又變小，這裡拆半重送，
-            // 而不是像以前那樣整批默默略過——那正是 ETF 盤中只剩 58 檔的原因。
+            // 正常時遇到查詢長度上限就拆批。復原時大型請求傳輸失敗也直接縮批，
+            // 讓後續請求有機會完成，同時避免對同一大批送出多次請求。
             logger.LogWarning(
-                "盤中 API 拒絕這批 {Count} 檔（{Message}，多半是查詢字串過長），拆成兩半重送。",
+                "盤中 API 這批 {Count} 檔失敗（{Message}），拆成兩半重送。",
                 batch.Length,
-                RejectedMessage);
+                exception.Message);
 
             var half = batch.Length / 2;
             var first = await ReadBatchAsync(batch[..half], includeMarketIndices, expectedKind, cancellationToken);
@@ -312,6 +320,7 @@ public sealed class MisIntradayClient(HttpClient httpClient, ILogger<MisIntraday
         StockKind expectedKind,
         CancellationToken cancellationToken)
     {
+        var maxAttempts = RecoveryMode && batch.Length > RecoverySplitThreshold ? 1 : MaxAttempts;
         for (var attempt = 1; ; attempt++)
         {
             // 每一次嘗試自己有上限，卡住的那一次不會把整輪的預算吃光。
@@ -323,7 +332,7 @@ public sealed class MisIntradayClient(HttpClient httpClient, ILogger<MisIntraday
             {
                 return await ReadBatchOnceAsync(batch, includeMarketIndices, expectedKind, timeout.Token);
             }
-            catch (Exception exception) when (IsTransient(exception, cancellationToken) && attempt < MaxAttempts)
+            catch (Exception exception) when (IsTransient(exception, cancellationToken) && attempt < maxAttempts)
             {
                 logger.LogWarning(
                     "盤中 API 這批 {Count} 檔第 {Attempt} 次失敗（{Message}），重試。",
@@ -433,12 +442,13 @@ public sealed class MisIntradayClient(HttpClient httpClient, ILogger<MisIntraday
 
     /// <summary>
     /// 依 <c>ex_ch</c> 字串長度把清單切成請求批次，每批長度不超過 <see cref="MaxChannelLength"/>、
-    /// 檔數不超過 <see cref="BatchSize"/>。第一批要先放進指數頻道的長度。
+    /// 檔數不超過 <paramref name="maxBatchSize"/>。第一批要先放進指數頻道的長度。
     /// 保持原本的順序，每一檔剛好出現在一個批次裡。
     /// </summary>
     internal static List<(Market Market, string Ticker)[]> BuildBatches(
         IReadOnlyList<(Market Market, string Ticker)> universe,
-        bool includeMarketIndices)
+        bool includeMarketIndices,
+        int maxBatchSize = BatchSize)
     {
         var batches = new List<(Market Market, string Ticker)[]>();
         var current = new List<(Market Market, string Ticker)>();
@@ -449,7 +459,7 @@ public sealed class MisIntradayClient(HttpClient httpClient, ILogger<MisIntraday
             var channelLength = ChannelOf(market, ticker).Length;
             var added = channelLength + (length > 0 ? 1 : 0);
 
-            if (current.Count > 0 && (current.Count >= BatchSize || length + added > MaxChannelLength))
+            if (current.Count > 0 && (current.Count >= maxBatchSize || length + added > MaxChannelLength))
             {
                 batches.Add([.. current]);
                 current.Clear();

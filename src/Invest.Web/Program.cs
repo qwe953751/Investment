@@ -916,10 +916,9 @@ static async Task RunAssetOperationSheetImportAsync(IServiceProvider services, s
 static async Task RunIntradayProbeAsync(IServiceProvider services)
 {
     using var scope = services.CreateScope();
-    using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(3));
-
     var universeClient = scope.ServiceProvider.GetRequiredService<StockUniverseClient>();
     var quoteClient = scope.ServiceProvider.GetRequiredService<MisIntradayClient>();
+    using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(quoteClient.RecoveryMode ? 15 : 3));
     var dailyQuoteStore = scope.ServiceProvider.GetRequiredService<DailyQuoteStore>();
 
     // 跟正式收集器一樣：公開清單失敗退回資料庫備援時，要剔除存成 TPEX 的興櫃，否則探測的

@@ -514,8 +514,8 @@ const TAIPEI_DATE = new Intl.DateTimeFormat('en-CA', {
 // 直到 09:00 整才會被排程注意到該重讀。跟收集器同一個下限，就不會有這段盲區；
 // 07:00～08:40 左右輪詢到的多半仍是「上一交易日」，那是真的還沒開盤，不是故障，
 // intradayStaleText() 的 INTRADAY_STALE_AFTER 那段判斷本來就不會在這段時間亮警告。
-function isTaiwanIntradaySession() {
-    const now = TAIPEI_CLOCK.format(new Date());
+function isTaiwanIntradaySession(at = new Date()) {
+    const now = TAIPEI_CLOCK.format(at);
     const start = schedule?.intradayStart ?? '07:00';
     // 上市櫃 13:30 收盤，但興櫃交易到 15:00：收集器在 13:35 之後還有一段只更新興櫃的尾段輪次，
     // 輪詢要跟著撐到那個時間，畫面上的興櫃報價才不會停在 13:35。
@@ -33666,64 +33666,52 @@ function intradayAgeText() {
     return hours < 24 ? `（${hours} 小時前）` : `（${Math.floor(hours / 24)} 天前）`;
 }
 
-// 盤中快照停在別的交易日時，畫面上要有一句話講出來。
-//
-// 2026-08-27、08-28 連兩天：GitHub 的排程事件晚了 6～13 小時才送到
-// （三支 workflow 全都一樣，不是單一支的問題），收集器整個早上沒開跑，
-// intraday_latest 於是一路回傳前一個交易日的最後一輪。畫面照樣畫出一張完整的
-// 排行榜，「時段進度」還寫著「已收盤」——看起來就像今天已經收完盤了。
-//
-// 這裡不敢直接斷言「收集器壞了」：今天也可能只是休市。靜態站手上沒有休市日曆
-// （manifest 給的 dates 是交易日清單，而那要等當天盤後才會多出一天，
-// 正好在需要判斷的時候還沒有），所以兩種可能都寫出來讓人自己判斷。
-// 週末例外——那是唯一能確定不開盤、又不需要日曆就知道的日子，不必每個週末都喊一次。
+// 上週／昨日的快照和今天停在盤前的快照都可能被 CDN 正常送出。
+// 以台北時間和快照時間判斷是否顯示提醒，保留足夠時間讓首輪完成。
 const INTRADAY_STALE_AFTER = '09:15';
+const INTRADAY_STALE_MINUTES = 10;
 
-function intradayStaleText(tradeDate, capturedAtIso) {
-    if (typeof tradeDate !== 'string' || tradeDate === '') {
-        return '';
-    }
+function intradayStaleText(tradeDate, capturedAtIso, now = new Date()) {
+    if (typeof tradeDate !== 'string' || tradeDate === '') return '';
 
-    const today = TAIPEI_DATE.format(new Date());
-
-    if (tradeDate >= today) {
-        return '';
-    }
-
-    // 用台北日期字串重建一個 UTC 當天零點，取星期幾。直接 new Date() 取的是
-    // 瀏覽器所在時區的星期幾，人在美洲時會差一天。
+    const today = TAIPEI_DATE.format(now);
     const weekday = new Date(`${today}T00:00:00Z`).getUTCDay();
-
     if (weekday === 0 || weekday === 6) {
         return '';
     }
+    if (tradeDate > today || TAIPEI_CLOCK.format(now) < INTRADAY_STALE_AFTER) return '';
 
-    // 開盤前本來就還停在上一個交易日，那是正常狀態不是故障。
-    // 多留十五分鐘給誤點的收集器寫進第一輪，免得每天開盤那一下都閃一次警告。
-    if (TAIPEI_CLOCK.format(new Date()) < INTRADAY_STALE_AFTER) {
-        return '';
+    if (tradeDate < today) {
+        return `目前顯示 ${tradeDate.replaceAll('-', '/')} 的盤中快照，最後更新於 ${toTaipeiText(capturedAtIso)}。`
+            + '若今天是交易日，今日盤中資料尚未更新。';
     }
 
-    return `這裡顯示的是 ${tradeDate.replaceAll('-', '/')} 的盤中資料，不是今天的。`
-        + `最後一輪收集時間 ${toTaipeiText(capturedAtIso)}。`
-        + '如果今天是交易日，代表盤中收集器沒有在跑（通常是 GitHub 排程誤點或漏送）；'
-        + '如果今天休市，那就是正常的。';
+    const capturedAt = new Date(capturedAtIso);
+    if (!capturedAtIso || !Number.isFinite(capturedAt.getTime())) return '';
+
+    if (parseHourMinute(TAIPEI_CLOCK.format(capturedAt)) < SESSION_START_MINUTE) {
+        return `尚未取得開盤後的盤中行情，目前仍是 ${toTaipeiText(capturedAtIso)} 的盤前報價。`;
+    }
+
+    if (isTaiwanIntradaySession(now) && now - capturedAt >= INTRADAY_STALE_MINUTES * 60_000) {
+        return `盤中行情暫停更新，目前顯示 ${toTaipeiText(capturedAtIso)} 的快照。`;
+    }
+    return '';
 }
 
 function renderStaleBanner() {
     const banner = el('stale-banner');
+    if (banner === null) return;
 
-    if (banner === null) {
-        return;
-    }
-
-    const text = !ETF_LOCAL_PREVIEW
-        && (state.view === 'intraday' || isEtfIntradayView())
-        && current !== null
+    const stockIntraday = isIntradayDataView();
+    const text = !ETF_LOCAL_PREVIEW && (stockIntraday || isEtfIntradayView()) && current !== null
         ? intradayStaleText(current.tradeDate, current.capturedAtIso)
         : '';
 
-    banner.textContent = text;
+    const message = el('stale-banner-text') ?? banner;
+    if (message.textContent !== text) message.textContent = text;
+    const dailyLink = el('stale-banner-daily');
+    if (dailyLink !== null) dailyLink.hidden = !stockIntraday;
     banner.hidden = text === '';
 }
 
