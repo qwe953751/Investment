@@ -554,10 +554,7 @@ jobs:
       # 抓不到都是真的壞了，不會誤報）：
       #   1. 線上 manifest 有沒有宣告 intradayCdn？沒有 → 前端整天走資料庫直連。
       #   2. CDN 抓不抓得到 latest.json、以及它指到的那份完整快照？
-      #      抓不到 → 前端會退回資料庫直連。
-      #
-      # 兩種情況的後果都一樣：流量從便宜的 cached egress 掉回貴的 database egress。
-      # 這正是 8 月把 Free Plan 額度燒到 130% 的原因，所以必須有人看著。
+      #      抓不到時，盤中排行沿用有效快照或顯示盤後榜單。其他檢視可能回到資料庫相容路徑。
       - name: 診斷盤中 CDN 現在健不健康
         id: probe
         run: |
@@ -692,8 +689,7 @@ jobs:
 
       # ── 留下紀錄 ────────────────────────────────────────────────────
       #
-      # 退回資料庫直連是「保住畫面」的正確行為，但它同時也是「流量開始變貴」。
-      # 沒人看著的話就會默默一路燒到下個月帳單——8 月就是這樣燒到 130% 的。
+      # 資料庫相容路徑的流量會隨裝置數增加，所以也要留下備援方式與流量提醒。
       #
       # 所以這裡把結果同時寫到三個地方，讓下一個接手的人（或 AI agent）不必靠記憶：
       #   1. 網站上的鈴鐺（site_alerts）——你自己看得到，而且 anon 可讀，查得到。
@@ -723,20 +719,19 @@ jobs:
                   ;;
 
               cdn-broken)
-                  echo "::error::盤中 CDN 壞了：$DETAIL 前端已經退回資料庫直連，流量會開始變貴。"
+                  echo "::error::盤中 CDN 讀取失敗。$DETAIL"
                   {
-                      echo "### ⚠️ 盤中 CDN 壞了，流量正在變貴"
+                      echo "### ⚠️ 盤中 CDN 讀取失敗"
                       echo
                       echo "$DETAIL"
                       echo
-                      echo "前端會自動退回 Supabase 直連，畫面不會壞，**但流量會從便宜的"
-                      echo "cached egress 掉回貴的 database egress**。放著不管會重演 8 月燒到 130% 的狀況。"
+                      echo "盤中排行沿用有效盤中快照或顯示最近的盤後榜單。仍使用資料庫備援的檢視可能增加 Egress。"
                       echo
                       echo "怎麼查：看 \`intraday\` workflow 裡「收集盤中報價」那一步有沒有上傳失敗的訊息；"
                       echo "再確認 \`SUPABASE_STORAGE_SECRET_KEY\` 還有效、bucket \`intraday-snapshots\` 還在。"
                       echo "細節見 \`Doc/技術文件/Supabase多裝置流量節流與盤中CDN決策.md\`。"
                   } >> "$GITHUB_STEP_SUMMARY"
-                  alert error "盤中 CDN 讀不到，網站已退回資料庫直連——流量會變貴，要盡快查。"
+                  alert error "盤中 CDN 讀取失敗。盤中排行會沿用有效快照或顯示最近的盤後榜單。"
                   ;;
 
               manifest-missing-cdn|unknown)
@@ -759,11 +754,9 @@ jobs:
                       echo
                       echo "$DETAIL"
                       echo
-                      echo "每台裝置每 2 分鐘各拉一次全市場資料，這是 8 月把 Free Plan"
-                      echo "額度燒到 130% 的原因。**2026-09-27 起 Fair Use Policy 生效，"
-                      echo "要壓到 5.5 GB 以下。**"
+                      echo "各裝置使用資料庫相容路徑可能增加未快取流量。請核對 Supabase 組織的 Egress 用量。"
                   } >> "$GITHUB_STEP_SUMMARY"
-                  alert error "網站還在走資料庫直連，沒切到盤中 CDN——流量會超標，要盡快查。"
+                  alert error "網站尚未切到盤中 CDN，資料庫流量可能增加。"
                   ;;
           esac
 
