@@ -108,6 +108,11 @@ public sealed class StockRankingRow
     /// </summary>
     public decimal? WeeklyPriceChangeRate { get; init; }
 
+    /// <summary>當月漲跌幅，以上月底最後有效收盤為基準，已調整權息。</summary>
+    public decimal? MonthlyPriceChangeRate { get; init; }
+
+    public bool MonthlyFromListing { get; init; }
+
     /// <summary>
     /// 當週漲跌幅的基準收盤價。盤中頁用它把最新現價換算成當週漲跌幅。
     /// </summary>

@@ -80,6 +80,7 @@ function suspensionCore(extra = {}) {
         constSource('SUSPENSION_REASON_TEXT'),
         functionSource('normalizeSuspensionKind'),
         constSource('suspensionRate'),
+        constSource('percentToRate'),
         functionSource('normalizeSuspensions'),
         functionSource('suspensionEntry'),
         functionSource('suspensionOn'),
@@ -374,7 +375,6 @@ test('停止交易的 ETF 補進盤後 ETF 表格；盤中名冊裡停牌的 ETF
     vm.runInContext([
         constSource('toEtfSuspendedRow'),
         functionSource('withSuspendedEtfRows'),
-        constSource('percentToRate'),
         functionSource('buildEtfIntradayRows')
     ].join('\n\n'), core);
 

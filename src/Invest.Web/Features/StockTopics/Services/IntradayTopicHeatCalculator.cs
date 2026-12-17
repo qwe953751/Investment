@@ -48,6 +48,9 @@ public static class IntradayTopicHeatCalculator
                 PreviousMarketShare = 0m,
                 PriceChangeRate = quote.ChangePercent / 100m,
                 DailyPriceChangeRate = quote.ChangePercent / 100m,
+                WeeklyPriceChangeRate = quote.WeeklyChangePercent / 100m,
+                MonthlyPriceChangeRate = quote.MonthlyChangePercent / 100m,
+                MonthlyFromListing = quote.MonthlyFromListing,
                 ClosePrice = quote.Price,
                 ActiveTradingDayCount = 1
             })

@@ -15,7 +15,7 @@ function fn(name) {
     return source.slice(start, end);
 }
 
-test('price sorting is limited to the original periods and ETF labels stay week/year', () => {
+test('stock month sorting and labels use the exported rate, with ETF retaining week and year', () => {
     const state = { view: 'daily', priceSortPeriod: 'year' };
     const context = vm.createContext({
         state, missing: value => value == null, toSignedPercentText: String, toTrendClass: () => ''
@@ -24,13 +24,19 @@ test('price sorting is limited to the original periods and ETF labels stay week/
     const listingHints = source.slice(source.indexOf('const LISTING_BASELINE_HINT'), source.indexOf('function toPriceChangeCell'));
     vm.runInContext(`${periods}\n${listingHints}\n${fn('toPriceChangeCell')}`, context);
 
-    const row = { priceChange: 0, weeklyPriceChange: -0.04, yearToDatePriceChange: 0.15 };
+    const row = { priceChange: 0, weeklyPriceChange: -0.04, monthlyPriceChange: 0.08, yearToDatePriceChange: 0.15 };
     for (const view of ['daily', 'intraday', 'custom']) {
         state.view = view;
-        assert.deepEqual(Array.from(context.availablePriceSortPeriods([row]), period => period.key), ['day', 'week']);
-        assert.equal(context.priceSortValue(row), 0);
+        assert.deepEqual(Array.from(context.availablePriceSortPeriods([row]), period => period.key), ['day', 'week', 'month']);
+        state.priceSortPeriod = 'month';
+        assert.equal(context.priceSortValue(row), 0.08);
+        const stockCell = context.toStockPriceChangeCell({ ...row, monthlyFromListing: true });
+        assert.deepEqual(Array.from(stockCell.lines, line => line.label), ['日', '週', '月']);
+        assert.equal(stockCell.lines[2].cls, stockCell.lines[1].cls);
+        assert.match(stockCell.lines[2].hint, /官方掛牌參考價/);
     }
     state.view = 'etf';
+    state.priceSortPeriod = 'year';
     assert.deepEqual(Array.from(context.availablePriceSortPeriods([row]), period => period.key), ['day', 'week', 'year']);
     assert.deepEqual(Array.from(context.availablePriceSortPeriods([{ priceChange: 0 }]), period => period.key), ['day']);
     assert.equal(context.priceSortValue(row), 0.15);

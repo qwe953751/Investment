@@ -6,7 +6,7 @@ using Invest.Web.Infrastructure.MarketData.Reference;
 namespace Invest.Web.Features.TradingValueRanking.Services;
 
 /// <summary>
-/// 盤中報價補上「和盤後同一套規則」的基準價、週與今年以來漲跌、今天的還原倍數。
+/// 盤中報價補上「和盤後同一套規則」的基準價、週月與今年以來漲跌、今天的還原倍數。
 ///
 /// 為什麼不直接用 MIS 的昨收：昨收只反映交易所自己換算的那一部分——「權」類事件（現金增資、配股）
 /// 不換算、興櫃完全不換算；週與今年以來的基準更完全沒有。以前這幾項由瀏覽器拿前一天的盤後檔自己算，
@@ -149,7 +149,7 @@ public sealed class IntradayAdjustment
 
     /// <summary>
     /// 把每一檔的基準價、週與今年以來漲跌、今天的還原倍數補進報價。
-    /// 沒有準備好（沒有歷史、日期不符）時原樣回傳，畫面退回 MIS 的昨收與沒有週／年漲跌，不會顯示錯的數字。
+    /// 沒有準備好（沒有歷史、日期不符）時原樣回傳，畫面退回 MIS 的昨收與沒有週／月／年漲跌，不會顯示錯的數字。
     /// </summary>
     public IReadOnlyList<IntradayQuote> Apply(DateOnly tradeDate, IReadOnlyList<IntradayQuote> quotes)
     {
@@ -272,6 +272,8 @@ public sealed class IntradayAdjustment
                 LastClose = close,
                 LastCloseDate = closeDate,
                 WeeklyChangePercent = ToPercent(performance.WeeklyChangeRate),
+                MonthlyChangePercent = ToPercent(performance.MonthlyChangeRate),
+                MonthlyFromListing = performance.MonthlyFromListing,
                 YearToDateChangePercent = ToPercent(performance.YearToDateChangeRate),
                 WeeklyFromListing = performance.WeeklyFromListing,
                 YearToDateFromListing = performance.YearToDateFromListing,
@@ -306,7 +308,9 @@ public sealed class IntradayAdjustment
             enriched = enriched with { AdjustmentFactor = factor };
         }
 
-        if (quote.Price is not > 0m || !_baselines.TryGetValue(quote.Ticker, out var history))
+        var listing = _table.Listings.GetValueOrDefault(quote.Ticker);
+        var history = _baselines.GetValueOrDefault(quote.Ticker);
+        if (quote.Price is not > 0m || (history is null && listing is null))
         {
             return enriched;
         }
@@ -320,14 +324,16 @@ public sealed class IntradayAdjustment
             TradingValue = 0m
         };
         var performance = PricePerformanceCalculator.Calculate(
-            [.. history, todayRow],
+            [.. history ?? [], todayRow],
             _eventsByTicker.GetValueOrDefault(quote.Ticker, []),
             tradeDate,
-            _table.Listings.GetValueOrDefault(quote.Ticker));
+            listing);
 
         return enriched with
         {
             WeeklyChangePercent = ToPercent(performance.WeeklyChangeRate),
+            MonthlyChangePercent = ToPercent(performance.MonthlyChangeRate),
+            MonthlyFromListing = performance.MonthlyFromListing,
             YearToDateChangePercent = ToPercent(performance.YearToDateChangeRate),
             WeeklyFromListing = performance.WeeklyFromListing,
             YearToDateFromListing = performance.YearToDateFromListing
@@ -338,14 +344,14 @@ public sealed class IntradayAdjustment
         => rate is { } value ? decimal.Round(value * 100m, 2) : null;
 
     /// <summary>
-    /// 每檔標的只留算週與今年以來要用的三個收盤：上週最後一個（週基準）、去年最後一個（年基準）、
-    /// 昨天為止最後一個（日基準的退路）。<see cref="PricePerformanceCalculator"/> 只認這三個，
+    /// 每檔只留上週、上月、去年及昨天以前的最後有效收盤，供 <see cref="PricePerformanceCalculator"/> 取基準。
     /// 不必把三百多天的歷史都留在記憶體裡、每一輪對兩千多檔重新排序一遍。
     /// </summary>
     private Dictionary<string, DailyStockTrading[]> BuildBaselines(DateOnly tradeDate)
     {
         var daysSinceMonday = ((int)tradeDate.DayOfWeek + 6) % 7;
         var weekStart = tradeDate.AddDays(-daysSinceMonday);
+        var monthStart = new DateOnly(tradeDate.Year, tradeDate.Month, 1);
         var previousYearEnd = new DateOnly(tradeDate.Year - 1, 12, 31);
         var perTicker = new Dictionary<string, (DateOnly Date, decimal Close)?[]>(StringComparer.Ordinal);
         var meta = new Dictionary<string, (Market Market, string Name, StockKind Kind)>(StringComparer.Ordinal);
@@ -364,7 +370,7 @@ public sealed class IntradayAdjustment
 
                 if (!perTicker.TryGetValue(quote.Ticker, out var slots))
                 {
-                    slots = new (DateOnly, decimal)?[3];
+                    slots = new (DateOnly, decimal)?[4];
                     perTicker[quote.Ticker] = slots;
                 }
 
@@ -380,7 +386,11 @@ public sealed class IntradayAdjustment
                     slots[1] = entry;
                 }
 
-                slots[2] = entry;
+                if (snapshot.TradingDate < monthStart)
+                {
+                    slots[2] = entry;
+                }
+                slots[3] = entry;
             }
         }
 

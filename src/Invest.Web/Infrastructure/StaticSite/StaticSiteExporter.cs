@@ -1268,7 +1268,11 @@ public sealed class StaticSiteExporter(
             member.Market.Length == 0 ? null : member.Market,
             member.MarketShare is null ? null : RoundSignificant(member.MarketShare.Value),
             Round(member.PriceChangeRate, 8),
-            member.Rank))],
+            member.Rank,
+            Round(member.DailyPriceChangeRate),
+            Round(member.WeeklyPriceChangeRate),
+            Round(member.MonthlyPriceChangeRate),
+            member.MonthlyFromListing))],
         comparisons);
 
     private static decimal Round(decimal value, int digits) => Math.Round(value, digits);
@@ -1533,7 +1537,8 @@ public sealed class StaticSiteExporter(
         Round(row.DailyPriceChangeRate),
         Round(row.WeeklyPriceChangeRate),
         row.WeeklyBaselineClosePrice,
-        row.ClosePrice, row.AccelerationSortOrder, row.PreviousAccelerationSortOrder, row.CloseDate, row.CarriedClose);
+        row.ClosePrice, row.AccelerationSortOrder, row.PreviousAccelerationSortOrder, row.CloseDate, row.CarriedClose,
+        Round(row.MonthlyPriceChangeRate), row.MonthlyFromListing ? true : null);
 
     /// <summary>
     /// 比率算出來會帶著 28 位小數，整包 JSON 因此膨脹一倍。
@@ -2111,7 +2116,9 @@ public sealed class StaticSiteExporter(
                         Round(performance.YearToDateBaselineClose),
                         day.TradingValue is { } tradingValue ? Math.Round(tradingValue) : null,
                         performance.WeeklyFromListing ? true : null,
-                        performance.YearToDateFromListing ? true : null);
+                        performance.YearToDateFromListing ? true : null,
+                        stock.Kind == StockKind.Tdr ? Round(performance.MonthlyChangeRate) : null,
+                        stock.Kind == StockKind.Tdr && performance.MonthlyFromListing ? true : null);
                 })
                 .OfType<EtfRowExport>()
                 .ToArray();
@@ -2354,7 +2361,9 @@ public sealed class StaticSiteExporter(
                     Round(segment.WeeklyChangeRate),
                     Round(segment.YearToDateChangeRate),
                     segment.WeeklyFromListing ? true : null,
-                    segment.YearToDateFromListing ? true : null))]))
+                    segment.YearToDateFromListing ? true : null,
+                    Round(segment.MonthlyChangeRate),
+                    segment.MonthlyFromListing ? true : null))]))
             .ToArray();
 
         await WriteJsonAsync(
@@ -2870,7 +2879,9 @@ public sealed class StaticSiteExporter(
         decimal? YearToDateBaselineClose,
         decimal? TradingValue,
         bool? WeeklyFromListing = null,
-        bool? YearToDateFromListing = null);
+        bool? YearToDateFromListing = null,
+        decimal? MonthlyPriceChange = null,
+        bool? MonthlyFromListing = null);
 
     private sealed record AssetCatalogExport(IReadOnlyList<AssetCatalogEntry> Entries);
 
@@ -2916,7 +2927,9 @@ public sealed class StaticSiteExporter(
         decimal? Weekly,
         decimal? YearToDate,
         bool? WeeklyFromListing,
-        bool? YearToDateFromListing);
+        bool? YearToDateFromListing,
+        decimal? Monthly,
+        bool? MonthlyFromListing);
 
     /// <param name="ForeignCurrency">
     /// 只有外幣交易線（00625K、00687C 這類 K／C 結尾的 ETF）才是 true，其餘一律 null 不輸出。
@@ -3077,7 +3090,8 @@ public sealed class StaticSiteExporter(
         decimal? WeeklyPriceChange,
         decimal? WeeklyBaselineClose,
         decimal? Close, int AccelerationSortOrder, int PreviousAccelerationSortOrder,
-        DateOnly? CloseDate, bool CarriedClose);
+        DateOnly? CloseDate, bool CarriedClose,
+        decimal? MonthlyPriceChange, bool? MonthlyFromListing);
 
     /// <summary>
     /// 重大訊息。資料在 Supabase 的 material_events，由每日排程累積。
@@ -3329,7 +3343,11 @@ public sealed class StaticSiteExporter(
         string? Market,
         decimal? MarketShare,
         decimal? PriceChangeRate,
-        int? Rank);
+        int? Rank,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] decimal? DailyPriceChangeRate,
+        decimal? WeeklyPriceChangeRate,
+        decimal? MonthlyPriceChangeRate,
+        bool? MonthlyFromListing);
 }
 
 public sealed record StaticSiteExportReport(

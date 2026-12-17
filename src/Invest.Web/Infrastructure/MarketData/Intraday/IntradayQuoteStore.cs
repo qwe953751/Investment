@@ -279,7 +279,7 @@ public sealed class IntradayQuoteStore(ILogger<IntradayQuoteStore> logger)
     /// <summary>
     /// 把剛寫入的一輪換算成 <see cref="LoadSnapshotAsync"/> 會讀回來的內容，兩條路算出的族群熱度才會相同：
     /// 價格與漲跌幅是 numeric 兩位小數（資料庫四捨五入，小數位數固定兩位）、成交額取整數、
-    /// 興櫃在 securities 存成 TPEX、種類依代號與名稱重判、時間是 UTC 微秒、其餘診斷欄位不保存。
+    /// 興櫃在 securities 存成 TPEX、種類依代號與名稱重判、時間是 UTC 微秒。週月漲跌額外保留在記憶體供族群成員使用。
     /// </summary>
     internal static StoredIntradaySnapshot AsStored(
         long runId,
@@ -301,6 +301,9 @@ public sealed class IntradayQuoteStore(ILogger<IntradayQuoteStore> logger)
                     Price = AsStoredNumeric(quote.Price),
                     EstimatedTradingValue = (long)quote.EstimatedTradingValue,
                     ChangePercent = AsStoredNumeric(quote.ChangePercent),
+                    WeeklyChangePercent = quote.WeeklyChangePercent,
+                    MonthlyChangePercent = quote.MonthlyChangePercent,
+                    MonthlyFromListing = quote.MonthlyFromListing,
                     OpenPrice = AsStoredNumeric(quote.OpenPrice),
                     HighPrice = AsStoredNumeric(quote.HighPrice),
                     LowPrice = AsStoredNumeric(quote.LowPrice),

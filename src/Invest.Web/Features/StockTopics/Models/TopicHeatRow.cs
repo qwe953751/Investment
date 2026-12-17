@@ -98,7 +98,13 @@ public sealed record TopicHeatMember(
     decimal? PriceChangeRate,
 
     /// <summary>在全市場成交值排行中的名次。行情裡沒有這一檔時為 null。</summary>
-    int? Rank);
+    int? Rank)
+{
+    public decimal? DailyPriceChangeRate { get; init; }
+    public decimal? WeeklyPriceChangeRate { get; init; }
+    public decimal? MonthlyPriceChangeRate { get; init; }
+    public bool? MonthlyFromListing { get; init; }
+}
 
 /// <summary>
 /// 某一段期間、所有族群的熱度結果。

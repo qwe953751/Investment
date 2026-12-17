@@ -212,7 +212,7 @@ public sealed class StaticKLineAssetTests
         Assert.Contains("function appendTickerBadges(parent, badges)", script, StringComparison.Ordinal);
         Assert.Contains(".badge.suspended", styles, StringComparison.Ordinal);
         Assert.Contains(":root[data-theme=\"dark\"] .badge.suspended", styles, StringComparison.Ordinal);
-        Assert.Contains("stockNameChangeClass(member.priceChangeRate)", script, StringComparison.Ordinal);
+        Assert.Contains("stockNameChangeClass(member.priceRow.priceChange)", script, StringComparison.Ordinal);
         Assert.Contains("td.stock-name.stock-name-change-up", styles, StringComparison.Ordinal);
         Assert.Contains("td.stock-name.stock-name-change-down", styles, StringComparison.Ordinal);
     }
@@ -1232,7 +1232,7 @@ public sealed class StaticKLineAssetTests
         var end = script.IndexOf("const ETF_COLUMNS", start, StringComparison.Ordinal);
         var customColumns = script[start..end];
         Assert.Contains("title: '漲跌幅'", customColumns, StringComparison.Ordinal);
-        Assert.Contains("toPriceChangeCell(row.priceChange, row.weeklyPriceChange)", customColumns, StringComparison.Ordinal);
+        Assert.Contains("cell: toStockPriceChangeCell", customColumns, StringComparison.Ordinal);
         Assert.DoesNotContain("row.yearToDatePriceChange", customColumns, StringComparison.Ordinal);
     }
 

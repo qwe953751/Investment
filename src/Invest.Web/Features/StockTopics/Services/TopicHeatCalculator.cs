@@ -153,7 +153,13 @@ public static class TopicHeatCalculator
                 RankingFormatter.ToMarketKey(quote.Market),
                 quote.MarketShare,
                 quote.PriceChangeRate,
-                quote.Rank));
+                quote.Rank)
+            {
+                DailyPriceChangeRate = quote.DailyPriceChangeRate,
+                WeeklyPriceChangeRate = quote.WeeklyPriceChangeRate,
+                MonthlyPriceChangeRate = quote.MonthlyPriceChangeRate,
+                MonthlyFromListing = quote.MonthlyFromListing ? true : null
+            });
         }
 
         var participation = quoted == 0 ? (decimal?)null : (decimal)topRanked / quoted;

@@ -6166,6 +6166,18 @@ body.revenue-kline-preview-active .kline-popover {
     font-size: 13px;
 }
 
+.price-change {
+    --price-change-primary-size: 16px;
+}
+
+.price-change .metric-primary {
+    font-size: var(--price-change-primary-size);
+}
+
+.price-change .metric-secondary {
+    font-size: calc(var(--price-change-primary-size) * 0.875);
+}
+
 .metric-label {
     margin-right: 4px;
     color: var(--text-muted);
@@ -7259,6 +7271,19 @@ body.revenue-kline-preview-active .kline-popover {
     color: inherit;
     font: inherit;
     cursor: pointer;
+}
+
+.topic-member-table th.price-sort-header {
+    min-width: 102px;
+    padding-bottom: 6px;
+}
+
+.topic-member-table .price-sort-periods {
+    margin-top: 0;
+}
+
+.topic-member-table .price-change {
+    --price-change-primary-size: 14px;
 }
 
 .topic-member-sort-button:hover,

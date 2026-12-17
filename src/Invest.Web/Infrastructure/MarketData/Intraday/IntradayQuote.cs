@@ -111,6 +111,11 @@ public sealed record IntradayQuote
     /// <summary>本週漲跌幅（百分比）；基準是上週最後一個收盤，已換算期間內的權益事件。</summary>
     public decimal? WeeklyChangePercent { get; init; }
 
+    /// <summary>本月漲跌幅（百分比），已按權益事件換算。</summary>
+    public decimal? MonthlyChangePercent { get; init; }
+
+    public bool MonthlyFromListing { get; init; }
+
     /// <summary>今年以來漲跌幅（百分比）；基準是去年最後一個收盤，已換算期間內的權益事件。</summary>
     public decimal? YearToDateChangePercent { get; init; }
 
@@ -151,6 +156,11 @@ public sealed record IntradaySuspendedQuote
 
     /// <summary>本週漲跌幅（百分比）；整週都在停牌時是 0。</summary>
     public decimal? WeeklyChangePercent { get; init; }
+
+    /// <summary>本月漲跌幅（百分比），已按權益事件換算。</summary>
+    public decimal? MonthlyChangePercent { get; init; }
+
+    public bool MonthlyFromListing { get; init; }
 
     /// <summary>今年以來漲跌幅（百分比）。</summary>
     public decimal? YearToDateChangePercent { get; init; }

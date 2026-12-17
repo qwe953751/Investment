@@ -221,6 +221,8 @@ public sealed class TradingValueRankingCalculator
                     PriceChangeRate = candidate.Current.PriceChangeRate,
                     DailyPriceChangeRate = price.DailyChangeRate,
                     WeeklyPriceChangeRate = price.WeeklyChangeRate,
+                    MonthlyPriceChangeRate = price.MonthlyChangeRate,
+                    MonthlyFromListing = price.MonthlyFromListing,
                     WeeklyBaselineClosePrice = price.WeeklyBaselineClose,
                     ClosePrice = price.Close,
                     CloseDate = price.CloseDate,

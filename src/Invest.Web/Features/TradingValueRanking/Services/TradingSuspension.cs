@@ -40,9 +40,9 @@ public sealed record TradingSuspension
     public string? Reason { get; init; }
 
     /// <summary>
-    /// 停止交易期間每個「週／年一換」的起點與當時的週、年初至今漲跌。
-    /// 週與年的基準會隨日期移動（整週停牌時週漲跌是 0），但每個週、每個年之內都是定值，
-    /// 所以只存換週、換年的那一天，前端挑最後一個不晚於所選日期的就好，不必也不能自己重算公式。
+    /// 停止交易期間每個「週／月／年一換」的起點與當時的週、月、年初至今漲跌。
+    /// 週、月、年的基準會隨日期移動（整個期間停牌時漲跌是 0），
+    /// 所以只存週、月或年改變的那一天，前端挑最後一個不晚於所選日期的就好，不必也不能自己重算公式。
     /// </summary>
     public IReadOnlyList<SuspensionSegment> Segments { get; init; } = [];
 
@@ -55,7 +55,9 @@ public sealed record SuspensionSegment(
     decimal? WeeklyChangeRate,
     decimal? YearToDateChangeRate,
     bool WeeklyFromListing,
-    bool YearToDateFromListing);
+    bool YearToDateFromListing,
+    decimal? MonthlyChangeRate = null,
+    bool MonthlyFromListing = false);
 
 /// <summary>
 /// 從逐日行情找出每一檔標的的停止交易區間。
@@ -275,9 +277,9 @@ public static class TradingSuspensionBuilder
             return null;
         }
 
-        // 切段：每個「週／年一換」的第一個交易日算一次。
+        // 切段：每個「週／月／年一換」的第一個交易日算一次。
         var segments = new List<SuspensionSegment>();
-        (DateOnly Week, int Year)? previous = null;
+        (DateOnly Week, int Month, int Year)? previous = null;
 
         foreach (var date in tradingDates.Where(date =>
             date >= start
@@ -285,7 +287,7 @@ public static class TradingSuspensionBuilder
             && (visibleFrom is null || date >= visibleFrom)))
         {
             var daysSinceMonday = ((int)date.DayOfWeek + 6) % 7;
-            var key = (date.AddDays(-daysSinceMonday), date.Year);
+            var key = (date.AddDays(-daysSinceMonday), date.Month, date.Year);
 
             if (previous == key)
             {
@@ -306,7 +308,9 @@ public static class TradingSuspensionBuilder
                 performance.WeeklyChangeRate,
                 performance.YearToDateChangeRate,
                 performance.WeeklyFromListing,
-                performance.YearToDateFromListing));
+                performance.YearToDateFromListing,
+                performance.MonthlyChangeRate,
+                performance.MonthlyFromListing));
         }
 
         return new TradingSuspension

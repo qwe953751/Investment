@@ -433,6 +433,32 @@ public class TradingValueRankingCalculatorTests
     }
 
     [Fact]
+    public void 月漲跌以上月底最後有效價為基準_歷史日排除未來行情與事件()
+    {
+        var ticker = "1101";
+        var lastMonth = new DateOnly(2026, 10, 30);
+        var observed = new DateOnly(2026, 11, 6);
+        var later = new DateOnly(2026, 11, 9);
+        var rows = new DailyStockTrading[]
+        {
+            new() { Ticker = ticker, TradingDate = lastMonth, ClosePrice = 100m, TradingValue = 1 },
+            new() { Ticker = ticker, TradingDate = observed, ClosePrice = 55m, TradingValue = 1 },
+            new() { Ticker = ticker, TradingDate = later, ClosePrice = 120m, TradingValue = 1 }
+        };
+        var price = PricePerformanceCalculator.Calculate(rows,
+            [new StockPriceAdjustment(ticker, observed, 100m, 50m, "test"),
+                new StockPriceAdjustment(ticker, later, 55m, 110m, "test")],
+            observed);
+
+        Assert.Equal(0.1m, price.MonthlyChangeRate);
+        Assert.False(price.MonthlyFromListing);
+
+        var nextMonth = PricePerformanceCalculator.Calculate(rows, [], new DateOnly(2026, 12, 1), carryForward: true);
+        Assert.Null(nextMonth.DailyChangeRate);
+        Assert.Equal(0m, nextMonth.MonthlyChangeRate);
+    }
+
+    [Fact]
     public void 期間內有交易但終點那天停牌_現價沿用最後收盤_日漲跌留白_週漲跌照終點所在的週算()
     {
         // 1101：1/9（週五）收 100、1/12（週一）收 110，之後兩天（1/13、1/14）停牌沒有行情；2330 每天都有，

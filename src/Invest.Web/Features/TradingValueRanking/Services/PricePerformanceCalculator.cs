@@ -3,7 +3,7 @@ using Invest.Web.Domain.Stocks;
 namespace Invest.Web.Features.TradingValueRanking.Services;
 
 /// <summary>
-/// 以同一個價格基準計算日、週與年初至今漲跌幅。
+/// 以同一個價格基準計算日、週、月與年初至今漲跌幅。
 ///
 /// 排行、ETF／TDR 盤後快照、盤中收集器與其他需要價格表現的畫面都從這裡取公式；前端只格式化結果，
 /// 不在瀏覽器重新推導基準價。
@@ -17,14 +17,14 @@ namespace Invest.Web.Features.TradingValueRanking.Services;
 /// 委託簿規則決定，並換算過當天的權益事件）；該天沒有官方參考價資料時，退回前收盤乘事件倍數。
 /// </description></item>
 /// <item><description>
-/// <b>週</b>、<b>年初至今</b>：期初之前最後一個收盤，乘上期間內所有權益事件的倍數。
-/// 期初之前沒有收盤（今年才掛牌）時，起算點改用掛牌參考價（<see cref="ListingReference"/>），
+/// <b>週</b>、<b>月</b>、<b>年初至今</b>：期初之前最後一個收盤，乘上期間內所有權益事件的倍數。
+/// 期初之前沒有收盤（在期間內才掛牌）時，起算點改用掛牌參考價（<see cref="ListingReference"/>），
 /// 結果標示為「掛牌以來」。
 /// </description></item>
 /// <item><description>
 /// <b>沿用最後收盤</b>（<c>carryForward</c>，筆記 #84）：標的在 <c>endDate</c> 這天沒有收盤（停止交易、當天無成交）時，
 /// 現價改用 <c>endDate</c> 以前最後一個收盤，<b>日漲跌不計算</b>（今天沒有價格變動，不能算成 0%），
-/// 週與年初至今仍照 <c>endDate</c> 所在的週、年取基準——整週都在停牌時週漲跌就是 0.00%，這是對的。
+/// 週、月與年初至今仍照 <c>endDate</c> 所在的週、月、年取基準——整週都在停牌時週漲跌就是 0.00%，這是對的。
 /// 預設關閉，既有呼叫端的行為完全不變。
 /// </description></item>
 /// </list>
@@ -48,11 +48,14 @@ public static class PricePerformanceCalculator
 
         var daysSinceMonday = ((int)endDate.DayOfWeek + 6) % 7;
         var weekStart = endDate.AddDays(-daysSinceMonday);
+        var monthStart = new DateOnly(endDate.Year, endDate.Month, 1);
         var previousYearEnd = new DateOnly(endDate.Year - 1, 12, 31);
         decimal? dailyBaseline = null;
         DateOnly? dailyBaselineDate = null;
         decimal? weeklyBaseline = null;
         DateOnly? weeklyBaselineDate = null;
+        decimal? monthlyBaseline = null;
+        DateOnly? monthlyBaselineDate = null;
         decimal? yearToDateBaseline = null;
         DateOnly? yearToDateBaselineDate = null;
         decimal? endClose = null;
@@ -70,6 +73,12 @@ public static class PricePerformanceCalculator
             {
                 weeklyBaseline = close;
                 weeklyBaselineDate = row.TradingDate;
+            }
+
+            if (row.TradingDate < monthStart)
+            {
+                monthlyBaseline = close;
+                monthlyBaselineDate = row.TradingDate;
             }
 
             if (row.TradingDate < endDate)
@@ -107,6 +116,7 @@ public static class PricePerformanceCalculator
 
         // 期初之前沒有收盤，但這檔是期間內才掛牌的：用掛牌參考價當起點（「掛牌以來」）。
         var weeklyFromListing = false;
+        var monthlyFromListing = false;
         var yearToDateFromListing = false;
 
         if (weeklyBaseline is null && listing is { } weeklyListing && weeklyListing.Date >= weekStart)
@@ -114,6 +124,13 @@ public static class PricePerformanceCalculator
             weeklyBaseline = weeklyListing.Reference;
             weeklyBaselineDate = weeklyListing.Date;
             weeklyFromListing = true;
+        }
+
+        if (monthlyBaseline is null && listing is { } monthlyListing && monthlyListing.Date >= monthStart && monthlyListing.Date <= endDate)
+        {
+            monthlyBaseline = monthlyListing.Reference;
+            monthlyBaselineDate = monthlyListing.Date;
+            monthlyFromListing = true;
         }
 
         if (yearToDateBaseline is null && listing is { } yearListing && yearListing.Date > previousYearEnd)
@@ -124,6 +141,7 @@ public static class PricePerformanceCalculator
         }
 
         var adjustedWeekly = Rebase(weeklyBaseline, weeklyBaselineDate, endCloseDate, adjustments);
+        var adjustedMonthly = Rebase(monthlyBaseline, monthlyBaselineDate, endCloseDate, adjustments);
         var adjustedYearToDate = Rebase(
             yearToDateBaseline,
             yearToDateBaselineDate,
@@ -140,7 +158,9 @@ public static class PricePerformanceCalculator
             yearToDateFromListing,
             endClose,
             endCloseDate,
-            carried);
+            carried,
+            ChangeRate(endClose, adjustedMonthly),
+            monthlyFromListing);
     }
 
     /// <summary>
@@ -189,4 +209,6 @@ public sealed record PricePerformance(
     bool YearToDateFromListing = false,
     decimal? Close = null,
     DateOnly? CloseDate = null,
-    bool Carried = false);
+    bool Carried = false,
+    decimal? MonthlyChangeRate = null,
+    bool MonthlyFromListing = false);

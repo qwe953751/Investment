@@ -580,6 +580,8 @@ public sealed class IntradaySnapshotPublisher(
                 ReferencePrice = row.ReferencePrice,
                 RawPreviousClose = row.RawPreviousClose,
                 WeeklyChangePercent = row.WeeklyChangePercent,
+                MonthlyChangePercent = row.MonthlyChangePercent,
+                MonthlyFromListing = row.MonthlyFromListing == true,
                 YearToDateChangePercent = row.YearToDateChangePercent,
                 WeeklyFromListing = row.WeeklyFromListing == true,
                 YearToDateFromListing = row.YearToDateFromListing == true,
@@ -639,6 +641,8 @@ public sealed class IntradaySnapshotPublisher(
                     LastClose = item.LastClose,
                     LastCloseDate = DateOnly.ParseExact(item.LastCloseDate, "yyyy-MM-dd"),
                     WeeklyChangePercent = item.WeeklyChangePercent,
+                    MonthlyChangePercent = item.MonthlyChangePercent,
+                    MonthlyFromListing = item.MonthlyFromListing == true,
                     YearToDateChangePercent = item.YearToDateChangePercent,
                     WeeklyFromListing = item.WeeklyFromListing == true,
                     YearToDateFromListing = item.YearToDateFromListing == true,
@@ -1211,7 +1215,9 @@ public sealed class IntradaySnapshotPublisher(
                 quote.YearToDateFromListing ? true : null,
                 quote.AdjustmentFactor,
                 quote.RawPreviousClose,
-                quote.PriceSource.ToString()))
+                quote.PriceSource.ToString(),
+                quote.MonthlyChangePercent,
+                quote.MonthlyFromListing ? true : null))
             .ToArray();
 
         SnapshotTopicHeat? exportedTopicHeat = null;
@@ -1252,7 +1258,9 @@ public sealed class IntradaySnapshotPublisher(
                 quote.WeeklyFromListing ? true : null,
                 quote.YearToDateFromListing ? true : null,
                 quote.ResumeDate?.ToString("yyyy-MM-dd"),
-                quote.Reason))
+                quote.Reason,
+                quote.MonthlyChangePercent,
+                quote.MonthlyFromListing ? true : null))
             .ToArray();
 
         return new SnapshotDocument(
@@ -1298,7 +1306,9 @@ public sealed class IntradaySnapshotPublisher(
         [property: JsonPropertyName("weekly_from_listing")] bool? WeeklyFromListing = null,
         [property: JsonPropertyName("year_to_date_from_listing")] bool? YearToDateFromListing = null,
         [property: JsonPropertyName("resume_date")] string? ResumeDate = null,
-        [property: JsonPropertyName("reason")] string? Reason = null);
+        [property: JsonPropertyName("reason")] string? Reason = null,
+        [property: JsonPropertyName("monthly_change_percent")] decimal? MonthlyChangePercent = null,
+        [property: JsonPropertyName("monthly_from_listing")] bool? MonthlyFromListing = null);
 
     private sealed record TopicSnapshotDocument(
         int SchemaVersion,
@@ -1330,7 +1340,9 @@ public sealed class IntradaySnapshotPublisher(
         [property: JsonPropertyName("year_to_date_from_listing")] bool? YearToDateFromListing = null,
         [property: JsonPropertyName("adjustment_factor")] decimal? AdjustmentFactor = null,
         [property: JsonPropertyName("raw_previous_close")] decimal? RawPreviousClose = null,
-        [property: JsonPropertyName("price_source")] string? PriceSource = null);
+        [property: JsonPropertyName("price_source")] string? PriceSource = null,
+        [property: JsonPropertyName("monthly_change_percent")] decimal? MonthlyChangePercent = null,
+        [property: JsonPropertyName("monthly_from_listing")] bool? MonthlyFromListing = null);
 
     internal sealed record SnapshotTopicHeat(
         [property: JsonPropertyName("trade_date")] string TradeDate,

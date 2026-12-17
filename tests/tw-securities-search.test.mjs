@@ -147,12 +147,12 @@ test('TDR 的快照列轉成個股表格列：沒有營收與族群，成交值�
 
     const row = toCustomTdrRow({
         ticker: '9103', name: '美德醫療-DR', market: 'twse', tradingValue: 1722020,
-        close: 4.95, priceChange: 0.012, weeklyPriceChange: -0.03
+        close: 4.95, priceChange: 0.012, weeklyPriceChange: -0.03, monthlyPriceChange: 0.04, monthlyFromListing: true
     });
 
     assert.deepEqual({ ...row }, {
         ticker: '9103', name: '美德醫療-DR', market: 'twse', kind: 'tdr', value: 1722020,
-        close: 4.95, priceChange: 0.012, weeklyPriceChange: -0.03
+        close: 4.95, priceChange: 0.012, weeklyPriceChange: -0.03, monthlyPriceChange: 0.04, monthlyFromListing: true
     });
 });
 

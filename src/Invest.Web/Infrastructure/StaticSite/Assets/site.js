@@ -298,7 +298,7 @@ const VIEWER_TABLE_HEADER_HINTS = {
     volumeRatio: '顯示成交值是這檔股票平常的幾倍。',
     share: '顯示個股占市場成交值的比例。',
     shareChange: '顯示成交比相較前期的變化。',
-    price: '上層顯示日漲跌幅，下層顯示週漲跌幅。',
+    price: '顯示各期間的漲跌幅，可用表頭按鈕選擇排序期間。',
     close: '顯示收盤價或最新價格。',
     revenue: '上層顯示 YOY，下層顯示 MOM。',
     revenueHigh: '顯示營收創高月數。',
@@ -778,6 +778,8 @@ function normalizeSuspensions(payload) {
                 .map(segment => ({
                     from: String(segment?.from ?? ''),
                     weeklyPriceChange: suspensionRate(segment?.weekly),
+                    monthlyPriceChange: suspensionRate(segment?.monthly),
+                    monthlyFromListing: segment?.monthlyFromListing === true,
                     yearToDatePriceChange: suspensionRate(segment?.yearToDate),
                     weeklyFromListing: segment?.weeklyFromListing === true,
                     yearToDateFromListing: segment?.yearToDateFromListing === true
@@ -798,7 +800,7 @@ function normalizeSuspensions(payload) {
 }
 
 // 區間 + 所選日期 → 畫面用的條目（和盤中快照的條目同一個形狀）。
-// 週、年初至今取「最後一個不晚於所選日期」的那一段——數字是 C# 算好的，這裡只挑。
+// 週、月、年初至今取「最後一個不晚於所選日期」的那一段——數字是 C# 算好的，這裡只挑。
 function suspensionEntry(episode, date) {
     let segment = null;
 
@@ -818,6 +820,8 @@ function suspensionEntry(episode, date) {
         close: episode.close,
         closeDate: episode.closeDate,
         weeklyPriceChange: segment?.weeklyPriceChange ?? null,
+        monthlyPriceChange: segment?.monthlyPriceChange ?? null,
+        monthlyFromListing: segment?.monthlyFromListing === true,
         yearToDatePriceChange: segment?.yearToDatePriceChange ?? null,
         weeklyFromListing: segment?.weeklyFromListing === true,
         yearToDateFromListing: segment?.yearToDateFromListing === true,
@@ -884,7 +888,9 @@ function normalizeIntradaySuspended(list) {
             kind: normalizeSuspensionKind(item.kind),
             close,
             closeDate: String(item.last_close_date ?? ''),
-            weeklyPriceChange: missing(item.weekly_change_percent) ? null : Number(item.weekly_change_percent) / 100,
+            weeklyPriceChange: percentToRate(item.weekly_change_percent),
+            monthlyPriceChange: percentToRate(item.monthly_change_percent),
+            monthlyFromListing: item.monthly_from_listing === true,
             yearToDatePriceChange: missing(item.year_to_date_change_percent)
                 ? null
                 : Number(item.year_to_date_change_percent) / 100,
@@ -2259,6 +2265,19 @@ function toRevenueGrowthCell(ticker, fallback = null) {
 const LISTING_BASELINE_HINT = '今年才掛牌，沒有去年底的收盤；從官方掛牌參考價起算（掛牌以來）。';
 const LISTING_WEEK_BASELINE_HINT = '本週才掛牌，沒有上週的收盤；從官方掛牌參考價起算（掛牌以來）。';
 
+function appendMetricLines(target, lines) {
+    for (const line of lines) {
+        const span = document.createElement('span');
+        span.className = line.cls;
+        const label = document.createElement('span');
+        label.className = 'metric-label';
+        label.textContent = line.label;
+        if (line.hint) span.title = line.hint;
+        span.append(label, line.text);
+        target.append(span);
+    }
+}
+
 function toPriceChangeCell(daily, weekly, year, flags = {}) {
     const lines = [
         {
@@ -2273,6 +2292,15 @@ function toPriceChangeCell(daily, weekly, year, flags = {}) {
             cls: 'metric-line metric-secondary ' + toTrendClass(weekly)
         }
     ];
+
+    if (flags.monthly !== undefined) {
+        lines.push({
+            label: '月',
+            hint: flags.monthlyFromListing ? '本月掛牌，漲跌幅自官方掛牌參考價起算。' : undefined,
+            text: toSignedPercentText(flags.monthly),
+            cls: 'metric-line metric-secondary ' + toTrendClass(flags.monthly)
+        });
+    }
 
     if (year !== undefined) {
         lines.push({
@@ -2367,12 +2395,36 @@ const VOLUME_RATIO_HINT = '量比＝（本期成交值＋k）÷（本期之前20
 
 const STOCK_PRICE_SORT_PERIODS = [
     { key: 'day', label: '日', property: 'priceChange' },
-    { key: 'week', label: '週', property: 'weeklyPriceChange' }
+    { key: 'week', label: '週', property: 'weeklyPriceChange' },
+    { key: 'month', label: '月', property: 'monthlyPriceChange' }
 ];
 const ETF_PRICE_SORT_PERIODS = [
-    ...STOCK_PRICE_SORT_PERIODS,
+    ...STOCK_PRICE_SORT_PERIODS.slice(0, 2),
     { key: 'year', label: '年', property: 'yearToDatePriceChange' }
 ];
+
+function makePriceSortControls(periods, selected, onSelect) {
+    const controls = document.createElement('span');
+    controls.className = 'price-sort-periods';
+    controls.setAttribute('role', 'group');
+    controls.setAttribute('aria-label', '漲跌幅排序期間');
+
+    for (const period of periods) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'price-sort-period';
+        button.textContent = period.label;
+        button.setAttribute('aria-pressed', String(selected === period.key));
+        button.setAttribute('aria-label', `依${period.label}漲跌幅排序`);
+        button.addEventListener('click', event => {
+            event.stopPropagation();
+            onSelect(period.key);
+        });
+        controls.append(button);
+    }
+
+    return controls;
+}
 
 function priceSortPeriodsForView(view) {
     return view === 'etf' ? ETF_PRICE_SORT_PERIODS : STOCK_PRICE_SORT_PERIODS;
@@ -2388,6 +2440,15 @@ function availablePriceSortPeriods(rows) {
     return priceSortPeriodsForView(state.view).filter(period => rows.some(row => !missing(row?.[period.property])));
 }
 
+const STOCK_PRICE_CHANGE_HINT = '日為當日漲跌，週及月分別以上週及上月最後有效收盤為基準，已調整權息。可依所選期間排序。';
+
+function toStockPriceChangeCell(row) {
+    return toPriceChangeCell(row.priceChange, row.weeklyPriceChange, undefined, {
+        monthly: row.monthlyPriceChange ?? null,
+        monthlyFromListing: row.monthlyFromListing
+    });
+}
+
 const COLUMNS = [
     { key: 'rank', title: '排名', hint: '依目前排行模式排序後的名次。成交熱度看本期平均每日成交值，資金加速看量比。', ascending: true, value: row => row.rank, cell: row => ({ text: row.rank, cls: 'rank' }) },
     { key: 'change', title: '排名變化', hint: '前期排名 − 本期排名，▲ 代表名次上升。前期算不出名次時顯示 —。', value: row => row.rankChange, cell: row => ({ text: toRankChangeText(row.rankChange), cls: toTrendClass(row.rankChange) }) },
@@ -2398,7 +2459,7 @@ const COLUMNS = [
     { key: 'rate', title: '較前期增減', hint: '（本期平均 − 前期平均）÷ 前期平均。前期是緊鄰的同長度區間；前期為 0 時無法計算，顯示 — 並排在最後。', value: row => row.rate, cell: row => ({ text: toSignedPercentText(row.rate), cls: 'numeric ' + toTrendClass(row.rate) }) },
     { key: 'share', title: '市場成交比', hint: '個股期間成交值 ÷ 全市場期間成交值。分母固定是上市＋上櫃＋興櫃全體普通股（不含 ETF 與 TDR），不隨市場篩選改變，切換市場時比例才能互相比較。', value: row => row.share, cell: row => ({ text: toPercentText(row.share), cls: 'numeric' }) },
     { key: 'shareChange', title: '成交比變化', hint: '本期市場成交比 − 前期市場成交比，單位是百分點。', value: row => row.shareChange, cell: row => ({ text: toSignedPercentText(row.shareChange, 2), cls: 'numeric ' + toTrendClass(row.shareChange) }) },
-    { key: 'price', title: '漲跌幅', hint: '上層「日」是所選交易日相對前一個有效收盤價；下層「週」是相對本週開始前最後有效收盤價。可依欄名下方所選週期排序。', value: priceSortValue, cell: row => toPriceChangeCell(row.priceChange, row.weeklyPriceChange) },
+    { key: 'price', title: '漲跌幅', hint: STOCK_PRICE_CHANGE_HINT, value: priceSortValue, cell: toStockPriceChangeCell },
     { key: 'close', title: '收盤價', hint: '觀察日的收盤價；當日缺價時沿用此前最後有效價，日漲跌留空。興櫃顯示日均價。', value: row => row.close, cell: row => ({ text: toCloseText(row.close), cls: 'numeric' }) },
     { key: 'revenue', title: '營收增減', hint: REVENUE_CHANGE_HINT, value: row => revenueOf(row.ticker)?.yoy ?? null, cell: row => toRevenueGrowthCell(row.ticker) },
     { key: 'revenueHigh', title: '創高月數', hint: HIGH_MONTHS_HINT, value: row => revenueOf(row.ticker)?.highMonths ?? null, cell: row => toHighMonthsCell(row.ticker) }
@@ -2454,7 +2515,7 @@ const INTRADAY_COLUMNS = [
     { key: 'value', title: '成交值（億）', hint: '自開盤起累計的成交金額，用現價 × 累計成交量推算。證交所的盤中介面只給累計量，沒有累計金額。', value: row => row.value, cell: row => ({ text: toBillionText(row.value), cls: 'numeric' }) },
     { key: 'share', title: '市場成交比', hint: '個股今日累計成交額 ÷ 全市場今日累計成交額。分子與分母取自同一輪，時段進度會互相約掉，所以這個數字開盤沒多久就能看，也不受早盤量大的影響。', value: row => row.share, cell: row => ({ text: toPercentText(row.share), cls: 'numeric' }) },
     { key: 'shareChange', title: '成交比變化', hint: '今日盤中的市場成交比 − 過去觀察期間的市場成交比，單位是百分點。正值代表今天這一檔吸走的資金比過去那段期間更多。過去期間沒有這一檔就顯示 —。', value: row => row.shareChange, cell: row => ({ text: toSignedPercentText(row.shareChange, 2), cls: 'numeric ' + toTrendClass(row.shareChange) }) },
-    { key: 'price', title: '漲跌幅', hint: '上層「日」是現價相對昨日收盤價；下層「週」是現價相對本週開始前最後有效收盤價。可依欄名下方所選週期排序。', value: priceSortValue, cell: row => toPriceChangeCell(row.priceChange, row.weeklyPriceChange) },
+    { key: 'price', title: '漲跌幅', hint: STOCK_PRICE_CHANGE_HINT, value: priceSortValue, cell: toStockPriceChangeCell },
     { key: 'close', title: '現價', hint: '最新一筆成交價。尚未成交時顯示 —。興櫃沒有成交價序列，顯示的是目前累計的日均價。', value: row => row.close, cell: row => ({ text: toCloseText(row.close), cls: 'numeric' }) },
     { key: 'revenue', title: '營收增減', hint: REVENUE_CHANGE_HINT, value: row => revenueOf(row.ticker)?.yoy ?? null, cell: row => toRevenueGrowthCell(row.ticker) },
     { key: 'revenueHigh', title: '創高月數', hint: HIGH_MONTHS_HINT, value: row => revenueOf(row.ticker)?.highMonths ?? null, cell: row => toHighMonthsCell(row.ticker) },
@@ -2467,7 +2528,7 @@ const CUSTOM_COLUMNS = [
     { key: 'ticker', title: '代號', hint: '預設依股票代號遞增排列；右側「市／櫃／興」標記代表上市、上櫃或興櫃，「DR」代表 TDR（臺灣存託憑證），再右側的「停」代表停止交易（價格是停牌前最後收盤），「處／全」代表目前交易限制。', ascending: true, text: row => row.ticker, cell: toTickerCell },
     { key: 'name', title: '名稱', hint: '點擊名稱開啟這檔標的最近三個月還原權息日 K 彈窗。名稱底色表示日漲跌；代號右側的「停」是停止交易，「處」與「全」是目前的交易限制。', sortable: false, text: row => row.name, cell: row => ({ text: row.name, cls: 'stock-name ' + stockNameChangeClass(row.priceChange), kline: true }) },
     { key: 'close', title: '收盤價', hint: '所選交易日的收盤價。興櫃沒有收盤價，顯示的是當日日均價。', value: row => row.close, cell: row => ({ text: toCloseText(row.close), cls: 'numeric' }) },
-    { key: 'price', title: '漲跌幅', hint: '上層「日」是所選交易日相對前一個有效收盤價；下層「週」是相對本週開始前最後有效收盤價。可依欄名下方所選週期排序。', value: priceSortValue, cell: row => toPriceChangeCell(row.priceChange, row.weeklyPriceChange) },
+    { key: 'price', title: '漲跌幅', hint: STOCK_PRICE_CHANGE_HINT, value: priceSortValue, cell: toStockPriceChangeCell },
     { key: 'revenue', title: '營收增減', hint: REVENUE_CHANGE_HINT, value: row => revenueOf(row.ticker)?.yoy ?? null, cell: row => toRevenueGrowthCell(row.ticker) },
     { key: 'revenueHigh', title: '創高月數', hint: HIGH_MONTHS_HINT, value: row => revenueOf(row.ticker)?.highMonths ?? null, cell: row => toHighMonthsCell(row.ticker) },
     { key: 'value', title: '成交值（億）', hint: '所選單一交易日的一般交易成交值；零股、盤後定價與鉅額交易已逐檔扣除。', value: row => row.value, cell: row => ({ text: toBillionText(row.value), cls: 'numeric' }) }
@@ -25244,8 +25305,7 @@ function appendRankingCell(tr, row, column, options = {}) {
         return;
     }
 
-    // 日／週與 YOY／MOM 都共用上下兩行。兩個數字的漲跌顏色是各自的，
-    // 所以每一行自己一個 span，不能整格套同一個顏色。
+    // 每個期間的數值各自著色，期間標籤沿用中性色。
     if (lines) {
         const target = revenueDetails
             ? document.createElement('button')
@@ -25262,23 +25322,7 @@ function appendRankingCell(tr, row, column, options = {}) {
             target.addEventListener('click', () => toggleRevenueDetails(row.ticker, row.name, target));
         }
 
-        for (const line of lines) {
-            const span = document.createElement('span');
-            span.className = line.cls;
-
-            // 標籤自己一個 span：漲跌顏色只上在數字上，
-            // 整行都染紅的話標籤會跟數字搶注意力。
-            const label = document.createElement('span');
-            label.className = 'metric-label';
-            label.textContent = line.label;
-
-            if (line.hint) {
-                span.title = line.hint;
-            }
-
-            span.append(label, line.text);
-            target.append(span);
-        }
+        appendMetricLines(target, lines);
 
         if (revenueDetails) {
             td.append(target);
@@ -25565,30 +25609,13 @@ function renderTable() {
                 + (state.sortKey === column.key ? (state.sortDescending ? ' ▼' : ' ▲') : '');
             cell.append(title);
 
-            const controls = document.createElement('span');
-            controls.className = 'price-sort-periods';
-            controls.setAttribute('role', 'group');
-            controls.setAttribute('aria-label', '漲跌幅排序期間');
-
-            for (const period of pricePeriods) {
-                const button = document.createElement('button');
-                button.type = 'button';
-                button.className = 'price-sort-period';
-                button.textContent = period.label;
-                button.setAttribute('aria-pressed', String(state.priceSortPeriod === period.key));
-                button.setAttribute('aria-label', `依${period.label}漲跌幅排序`);
-                button.addEventListener('click', event => {
-                    event.stopPropagation();
-                    const alreadySortingByPrice = state.sortKey === 'price';
-                    state.priceSortPeriod = period.key;
-                    state.sortKey = 'price';
-                    if (!alreadySortingByPrice) state.sortDescending = true;
-                    saveTableSort();
-                });
-                controls.append(button);
-            }
-
-            cell.append(controls);
+            cell.append(makePriceSortControls(pricePeriods, state.priceSortPeriod, key => {
+                const alreadySortingByPrice = state.sortKey === 'price';
+                state.priceSortPeriod = key;
+                state.sortKey = 'price';
+                if (!alreadySortingByPrice) state.sortDescending = true;
+                saveTableSort();
+            }));
         } else {
             cell.textContent = rankingColumnTitle(column)
                 + (state.sortKey === column.key ? (state.sortDescending ? ' ▼' : ' ▲') : '');
@@ -28021,6 +28048,8 @@ function mapIntradayRows(raw, summary, includeEstimate = false) {
             : null,
         priceChange: percentToRate(row.change_percent),
         weeklyPriceChange: percentToRate(row.weekly_change_percent),
+        monthlyPriceChange: percentToRate(row.monthly_change_percent),
+        monthlyFromListing: row.monthly_from_listing === true,
         yearToDatePriceChange: percentToRate(row.year_to_date_change_percent),
         weeklyFromListing: row.weekly_from_listing === true,
         yearToDateFromListing: row.year_to_date_from_listing === true,
@@ -28465,6 +28494,9 @@ async function buildLocalCustomIntradayPreview() {
             price: close,
             turnover: row.value,
             change_percent: missing(row.priceChange) ? null : change * 100,
+            weekly_change_percent: missing(row.weeklyPriceChange) ? null : row.weeklyPriceChange * 100,
+            monthly_change_percent: missing(row.monthlyPriceChange) ? null : row.monthlyPriceChange * 100,
+            monthly_from_listing: row.monthlyFromListing === true,
             open_price: open,
             high_price: close === null ? null : Math.max(open, close) * 1.003,
             low_price: close === null ? null : Math.min(open, close) * 0.997
@@ -28743,6 +28775,8 @@ function normalizeEtfDailyRows(entries, fallbackDate) {
                 close: assetNumber(entry?.close),
                 priceChange: assetNumber(entry?.dailyPriceChange),
                 weeklyPriceChange: assetNumber(entry?.weeklyPriceChange),
+                monthlyPriceChange: assetNumber(entry?.monthlyPriceChange),
+                monthlyFromListing: entry?.monthlyFromListing === true,
                 yearToDatePriceChange: assetNumber(entry?.yearToDatePriceChange),
                 weeklyBaselineClose: assetNumber(entry?.weeklyBaselineClose),
                 yearToDateBaselineClose: assetNumber(entry?.yearToDateBaselineClose),
@@ -28857,6 +28891,8 @@ const toCustomSuspendedRow = entry => ({
     close: entry.close,
     priceChange: null,
     weeklyPriceChange: entry.weeklyPriceChange,
+    monthlyPriceChange: entry.monthlyPriceChange,
+    monthlyFromListing: entry.monthlyFromListing,
     suspension: entry
 });
 
@@ -28879,7 +28915,9 @@ const toCustomTdrRow = row => ({
     value: row.tradingValue ?? 0,
     close: row.close,
     priceChange: row.priceChange,
-    weeklyPriceChange: row.weeklyPriceChange
+    weeklyPriceChange: row.weeklyPriceChange,
+    monthlyPriceChange: row.monthlyPriceChange,
+    monthlyFromListing: row.monthlyFromListing
 });
 
 // 摘要列用的分類家數：上市／上櫃／興櫃／TDR。
@@ -29292,6 +29330,7 @@ const TOPIC_MEMBER_FILTERS = [
 // 它們是「現在正在找什麼」，不是偏好設定，下次開啟時應該是乾淨的整棵樹。
 let topicMemberFilter = 'all';
 let topicMemberSortKey = 'marketShare';
+let topicMemberPriceSortPeriod = 'day';
 let topicMemberSortDescending = true;
 // 熱度排行直接在目前表格內展開成員，不切換到族群列表分頁。
 let topicHeatExpandedId = null;
@@ -30341,7 +30380,7 @@ function makeTopicHeatBubble(rows, period) {
         closeRevenueDetails(false);
         const newlySelected=row.topicId!==selectedId;
         selectedId=newlySelected?row.topicId:null;
-        if(newlySelected){topicMemberFilter='all';topicMemberSortKey='marketShare';topicMemberSortDescending=true;}
+        if(newlySelected){topicMemberFilter='all';topicMemberSortKey='marketShare';topicMemberPriceSortPeriod='day';topicMemberSortDescending=true;}
         applySelection();renderMembers();revealSelectedTopic();
     }
     function draw() {
@@ -30428,7 +30467,13 @@ function makeTopicMemberSection(row, onFilterChanged = null, onSortChanged = nul
     const direct = new Set(topicById.get(row.topicId)?.directTickers ?? []);
     const filter = TOPIC_MEMBER_FILTERS.find(item => item.key === topicMemberFilter)
         ?? TOPIC_MEMBER_FILTERS[0];
-    const members = row.members.filter(member => filter.match(member, direct));
+    const matchingRaw = state.topicPeriod === INTRADAY_TOPIC_PERIOD
+        && Number.isInteger(intradayActualRunId) && intradayActualRunId === intradayTopicRunId
+        && intradaySummary?.trade_date === intradayTopicPeriod?.tradeDate
+        ? new Map(intradayRaw.map(quote => [quote.symbol, quote]))
+        : null;
+    const members = row.members.filter(member => filter.match(member, direct))
+        .map(member => ({ ...member, priceRow: topicMemberPriceRow(member, matchingRaw?.get(member.ticker)) }));
 
     fragment.append(
         makeTopicMemberFilters(row, direct, onFilterChanged),
@@ -30470,8 +30515,9 @@ function makeTopicMemberFilters(row, direct, onFilterChanged = null) {
 function makeTopicMemberTitle(row, members, filter) {
     const title = document.createElement('p');
     title.className = 'topic-member-title';
+    const period = STOCK_PRICE_SORT_PERIODS.find(item => item.key === topicMemberPriceSortPeriod);
     const sortText = topicMemberSortKey === 'priceChange'
-        ? `依漲跌幅由${topicMemberSortDescending ? '高到低' : '低到高'}`
+        ? `依${period.label}漲跌幅由${topicMemberSortDescending ? '高到低' : '低到高'}`
         : `依市場成交比由${topicMemberSortDescending ? '大到小' : '小到大'}`;
     title.textContent = filter.key === 'all'
         ? `全部 ${members.length} 檔，${sortText}。`
@@ -30500,9 +30546,24 @@ function topicMemberRevenue(member) {
     };
 }
 
+function topicMemberPriceRow(member, sameRunQuote) {
+    const isDailyPeriod = state.topicPeriod === 1 || state.topicPeriod === INTRADAY_TOPIC_PERIOD;
+    return {
+        priceChange: Object.hasOwn(member, 'dailyPriceChangeRate')
+            ? member.dailyPriceChangeRate
+            : isDailyPeriod ? member.priceChangeRate : null,
+        weeklyPriceChange: member.weeklyPriceChangeRate ?? percentToRate(sameRunQuote?.weekly_change_percent),
+        monthlyPriceChange: member.monthlyPriceChangeRate ?? percentToRate(sameRunQuote?.monthly_change_percent),
+        monthlyFromListing: member.monthlyPriceChangeRate == null
+            ? sameRunQuote?.monthly_from_listing === true
+            : member.monthlyFromListing === true
+    };
+}
+
 function topicMemberSortValue(member) {
     if (topicMemberSortKey === 'priceChange') {
-        return member.priceChangeRate;
+        const period = STOCK_PRICE_SORT_PERIODS.find(item => item.key === topicMemberPriceSortPeriod);
+        return member.priceRow[period.property];
     }
 
     return member.marketShare;
@@ -30539,15 +30600,16 @@ function makeTopicMemberTable(members, onSortChanged = null) {
         ['ticker', '代號', '股票代號與市場標記。'],
         ['name', '名稱', '點擊名稱開啟這檔標的的 K 線。'],
         ['share', '市場成交比', '顯示個股在族群裡的成交比。'],
-        ['price', '漲跌幅', '顯示個股日漲跌幅；點擊可排序。'],
+        ['price', '漲跌幅', STOCK_PRICE_CHANGE_HINT],
         ['revenue', '營收增減', '上層顯示 YOY，下層顯示 MOM。'],
         ['revenueHigh', '創高月數', HIGH_MONTHS_HINT],
         ['rank', '全市場名次', '顯示個股在全市場成交值排行的名次。']
     ];
 
+    const rerender = onSortChanged ?? renderTopicPanel;
     for (const [key, text, fallback] of headings) {
         const cell = document.createElement('th');
-        cell.dataset.hint = tableHeaderHint(key, fallback);
+        cell.dataset.hint = key === 'price' ? fallback : tableHeaderHint(key, fallback);
 
         const sort = key === 'share'
             ? {
@@ -30557,7 +30619,7 @@ function makeTopicMemberTable(members, onSortChanged = null) {
             : key === 'price'
                 ? {
                     key: 'priceChange',
-                    hint: '點擊依日漲跌幅排序；再次點擊切換由高到低／由低到高。'
+                    hint: '點擊切換目前所選漲跌幅期間的排序方向。'
                 }
                 : null;
 
@@ -30581,13 +30643,21 @@ function makeTopicMemberTable(members, onSortChanged = null) {
                 topicMemberSortDescending = true;
             }
 
-            if (onSortChanged === null) {
-                renderTopicPanel();
-            } else {
-                onSortChanged();
-            }
+            rerender();
         });
         cell.append(button);
+
+        if (key === 'price') {
+            cell.classList.add('price-sort-header');
+            cell.append(makePriceSortControls(STOCK_PRICE_SORT_PERIODS,
+                topicMemberSortKey === sort.key ? topicMemberPriceSortPeriod : null, period => {
+                    if (topicMemberSortKey !== sort.key) topicMemberSortDescending = true;
+                    topicMemberSortKey = sort.key;
+                    topicMemberPriceSortPeriod = period;
+                    rerender();
+                }));
+        }
+
         headRow.append(cell);
     }
 
@@ -30614,7 +30684,7 @@ function makeTopicMemberTable(members, onSortChanged = null) {
         appendTickerBadges(ticker, memberSuspended === null ? [] : [memberSuspended]);
 
         const name = document.createElement('td');
-        name.className = 'stock-name ' + stockNameChangeClass(member.priceChangeRate);
+        name.className = 'stock-name ' + stockNameChangeClass(member.priceRow.priceChange);
         const memberName = member.name || topicData?.stockNames?.[member.ticker] || '—';
         nameByTicker.set(member.ticker, memberName);
         name.append(makeKLineButton(member.ticker, memberName));
@@ -30624,8 +30694,9 @@ function makeTopicMemberTable(members, onSortChanged = null) {
         share.textContent = toPercentText(member.marketShare);
 
         const change = document.createElement('td');
-        change.className = 'numeric ' + toTrendClass(member.priceChangeRate);
-        change.textContent = toSignedPercentText(member.priceChangeRate);
+        const priceCell = toStockPriceChangeCell(member.priceRow);
+        change.className = priceCell.cls;
+        appendMetricLines(change, priceCell.lines);
 
         const revenueCell = document.createElement('td');
         const revenue = topicMemberRevenue(member);

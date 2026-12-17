@@ -58,6 +58,7 @@ public sealed class IntradayAdjustmentTests
         var history = new[]
         {
             Snapshot(LastYearEnd, Quote(Market.Tpex, "2947", 40m)),
+            Snapshot(new DateOnly(2026, 9, 30), Quote(Market.Tpex, "2947", 59m)),
             Snapshot(Friday, Quote(Market.Tpex, "2947", 60.80m)),
             Snapshot(Monday, Quote(Market.Tpex, "2947", 61.50m)),
             Snapshot(Tuesday, Quote(Market.Tpex, "2947", 62.60m))
@@ -90,6 +91,9 @@ public sealed class IntradayAdjustmentTests
 
         // 週：60.80 × (61.60 ÷ 62.60) = 59.83；(60.50 − 59.83) ÷ 59.83 = +1.12%，和盤後檔一致。
         Assert.Equal(1.12m, quote.WeeklyChangePercent);
+        var adjustedMonthBaseline = 59m * 61.60m / 62.60m;
+        Assert.Equal(decimal.Round((60.50m - adjustedMonthBaseline) / adjustedMonthBaseline * 100m, 2),
+            quote.MonthlyChangePercent);
         Assert.Equal(61.60m / 62.60m, quote.AdjustmentFactor);
 
         // 年：去年最後一個收盤 40 × 同一個倍數。
