@@ -23147,8 +23147,8 @@ function klineMarketKey(market) {
     return '';
 }
 
-// 成本線只開放最高權限，並只讀目前資產頁已載入的持倉，不另發 Supabase 請求，也不寫回資料庫。
-// 同一使用者同一市場若有多個帳戶，先合併總成本與總股數，再得到加權平均成本。
+// 成本線及持倉損益率只開放最高權限，沿用已載入持倉和資產頁逐帳戶取得的最新報價。
+// 多個帳戶分別依資產頁口徑計算未實現損益後，再合併成本、股數和損益。
 function klineHoldingCost(ticker, market) {
     if (SITE_ACCESS !== 'admin' || !klineReferenceLines.cost) {
         return null;
@@ -23164,14 +23164,13 @@ function klineHoldingCost(ticker, market) {
     const holdings = assetAccountsOf(owner.id)
         .filter(account => requestedMarket === '' || account.market === requestedMarket)
         .flatMap(account => assetHoldingsOf(account.id)
-            .map(holding => ({ holding, market: account.market })));
+            .map(holding => ({ holding, account })));
     const normalizedTicker = String(ticker ?? '').trim().toUpperCase();
     let quantity = 0;
     let totalCost = 0;
+    let unrealized = 0;
 
-    for (const item of holdings) {
-        const holding = item.holding;
-
+    for (const { holding, account } of holdings) {
         if (assetHoldingTicker(holding) !== normalizedTicker) {
             continue;
         }
@@ -23186,6 +23185,10 @@ function klineHoldingCost(ticker, market) {
 
         quantity += holdingQuantity;
         totalCost += holdingCost;
+        const holdingUnrealized = assetHoldingForAccount(account, holding).unrealized;
+        unrealized = unrealized === null || holdingUnrealized === null
+            ? null
+            : unrealized + holdingUnrealized;
     }
 
     if (quantity <= 0 || !Number.isFinite(totalCost)) {
@@ -23193,12 +23196,13 @@ function klineHoldingCost(ticker, market) {
     }
 
     const resolvedMarket = requestedMarket
-        || (holdings.find(item => assetHoldingTicker(item.holding) === normalizedTicker)?.market ?? '');
+        || (holdings.find(item => assetHoldingTicker(item.holding) === normalizedTicker)?.account.market ?? '');
 
     return {
         averageCost: totalCost / quantity,
         quantity,
         totalCost,
+        unrealized,
         market: resolvedMarket
     };
 }
@@ -23869,9 +23873,21 @@ function renderKLineLegend(bars, holdingCost = null, period = 'day') {
     if (holdingCost !== null) {
         const cost = document.createElement('span');
         const visible = holdingCost.averageCost >= min && holdingCost.averageCost <= max;
+        const percent = assetUnrealizedPercent(holdingCost.unrealized, holdingCost.totalCost);
         cost.className = 'daily-kline-holding-cost-legend';
-        cost.textContent = `持倉成本均價 ${klineHoldingCostPriceText(holdingCost.averageCost, holdingCost.market)}`
-            + (visible ? '' : '（圖外）');
+        cost.textContent = `持倉成本均價 ${klineHoldingCostPriceText(holdingCost.averageCost, holdingCost.market)}`;
+
+        if (percent !== null) {
+            const profit = document.createElement('span');
+            profit.className = assetSignClass(holdingCost.unrealized);
+            profit.textContent = `(${assetTrendPercentText(percent)})`;
+            cost.append(' ', profit);
+        }
+
+        if (!visible) {
+            cost.append('（圖外）');
+        }
+
         legend.append(cost);
     }
 

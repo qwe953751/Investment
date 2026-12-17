@@ -5390,7 +5390,7 @@ body.revenue-kline-preview-active .kline-popover {
     font-size: 11px;
 }
 
-.daily-kline-legend span::before {
+.daily-kline-legend > span::before {
     display: inline-block;
     width: 14px;
     margin-right: 4px;
@@ -5785,6 +5785,7 @@ body.revenue-kline-preview-active .kline-popover {
 
 .daily-kline-holding-cost-legend {
     color: #0e7490;
+    white-space: nowrap;
 }
 
 .daily-kline-divider {
