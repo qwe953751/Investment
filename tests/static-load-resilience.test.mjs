@@ -490,6 +490,7 @@ function topicsHarness() {
         },
         el: () => panel,
         makeTopicNotice: message => ({ message }),
+        state: { view: 'topics' },
         prepareTopics() {},
         renderSnapshotNote() {},
         renderTopicTabs() {},
@@ -502,7 +503,7 @@ function topicsHarness() {
     vm.runInContext([
         'let topicData = null;',
         'let topicLoadError = "";',
-        'let topicLoading = false;',
+        'let topicDataLoading = null;',
         commonLoadSource('loadTopics')
     ].join('\n'), context);
 

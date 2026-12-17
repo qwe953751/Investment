@@ -168,6 +168,49 @@ public sealed class IntradayAdjustment
         return result;
     }
 
+    /// <summary>新版收集器接到舊版凍結快照時，只補缺少的月漲跌，保留原報價與其他漲跌。</summary>
+    public IntradaySnapshot FillFrozenMonthlyPerformance(IntradaySnapshot snapshot)
+    {
+        var tradeDate = snapshot.TradeDate;
+        if (!IsPreparedFor(tradeDate))
+        {
+            return snapshot;
+        }
+
+        return snapshot with
+        {
+            Quotes = snapshot.Quotes.Select(quote =>
+            {
+                if (quote.Kind == StockKind.Etf || quote.MonthlyChangePercent is not null)
+                {
+                    return quote;
+                }
+
+                var performance = Enrich(tradeDate, quote);
+                return quote with
+                {
+                    MonthlyChangePercent = performance.MonthlyChangePercent,
+                    MonthlyFromListing = performance.MonthlyFromListing
+                };
+            }).ToArray(),
+            Suspended = snapshot.Suspended?.Select(item =>
+            {
+                if (item.Kind == StockKind.Etf || item.MonthlyChangePercent is not null
+                    || !_baselines.TryGetValue(item.Ticker, out var history))
+                {
+                    return item;
+                }
+
+                var performance = CalculateSuspendedPerformance(history, tradeDate, item.Ticker);
+                return item with
+                {
+                    MonthlyChangePercent = ToPercent(performance.MonthlyChangeRate),
+                    MonthlyFromListing = performance.MonthlyFromListing
+                };
+            }).ToArray()
+        };
+    }
+
     /// <summary>缺席代號多到這個數量就不像停牌（多半是 MIS 本身異常），整輪不判斷。</summary>
     public const int MaxAbsentCandidates = 80;
 
@@ -251,12 +294,7 @@ public sealed class IntradayAdjustment
                 continue;
             }
 
-            var performance = PricePerformanceCalculator.Calculate(
-                history,
-                _eventsByTicker.GetValueOrDefault(ticker, []),
-                tradeDate,
-                _table.Listings.GetValueOrDefault(ticker),
-                carryForward: true);
+            var performance = CalculateSuspendedPerformance(history, tradeDate, ticker);
 
             if (performance.Close is not { } close || performance.CloseDate is not { } closeDate)
             {
@@ -284,6 +322,15 @@ public sealed class IntradayAdjustment
 
         return result;
     }
+
+    private PricePerformance CalculateSuspendedPerformance(
+        DailyStockTrading[] history, DateOnly tradeDate, string ticker)
+        => PricePerformanceCalculator.Calculate(
+            history,
+            _eventsByTicker.GetValueOrDefault(ticker, []),
+            tradeDate,
+            _table.Listings.GetValueOrDefault(ticker),
+            carryForward: true);
 
     private IntradayQuote Enrich(DateOnly tradeDate, IntradayQuote quote)
     {

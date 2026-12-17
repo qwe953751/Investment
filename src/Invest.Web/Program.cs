@@ -1294,7 +1294,7 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
                 {
                     // 尾段（13:35～15:05）：只有興櫃還在交易。上市櫃、ETF、TDR 凍結成 CDN 上最後一輪的樣子——
                     // 收盤後再問 MIS 只會得到掛單中價，不是成交價。凍結的報價連同已算好的基準價與
-                    // 週、年漲跌一起沿用，不重算；每一輪只更新下面的興櫃。
+                    // 週、月、年漲跌一起沿用；只有舊版沒帶月漲跌時補算這個欄位。
                     frozenSnapshot ??= await snapshotPublisher.TryLoadLatestSnapshotAsync(today, cts.Token);
 
                     if (frozenSnapshot is null)
@@ -1622,6 +1622,11 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
                                 }
 
                                 adjustment.Prepare(snapshot.TradeDate, twseReferenceRows, snapshot.Quotes);
+                                if (tail && frozenSnapshot is not null)
+                                {
+                                    frozenSnapshot = adjustment.FillFrozenMonthlyPerformance(frozenSnapshot);
+                                }
+
                                 adjustmentRetryAt = capturedAt + TimeSpan.FromMinutes(10);
 
                                 var report = adjustment.Report;
@@ -1640,10 +1645,11 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
                             snapshot = tail
                                 ? snapshot with
                                 {
-                                    // 尾段只補興櫃：凍結的上市櫃報價已經帶著當時算好的基準價與週、年漲跌，不重算。
+                                    // 興櫃用本輪報價；其餘沿用收盤時的報價與已算好的漲跌。
+                                    Suspended = frozenSnapshot!.Suspended,
                                     Quotes =
                                     [
-                                        .. snapshot.Quotes.Where(quote => quote.Market != Market.Emerging),
+                                        .. frozenSnapshot.Quotes,
                                         .. adjustment.Apply(
                                             snapshot.TradeDate,
                                             [.. snapshot.Quotes.Where(quote => quote.Market == Market.Emerging)])

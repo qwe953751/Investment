@@ -27528,9 +27528,9 @@ function wireRefreshButton() {
                     renderTopicPanel();
                 }
 
-                showStatusPopup(revenueLoaded && intradayTopicPeriod
+                showStatusPopup(intradayTopicLoadError || (revenueLoaded && intradayTopicPeriod
                     ? `已更新（資料時間 ${toTaipeiText(intradayTopicPeriod.capturedAt)}）`
-                    : revenueLoaded ? '還沒有盤中族群熱度' : '族群已更新；營收暫時讀取失敗，保留上一份資料');
+                    : revenueLoaded ? '還沒有盤中族群熱度' : '族群已更新；營收暫時讀取失敗，保留上一份資料'));
                 button.disabled = false;
                 return;
             }
@@ -27645,12 +27645,8 @@ function renderReceivedIntradaySnapshot() {
     }
 
     if (isIntradayTopicDataView()) {
-        void loadIntradayTopicHeat().then(() => {
-            if (isIntradayTopicDataView()) {
-                renderSnapshotNote();
-                renderTopicPanel();
-            }
-        });
+        renderSnapshotNote();
+        if (updateIntradayTopicMemberQuotes()) renderTopicPanel();
     }
 }
 
@@ -27879,7 +27875,8 @@ async function ensureIntradaySnapshot(silent = false, force = false, loadSupport
     if (intradaySnapshotLoading && force && !intradaySnapshotLoadingForced) intradaySnapshotForcePending = true;
     if (!intradaySnapshotLoading) {
         intradaySnapshotLoadingForced = force;
-        const allowDatabaseFallback = (context?.selection?.view ?? state.view) !== 'intraday';
+        const allowDatabaseFallback = context?.allowDatabaseFallback !== false
+            && (context?.selection?.view ?? state.view) !== 'intraday';
         const pending = (async () => {
             let loaded = await ensureIntradaySnapshotResult(true, force, allowDatabaseFallback);
             if (intradaySnapshotForcePending) {
@@ -29544,46 +29541,45 @@ async function ensureAttributions() {
     return attributionsPromise;
 }
 
-let topicLoading = false;
+let topicDataLoading = null;
 
 async function loadTopics(force = false) {
     const panel = el('topic-panel');
 
-    // 第一次進族群頁時，盤中熱度與 topics.json 同時下載，不必等大檔讀完才開始。
-    let intradayHeat = null;
-
-    if (topicData === null && !topicLoading && (topicLoadError === '' || force)) {
-        topicLoading = true;
+    if (topicData === null && topicDataLoading === null && (topicLoadError === '' || force)) {
         topicLoadError = '';
         panel.replaceChildren(makeTopicNotice('族群資料載入中…', false));
-
-        if (isIntradayTopicDataView()) {
-            intradayHeat = loadIntradayTopicHeat();
-        }
-
-        try {
-            topicData = await fetchJsonWithRetry(
-                `data/topics.json?v=${version}`,
-                {},
-                { timeoutMs: 30_000, retryDelays: [1_000] });
-        } catch (error) {
-            topicLoadError = staticJsonLoadErrorMessage('data/topics.json', error);
-        } finally {
-            topicLoading = false;
-        }
-
-        prepareTopics();
-        renderSnapshotNote();
+        topicDataLoading = (async () => {
+            try {
+                topicData = await fetchJsonWithRetry(
+                    `data/topics.json?v=${version}`,
+                    {},
+                    { timeoutMs: 30_000, retryDelays: [1_000] });
+                prepareTopics();
+            } catch (error) {
+                topicData = null;
+                topicLoadError = staticJsonLoadErrorMessage('data/topics.json', error);
+            } finally {
+                topicDataLoading = null;
+            }
+        })();
     }
 
+    // 已有完整榜時先畫，冷開則讓分類檔與族群快照並行。
+    const intradayHeat = isIntradayTopicDataView() ? loadIntradayTopicHeat() : null;
+    await topicDataLoading;
+    if (state.view !== 'topics') return;
     renderTopicTabs();
-
-    if (isIntradayTopicDataView()) {
-        await (intradayHeat ?? loadIntradayTopicHeat());
-    }
-
     renderSnapshotNote();
     renderTopicPanel();
+
+    if (intradayHeat !== null) {
+        await intradayHeat;
+        if (isIntradayTopicDataView()) {
+            renderSnapshotNote();
+            renderTopicPanel();
+        }
+    }
 }
 
 function prepareTopics() {
@@ -29686,132 +29682,157 @@ function topicPeriod() {
     return comparisonPeriod;
 }
 
-async function loadIntradayTopicHeat() {
-    lastIntradayTopicLoadedAt = Date.now();
+let intradayTopicLoading = null;
+let intradayTopicQuotesLoading = null;
+let intradayTopicMemberQuotes = null;
 
-    if (!hasIntradaySnapshotSource()) {
-        intradayTopicPeriod = null;
-        intradayTopicRunId = null;
-        intradayTopicLoadError = '盤中族群熱度需要盤中資料來源，這份舊快照沒有提供。';
-        return;
-    }
-
-    try {
-        let latest;
-
-        if (usingIntradayCdn() && intradayCdn !== null) {
-            // raw 與 topic 是兩個獨立的小指標，同時讀，不必等 raw 讀完才開始讀 topic。
-            // raw 先更新時，topic-latest 可能暫時落後；先保留舊的完整族群資料，等 topic consumer 完成後再換檔。
-            const topicRequest = fetchIntradayTopicCdnSnapshot().catch(error => {
-                // topic CDN 尚未產生、正在傳播或暫時失敗，不影響 raw CDN；下面仍可
-                // 用 Supabase view 救回上一份已完成熱度。
-                console.warn('盤中族群 CDN 讀取失敗，改用資料庫 fallback：', error);
-                return undefined;
-            });
-
-            if (!await ensureIntradaySnapshot(true)) {
-                throw new Error('讀不到盤中快照。');
-            }
-
-            latest = await topicRequest;
-        }
-
-        if (!latest && supabase !== null) {
-            // 先讀新版 view；migration 尚未套用或 view 暫時仍是舊版時，直接讀同一張
-            // 有 anon RLS 的衍生表，取「最近一份已完成」而不是被舊 view 的 latest raw
-            // 條件藏掉。這是相容救命路徑，不取代 057 的正式 view 契約。
-            const base = `${supabase.url}/rest/v1/${INTRADAY_TOPIC_HEAT_VIEW}`;
-            const headers = { apikey: supabase.anonKey };
-            let response = await fetch(
-                `${base}?select=run_id,trade_date,captured_at,mapping_version,mapping_label,has_sufficient_data,message,rows&limit=1`,
-                { headers, cache: 'no-store' });
-
-            if (response.ok) {
-                [latest] = await response.json();
-            }
-
-            if (!latest) {
-                const tableBase = `${supabase.url}/rest/v1/intraday_topic_heat`;
-                const tableResponse = await fetch(
-                    `${tableBase}?select=run_id,trade_date,captured_at,mapping_version,mapping_label,has_sufficient_data,message,rows`
-                        + '&order=trade_date.desc,captured_at.desc,run_id.desc&limit=1',
-                    { headers, cache: 'no-store' });
-
-                if (tableResponse.ok) {
-                    [latest] = await tableResponse.json();
-                    console.warn('盤中族群 view 沒有可用結果，改讀最近一份已完成的族群資料表列。');
-                } else if (!response.ok) {
-                    throw new Error(`族群 view/table 讀取失敗：${response.status}/${tableResponse.status}`);
-                }
-            }
-
-            if (!latest && response.ok) {
-                console.warn('盤中族群 view 回傳空結果，且資料表沒有可用結果。');
-            }
-        }
-
-        if (!latest) {
-            intradayTopicLoadError = intradayTopicPeriod === null
-                ? '目前還沒有已完成的盤中族群熱度。'
-                : '目前沒有新的族群熱度，保留上一輪完整資料。';
-            return;
-        }
-
-        applyIntradayTopicHeat(latest);
-    } catch {
-        intradayTopicLoadError = intradayTopicPeriod === null
-            ? '讀不到盤中族群熱度，請確認收集器與資料表 migration。'
-            : '本次盤中族群熱度更新失敗，暫時保留上一輪與資料時間。';
-    }
-}
-
-function applyIntradayTopicHeat(latest, broadcast = true) {
-    const rows = Array.isArray(latest?.rows)
-        ? latest.rows
-        : typeof latest?.rows === 'string'
-            ? JSON.parse(latest.rows)
-            : null;
-
-    if (!Array.isArray(rows)) {
-        throw new TypeError('盤中族群熱度 rows 不是陣列。');
-    }
-
-    const nextRunId = Number.isInteger(latest?.runId)
-        ? latest.runId
-        : Number.isInteger(latest?.run_id)
-            ? latest.run_id
-            : null;
-    if (nextRunId !== null
-        && Number.isInteger(intradayTopicRunId)
-        && nextRunId < intradayTopicRunId) {
-        // CDN／DB 回應完成順序不代表新舊；舊輪次不能覆蓋已顯示的新輪次。
-        intradayTopicLoadError = '族群熱度回應較舊，保留目前資料。';
+function updateIntradayTopicMemberQuotes() {
+    if (intradayTopicPeriod === null
+        || !Number.isInteger(intradayActualRunId)
+        || intradayActualRunId !== intradayTopicPeriod.runId
+        || intradaySummary?.trade_date !== intradayTopicPeriod.tradeDate
+        || !Array.isArray(intradayRaw)
+        || intradayTopicMemberQuotes !== null) {
         return false;
     }
 
-    intradayTopicRunId = nextRunId ?? intradayTopicRunId;
-    const capturedAt = String(latest.captured_at ?? '');
+    intradayTopicMemberQuotes = new Map(intradayRaw.map(quote => [quote.symbol, quote]));
+    return true;
+}
 
+function refreshIntradayTopicMemberQuotes() {
+    if (intradayCdn === null || intradayTopicQuotesLoading !== null) return;
+    // 只有帶輪次的盤中行情能補族群明細。資料庫的全市場備援沒有這個識別。
+    intradayTopicQuotesLoading = ensureIntradaySnapshot(true, false, false, { allowDatabaseFallback: false })
+        .then(() => {
+            const memberQuotesChanged = updateIntradayTopicMemberQuotes();
+            if (isIntradayTopicDataView()) {
+                renderSnapshotNote();
+                if (memberQuotesChanged) renderTopicPanel();
+            }
+        })
+        .catch(error => console.warn('盤中族群個股行情暫時讀不到：', error))
+        .finally(() => { intradayTopicQuotesLoading = null; });
+}
+
+async function loadIntradayTopicHeat() {
+    if (intradayTopicLoading !== null) return intradayTopicLoading;
+    lastIntradayTopicLoadedAt = Date.now();
+    refreshIntradayTopicMemberQuotes();
+
+    intradayTopicLoading = (async () => {
+        try {
+            let latest;
+            if (intradayCdn !== null) {
+                try {
+                    latest = normalizeCompleteIntradayTopic(await fetchIntradayTopicCdnSnapshot());
+                    if (!latest) throw new TypeError('盤中族群快照不完整。');
+                } catch (error) {
+                    console.warn('盤中族群 CDN 讀取失敗，改用資料庫 fallback：', error);
+                }
+            }
+
+            if (!latest && supabase !== null) {
+                const deadline = performance.now() + 5_000;
+                const select = '?select=run_id,trade_date,captured_at,mapping_version,mapping_label,has_sufficient_data,message,rows&limit=1';
+                const endpoints = [
+                    `${supabase.url}/rest/v1/${INTRADAY_TOPIC_HEAT_VIEW}${select}`,
+                    `${supabase.url}/rest/v1/intraday_topic_heat${select}`
+                        + '&has_sufficient_data=eq.true&order=trade_date.desc,captured_at.desc,run_id.desc'
+                ];
+                for (const url of endpoints) {
+                    const remaining = Math.floor(deadline - performance.now());
+                    if (remaining <= 0) break;
+                    try {
+                        const result = await fetchJsonAttempt(
+                            url, { headers: { apikey: supabase.anonKey }, cache: 'no-store' }, remaining);
+                        latest = normalizeCompleteIntradayTopic(result?.[0]);
+                        if (latest) break;
+                    } catch (error) {
+                        console.warn('盤中族群資料庫備援讀取失敗：', error);
+                    }
+                }
+            }
+
+            if (latest) {
+                // 先取得分類，才能將快照的成員對齊目前已發布的名冊。
+                await topicDataLoading;
+                if (topicData !== null) applyIntradayTopicHeat(latest);
+                return;
+            }
+
+            intradayTopicLoadError = intradayTopicPeriod === null
+                ? '暫時讀不到完整的盤中族群熱度。'
+                : '本次盤中族群熱度更新未完成，保留上一輪資料時間。';
+        } catch (error) {
+            console.warn('盤中族群熱度更新失敗：', error);
+            intradayTopicLoadError = intradayTopicPeriod === null
+                ? '暫時讀不到完整的盤中族群熱度。'
+                : '本次盤中族群熱度更新未完成，保留上一輪資料時間。';
+        }
+    })().finally(() => { intradayTopicLoading = null; });
+    return intradayTopicLoading;
+}
+
+function normalizeCompleteIntradayTopic(latest) {
+    if (!Number.isInteger(latest?.run_id) || latest.run_id <= 0
+        || typeof latest.trade_date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(latest.trade_date)
+        || typeof latest.captured_at !== 'string' || !Number.isFinite(Date.parse(latest.captured_at))
+        || latest.has_sufficient_data !== true) {
+        return null;
+    }
+
+    let rows = latest.rows;
+    if (typeof rows === 'string') {
+        try { rows = JSON.parse(rows); } catch { return null; }
+    }
+
+    if (!Array.isArray(rows) || rows.length === 0
+        || rows.some(row => typeof row?.topicId !== 'string' || row.topicId === ''
+            || !Number.isFinite(row.compositeScore) || !Array.isArray(row.members)
+            || row.members.some(member => typeof member?.ticker !== 'string' || member.ticker === ''))
+        || new Set(rows.map(row => row.topicId)).size !== rows.length) {
+        return null;
+    }
+
+    return { ...latest, rows };
+}
+
+function applyIntradayTopicHeat(latest, broadcast = true) {
+    latest = normalizeCompleteIntradayTopic(latest);
+    if (latest === null || topicData === null) return false;
+
+    const nextRunId = latest.run_id;
+    const capturedAt = latest.captured_at;
+    if (intradayTopicPeriod !== null
+        && (nextRunId < intradayTopicPeriod.runId
+            || Date.parse(capturedAt) < Date.parse(intradayTopicPeriod.capturedAt))) {
+        return false;
+    }
+
+    const { rows, realignedCount } = alignIntradayTopicMembers(latest.rows);
+    if (nextRunId !== intradayTopicRunId) intradayTopicMemberQuotes = null;
+    intradayTopicRunId = nextRunId;
     if (topicIntradayKLineCapturedAt !== capturedAt) {
         topicIntradayKLineCapturedAt = capturedAt;
         topicIntradayKLines.clear();
         topicIntradayKLinePromises.clear();
     }
 
-    const aligned = alignIntradayTopicMembers(rows);
-
     intradayTopicPeriod = {
-        hasSufficientData: latest.has_sufficient_data === true,
+        hasSufficientData: true,
         message: latest.message ?? null,
-        period: `盤中 ${String(latest.trade_date).replaceAll('-', '/')} ${toTaipeiText(latest.captured_at)}`,
-        tradeDate: String(latest.trade_date),
-        rows: aligned.rows,
+        period: `盤中 ${latest.trade_date.replaceAll('-', '/')} ${toTaipeiText(capturedAt)}`,
+        tradeDate: latest.trade_date,
+        rows,
         isIntraday: true,
-        capturedAt: latest.captured_at,
+        capturedAt,
         mappingLabel: latest.mapping_label ?? null,
-        realignedTopicCount: aligned.realignedCount,
+        realignedTopicCount: realignedCount,
         runId: intradayTopicRunId
     };
+    updateIntradayTopicMemberQuotes();
+
     lastIntradayTopicLoadedAt = Date.now();
     intradayTopicLoadError = '';
 
@@ -29824,7 +29845,7 @@ function applyIntradayTopicHeat(latest, broadcast = true) {
             mapping_label: intradayTopicPeriod.mappingLabel,
             has_sufficient_data: intradayTopicPeriod.hasSufficientData,
             message: intradayTopicPeriod.message,
-            rows
+            rows: latest.rows
         });
     }
 
@@ -29876,7 +29897,11 @@ function alignIntradayTopicMembers(rows) {
         const after = target.map(member => quoteByTicker.get(member.ticker)
             // 新樹才加進來、而且這一輪盤中沒有報價的：留著它成員數才對得上，
             // 只是沒有即時數字可以填。
-            ?? { ...member, marketShare: null, priceChangeRate: null, rank: null });
+            ?? {
+                ...member, marketShare: null, priceChangeRate: null, rank: null,
+                dailyPriceChangeRate: null, weeklyPriceChangeRate: null,
+                monthlyPriceChangeRate: null, monthlyFromListing: false
+            });
 
         if (after.length === before.size && after.every(member => before.has(member.ticker))) {
             return row;
@@ -29926,6 +29951,11 @@ function renderTopicPanel() {
         const notice = makeTopicNotice(topicLoadError, true);
         notice.append(makeLoadRetryButton(() => { void loadTopics(true); }));
         panel.append(notice);
+        return;
+    }
+
+    if (topicData === null) {
+        panel.append(makeTopicNotice('族群資料載入中…', false));
         return;
     }
 
@@ -30023,12 +30053,14 @@ function renderTopicHeat(panel) {
         panel.append(makeTopicNotice(intradayTopicLoadError, true));
 
         if (period === null) {
+            panel.append(makeLoadRetryButton(() => { void loadTopics(true); }));
             return;
         }
     }
 
     if (period === null) {
-        panel.append(makeTopicNotice('這份快照沒有算這個期間的族群熱度。', true));
+        const waiting = isIntradayTopicDataView();
+        panel.append(makeTopicNotice(waiting ? '正在讀取盤中族群熱度…' : '這份快照沒有算這個期間的族群熱度。', !waiting));
         return;
     }
 
@@ -30467,11 +30499,7 @@ function makeTopicMemberSection(row, onFilterChanged = null, onSortChanged = nul
     const direct = new Set(topicById.get(row.topicId)?.directTickers ?? []);
     const filter = TOPIC_MEMBER_FILTERS.find(item => item.key === topicMemberFilter)
         ?? TOPIC_MEMBER_FILTERS[0];
-    const matchingRaw = state.topicPeriod === INTRADAY_TOPIC_PERIOD
-        && Number.isInteger(intradayActualRunId) && intradayActualRunId === intradayTopicRunId
-        && intradaySummary?.trade_date === intradayTopicPeriod?.tradeDate
-        ? new Map(intradayRaw.map(quote => [quote.symbol, quote]))
-        : null;
+    const matchingRaw = state.topicPeriod === INTRADAY_TOPIC_PERIOD ? intradayTopicMemberQuotes : null;
     const members = row.members.filter(member => filter.match(member, direct))
         .map(member => ({ ...member, priceRow: topicMemberPriceRow(member, matchingRaw?.get(member.ticker)) }));
 
@@ -30964,6 +30992,7 @@ function renderTopicTree(panel) {
 
     if (isIntradayTopicDataView() && intradayTopicLoadError !== '') {
         panel.append(makeTopicNotice(intradayTopicLoadError, true));
+        if (intradayTopicPeriod === null) panel.append(makeLoadRetryButton(() => { void loadTopics(true); }));
     }
 
     const layout = document.createElement('div');

@@ -102,6 +102,50 @@ public sealed class IntradayAdjustmentTests
     }
 
     [Fact]
+    public void 興櫃尾段接到舊快照只補月漲跌_保留上市櫃凍結報價()
+    {
+        var history = new[]
+        {
+            Snapshot(new DateOnly(2026, 9, 30), Quote(Market.Twse, "2330", 100m),
+                Quote(Market.Tpex, "2947", 80m), Quote(Market.Tpex, "6173", 50m)),
+            Snapshot(Friday, Quote(Market.Twse, "2330", 110m),
+                Quote(Market.Tpex, "2947", 99m), Quote(Market.Tpex, "6173", 55m))
+        };
+        var adjustment = new IntradayAdjustment(history, [], []);
+        var frozen = Live(Market.Twse, "2330", 120m, 109m) with
+        {
+            WeeklyChangePercent = 9.09m,
+            YearToDateChangePercent = 23m
+        };
+        var existing = Live(Market.Tpex, "2947", 100m, 99m) with { MonthlyChangePercent = 12m };
+        var missingBasis = Live(Market.Twse, "1234", 120m, 110m);
+        var etf = Live(Market.Twse, "0050", 120m, 110m, StockKind.Etf);
+        var suspended = new IntradaySuspendedQuote
+        {
+            Market = Market.Tpex, Ticker = "6173", Name = "6173", Kind = StockKind.CommonStock,
+            LastClose = 55m, LastCloseDate = Friday, WeeklyChangePercent = 0m
+        };
+        var snapshot = new IntradaySnapshot
+        {
+            TradeDate = Monday,
+            ListedCapturedAt = new DateTimeOffset(2026, 10, 5, 13, 33, 0, TimeSpan.FromHours(8)),
+            Quotes = [frozen, existing, missingBasis, etf],
+            Suspended = [suspended]
+        };
+        Assert.Same(snapshot, adjustment.FillFrozenMonthlyPerformance(snapshot));
+
+        adjustment.Prepare(Monday, null, snapshot.Quotes);
+        var updated = adjustment.FillFrozenMonthlyPerformance(snapshot);
+
+        Assert.Equal(frozen with { MonthlyChangePercent = 20m }, updated.Quotes[0]);
+        Assert.Same(existing, updated.Quotes[1]);
+        Assert.Equal(missingBasis, updated.Quotes[2]);
+        Assert.Same(etf, updated.Quotes[3]);
+        Assert.Equal(suspended with { MonthlyChangePercent = 10m }, Assert.Single(updated.Suspended!));
+        Assert.Equal(snapshot.ListedCapturedAt, updated.ListedCapturedAt);
+    }
+
+    [Fact]
     public void 上市ETF除息日_基準價取證交所今天的開盤競價基準_00400A在10月8日()
     {
         var history = new[]

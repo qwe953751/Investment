@@ -25,9 +25,8 @@ public sealed class TopicIntradayMemberAlignmentTests
         Assert.Contains("function alignIntradayTopicMembers(rows)", script, StringComparison.Ordinal);
 
         // 載入盤中熱度的路徑一定要經過對齊，否則資料庫路徑與 CDN 路徑會有一條漏掉。
-        Assert.Contains("const aligned = alignIntradayTopicMembers(rows);", script, StringComparison.Ordinal);
-        Assert.Contains("rows: aligned.rows,", script, StringComparison.Ordinal);
-        Assert.Contains("realignedTopicCount: aligned.realignedCount", script, StringComparison.Ordinal);
+        Assert.Contains("const { rows, realignedCount } = alignIntradayTopicMembers(latest.rows);", script, StringComparison.Ordinal);
+        Assert.Contains("realignedTopicCount: realignedCount", script, StringComparison.Ordinal);
 
         // 名單取 export 時就算好的那一份，而不是在前端重走一次樹：族群樹是 DAG，
         // 同一個節點可以掛在好幾個父節點底下，繼承成員在前端重算很容易算錯。
