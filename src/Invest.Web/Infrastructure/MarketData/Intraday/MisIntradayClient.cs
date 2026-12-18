@@ -10,20 +10,45 @@ namespace Invest.Web.Infrastructure.MarketData.Intraday;
 /// <summary>
 /// 讀取證交所的盤中即時報價（MIS）。上市與上櫃共用同一支端點，靠代號前綴區分。
 ///
-/// 這支 API 必須逐檔指名，一次最多約 200 檔（實測 150 可以、250 會回「參數不足」），
-/// 所以全市場要拆成十幾次請求。回傳的成交量是自開盤累計，
+/// 這支 API 必須逐檔指名，回傳的成交量是自開盤累計，
 /// 因此任何時間點開始抓都拿得到當日完整數字，不必從九點就掛著。
+///
+/// <para>
+/// <b>有速率上限的小批次並行（2026-12-18）</b>：MIS 在一個請求裡是逐檔查詢，開盤後沒被別人查過的代號
+/// 每檔要 0.1～0.6 秒（GitHub runner 較慢），但不同請求會並行處理。所以整輪的速度約等於
+/// 「並行數 ÷ 每檔成本」，跟每批幾檔無關；每批幾檔只決定總共要送幾個請求。同一天實測：
+/// GitHub runner 400 檔「25 檔 × 8 路」10.0 秒、「10 檔 × 16 路」6.0 秒，舊作法同量約 25 秒；
+/// 舊版一批 100～150 檔逐批送，開盤後一輪要 6～22 分鐘，網站顯示的快照因此常落後十幾分鐘。
+/// </para>
+/// <para>
+/// <b>不能無限並行</b>：同一天本機以每秒約 20 個請求連打約 10 秒後，證交所開始對這個 IP 直接斷線
+/// （TCP 連得上、HTTP 被關閉），持續數分鐘以上。所以除了並行上限，還有兩個請求開始時間的最小間隔
+/// <see cref="MinRequestSpacing"/>，任何時候都不超過每秒 2.5 個請求（GitHub runner 實測每秒 6.7 個未被擋）。
+/// </para>
 /// </summary>
 public sealed class MisIntradayClient(
     HttpClient httpClient,
     ILogger<MisIntradayClient> logger,
     IConfiguration? configuration = null)
 {
-    private const int BatchSize = 150;
-    private const int RecoveryBatchSize = 100;
-    private const int RecoverySplitThreshold = 50;
-    private const int RecoveryRepairBatchSize = 25;
-    private const int BatchDelayMilliseconds = 300;
+    /// <summary>一個請求最多幾檔。批次愈大請求愈少，但單一請求愈慢、失敗一次浪費愈多；20 檔從 GitHub 約 3～12 秒。</summary>
+    internal const int BatchSize = 20;
+
+    /// <summary>同時在途的請求數上限。</summary>
+    internal const int MaxConcurrentRequests = 8;
+
+    /// <summary>復原模式最多補抓幾檔失敗的代號；超過代表大範圍異常，交給覆蓋率守衛判斷。</summary>
+    private const int RecoveryRepairLimit = 100;
+    private const int RecoveryRepairBatchSize = 10;
+
+    /// <summary>
+    /// 任兩個請求開始時間的最小間隔，含重試與探測。並行的每一路都要排隊取得這個時段，
+    /// 一輪開頭不會同時湧入八個請求。測試可以設成零。
+    /// </summary>
+    internal TimeSpan MinRequestSpacing { get; init; } = TimeSpan.FromMilliseconds(400);
+
+    private readonly SemaphoreSlim requestSpacingGate = new(1, 1);
+    private DateTimeOffset nextRequestAt = DateTimeOffset.MinValue;
 
     internal bool RecoveryMode { get; } = bool.TryParse(configuration?["IntradayMis:Recovery"], out var enabled) && enabled;
 
@@ -35,7 +60,7 @@ public sealed class MisIntradayClient(
     /// 但 ETF 多是五、六碼，150 檔約 2100 字元，整批被拒。
     /// 2026-09-15 ETF 盤中上線以來，355 檔 ETF 裡只有最後一批的 58 檔上櫃債券 ETF 讀得到，
     /// 0050、0056、00878 這些上市 ETF 的盤中報價從來沒有收進來過，而警告只有一行，沒人發現。
-    /// 所以改成依字串長度切批（上限抓 1800 留約 10% 餘裕），檔數上限 <see cref="BatchSize"/> 仍然保留。
+    /// 所以改成依字串長度切批（上限抓 1800 留約 10% 餘裕），檔數上限 <see cref="BatchSize"/> 另外限制。
     /// </summary>
     internal const int MaxChannelLength = 1800;
 
@@ -56,11 +81,11 @@ public sealed class MisIntradayClient(
 
     /// <summary>
     /// 單次請求的上限。共用的 HttpClient 設 60 秒是為了盤後那些大報表，
-    /// 對這裡太長了：單批一次卡住就會讓整輪無法完成。實測一批 150 檔約 0.3～2 秒，
-    /// 15 秒已經是八倍餘裕，超過就當它不會回來了，重試比等它划算。
+    /// 對這裡太長了：單批一次卡住就會讓整輪無法完成。
+    /// 2026-12-16 大批次（25／50 檔）曾要 21～28 秒；2026-12-18 GitHub runner 實測 25 檔一批
+    /// 並行時最慢 6 秒、單獨送時 12 秒。20 檔一批給 20 秒，超過就重試。
     /// </summary>
-    // 2026-12-16 實測 25／50 檔在 21～28 秒才完整回應。復原模式保留多一點時間讓回應完成。
-    private TimeSpan AttemptTimeout => RecoveryMode ? TimeSpan.FromSeconds(35) : TimeSpan.FromSeconds(15);
+    private static TimeSpan AttemptTimeout => TimeSpan.FromSeconds(20);
 
     /// <summary>
     /// 一批最多打幾次。
@@ -117,23 +142,24 @@ public sealed class MisIntradayClient(
         bool includeMarketIndices,
         CancellationToken cancellationToken)
     {
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
         var quotes = new List<IntradayQuote>(universe.Count);
         var tradeDate = default(DateOnly?);
         var marketIndices = new Dictionary<Market, MarketIndexQuote>();
         var missing = new List<(Market Market, string Ticker)>();
 
-        await CollectBatchesAsync(universe, includeMarketIndices, RecoveryMode ? RecoveryBatchSize : BatchSize);
+        Merge(await CollectBatchesAsync(universe, includeMarketIndices, BatchSize, requiredDate: null));
 
         // 開盤後首次復原沒有新鮮的上一輪可補洞。等全市場收完後，只補抓少量失敗的代號。
         if (RecoveryMode && expectedKind == StockKind.CommonStock && tradeDate is { } roundDate
-            && missing.Count is > 0 and <= RecoveryBatchSize && missing.Count <= universe.Count * BatchLossWarningShare)
+            && missing.Count is > 0 and <= RecoveryRepairLimit && missing.Count <= universe.Count * BatchLossWarningShare)
         {
             var repairUniverse = missing.ToArray();
             missing.Clear();
             logger.LogInformation("MIS 復原：本輪缺席 {Count} 檔，改以 {BatchSize} 檔補抓。",
                 repairUniverse.Length, RecoveryRepairBatchSize);
-            await CollectBatchesAsync(repairUniverse, includeMarketIndices && marketIndices.Count < 2,
-                RecoveryRepairBatchSize, roundDate);
+            Merge(await CollectBatchesAsync(repairUniverse, includeMarketIndices && marketIndices.Count < 2,
+                RecoveryRepairBatchSize, roundDate));
         }
 
         if (tradeDate is null)
@@ -148,7 +174,7 @@ public sealed class MisIntradayClient(
         logger.LogInformation(
             "盤中{Kind}報價 {Date:yyyy-MM-dd}：查詢 {Requested} 檔、取得 {Received} 檔，"
             + "現價來源 成交價 {LastTrade}／買賣中價 {BidAskMid}／高低中價 {HighLowMid}／開盤 {Open}／昨收 {PreviousClose}，"
-            + "有量卻沒價 {PricelessWithVolume} 檔，整批失敗缺席 {Missing} 檔。",
+            + "有量卻沒價 {PricelessWithVolume} 檔，整批失敗缺席 {Missing} 檔，耗時 {Elapsed:0.0} 秒。",
             KindLabel(expectedKind),
             tradeDate,
             universe.Count,
@@ -159,7 +185,8 @@ public sealed class MisIntradayClient(
             quotes.Count(quote => quote.PriceSource is IntradayPriceSource.Open),
             quotes.Count(quote => quote.PriceSource is IntradayPriceSource.PreviousClose),
             pricelessWithVolume,
-            missing.Count);
+            missing.Count,
+            stopwatch.Elapsed.TotalSeconds);
 
         if (pricelessWithVolume > 0)
         {
@@ -176,21 +203,47 @@ public sealed class MisIntradayClient(
             MissingTickers = missing
         };
 
-        async Task CollectBatchesAsync(
-            IReadOnlyList<(Market Market, string Ticker)> tickers,
-            bool fetchIndices,
-            int maxBatchSize,
-            DateOnly? requiredDate = null)
+        // 依批次原本的順序合併，報價順序與舊版逐批送時相同；只有收工的這個執行緒會改這些集合。
+        void Merge(IEnumerable<BatchOutcome> outcomes)
         {
-            foreach (var batch in BuildBatches(tickers, fetchIndices, maxBatchSize))
+            foreach (var outcome in outcomes)
             {
-                await CollectBatchAsync(batch, fetchIndices, requiredDate);
-                fetchIndices = false;
-                await Task.Delay(BatchDelayMilliseconds, cancellationToken);
+                quotes.AddRange(outcome.Quotes);
+                missing.AddRange(outcome.Missing);
+                foreach (var index in outcome.MarketIndices)
+                {
+                    marketIndices[index.Market] = index;
+                }
+
+                // 少數停牌個股不回報價，交易日取實際回應中的最新日期。
+                if (outcome.TradeDate is { } date && (tradeDate is null || date > tradeDate))
+                {
+                    tradeDate = date;
+                }
             }
         }
 
-        async Task CollectBatchAsync((Market Market, string Ticker)[] batch, bool fetchIndices, DateOnly? requiredDate)
+        // 最多 MaxConcurrentRequests 路同時送；每一批的結果放在自己的格子裡，不共用可變集合。
+        async Task<BatchOutcome[]> CollectBatchesAsync(
+            IReadOnlyList<(Market Market, string Ticker)> tickers,
+            bool fetchIndices,
+            int maxBatchSize,
+            DateOnly? requiredDate)
+        {
+            var batches = BuildBatches(tickers, fetchIndices, maxBatchSize);
+            var outcomes = new BatchOutcome[batches.Count];
+            await Parallel.ForEachAsync(
+                Enumerable.Range(0, batches.Count),
+                new ParallelOptions { MaxDegreeOfParallelism = MaxConcurrentRequests, CancellationToken = cancellationToken },
+                async (index, _) =>
+                    outcomes[index] = await CollectBatchAsync(batches[index], fetchIndices && index == 0, requiredDate));
+            return outcomes;
+        }
+
+        async Task<BatchOutcome> CollectBatchAsync(
+            (Market Market, string Ticker)[] batch,
+            bool fetchIndices,
+            DateOnly? requiredDate)
         {
             cancellationToken.ThrowIfCancellationRequested();
             try
@@ -201,41 +254,46 @@ public sealed class MisIntradayClient(
                 {
                     logger.LogWarning("MIS 復原補抓 {Count} 檔未回傳本輪 {Expected:yyyy-MM-dd} 的報價。",
                         batch.Length, requiredDate);
-                    missing.AddRange(batch);
-                    return;
+                    return BatchOutcome.Missed(batch);
                 }
 
-                quotes.AddRange(batchQuotes);
-                foreach (var index in batchIndices)
-                {
-                    marketIndices[index.Market] = index;
-                }
-
-                // 少數停牌個股不回報價，交易日取實際回應中的最新日期。
-                if (batchDate is { } date && (tradeDate is null || date > tradeDate))
-                {
-                    tradeDate = date;
-                }
+                return new BatchOutcome(batchQuotes, batchDate, batchIndices, []);
             }
-            catch (Exception exception) when (batch.Length > 1 && (exception is BatchRejectedException
-                || (RecoveryMode && batch.Length > RecoverySplitThreshold && IsTransient(exception, cancellationToken))))
+            catch (BatchRejectedException exception) when (batch.Length > 1)
             {
                 logger.LogWarning(
                     "盤中 API 這批 {Count} 檔失敗（{Message}），拆成兩半重送。",
                     batch.Length, exception.Message);
                 var half = batch.Length / 2;
                 // 分別收下兩半的成功結果，某一半失敗只列出該半的代號。
-                await CollectBatchAsync(batch[..half], fetchIndices, requiredDate);
-                await CollectBatchAsync(batch[half..], false, requiredDate);
+                var first = await CollectBatchAsync(batch[..half], fetchIndices, requiredDate);
+                var second = await CollectBatchAsync(batch[half..], false, requiredDate);
+                return BatchOutcome.Combine(first, second);
             }
             catch (Exception exception) when (IsTransient(exception, cancellationToken))
             {
                 logger.LogWarning(
                     "盤中{Kind}這批 {Count} 檔重試用盡仍失敗，記為缺席：{Message}",
                     KindLabel(expectedKind), batch.Length, exception.Message);
-                missing.AddRange(batch);
+                return BatchOutcome.Missed(batch);
             }
         }
+    }
+
+    /// <summary>一批（含拆半後的兩半）的結果。並行時各批各自回傳，最後依順序合併。</summary>
+    private sealed record BatchOutcome(
+        IReadOnlyList<IntradayQuote> Quotes,
+        DateOnly? TradeDate,
+        IReadOnlyList<MarketIndexQuote> MarketIndices,
+        IReadOnlyList<(Market Market, string Ticker)> Missing)
+    {
+        public static BatchOutcome Missed((Market Market, string Ticker)[] batch) => new([], null, [], batch);
+
+        public static BatchOutcome Combine(BatchOutcome first, BatchOutcome second) => new(
+            [.. first.Quotes, .. second.Quotes],
+            first.TradeDate is { } a && second.TradeDate is { } b ? (a > b ? a : b) : first.TradeDate ?? second.TradeDate,
+            [.. first.MarketIndices, .. second.MarketIndices],
+            [.. first.Missing, .. second.Missing]);
     }
 
     /// <summary>日誌用的種類標籤：ETF／TDR 加後置空格，個股不加（維持原本的訊息格式）。</summary>
@@ -282,7 +340,7 @@ public sealed class MisIntradayClient(
         StockKind expectedKind,
         CancellationToken cancellationToken)
     {
-        var maxAttempts = RecoveryMode && batch.Length > RecoverySplitThreshold ? 1 : MaxAttempts;
+        var maxAttempts = MaxAttempts;
         for (var attempt = 1; ; attempt++)
         {
             // 每一次嘗試自己有上限，卡住的那一次不會把整輪的預算吃光。
@@ -351,6 +409,7 @@ public sealed class MisIntradayClient(
         // 沒帶 Referer 會被當成非網頁來源擋掉。
         request.Headers.Referrer = new Uri("https://mis.twse.com.tw/stock/index.jsp");
 
+        await WaitForRequestSlotAsync(cancellationToken);
         using var response = await httpClient.SendAsync(request, cancellationToken);
         response.EnsureSuccessStatusCode();
 
@@ -397,6 +456,32 @@ public sealed class MisIntradayClient(
         }
 
         return (quotes, tradeDate, marketIndices);
+    }
+
+    /// <summary>排隊取得下一個請求時段：與上一個請求的開始時間至少相隔 <see cref="MinRequestSpacing"/>。</summary>
+    private async Task WaitForRequestSlotAsync(CancellationToken cancellationToken)
+    {
+        if (MinRequestSpacing <= TimeSpan.Zero)
+        {
+            return;
+        }
+
+        await requestSpacingGate.WaitAsync(cancellationToken);
+        try
+        {
+            var now = DateTimeOffset.UtcNow;
+            if (nextRequestAt > now)
+            {
+                await Task.Delay(nextRequestAt - now, cancellationToken);
+                now = nextRequestAt;
+            }
+
+            nextRequestAt = now + MinRequestSpacing;
+        }
+        finally
+        {
+            requestSpacingGate.Release();
+        }
     }
 
     private static string ChannelOf(Market market, string ticker)
