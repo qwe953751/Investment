@@ -1,0 +1,68 @@
+{
+  "schemaVersion": 2,
+  "date": "2026-12-18",
+  "createdAt": "2026-12-18T10:39:03.664255+00:00",
+  "publicRows": {
+    "asset_account_value_snapshots": 443,
+    "asset_accounts": 5,
+    "asset_annual_snapshots": 3,
+    "asset_cash_flows": 9,
+    "asset_holdings": 42,
+    "asset_operation_rows": 21,
+    "asset_operation_settings": 1,
+    "asset_owners": 2,
+    "asset_value_snapshots": 186,
+    "exchange_rates": 75,
+    "heartbeat": 133,
+    "intraday_curve": 8036,
+    "market_flags": 43,
+    "notes": 76,
+    "podcast_sources": 6,
+    "schema_migrations": 80,
+    "securities": 2817,
+    "site_alerts": 116,
+    "site_permission_version": 1,
+    "topic_edits": 6,
+    "topic_source": 2,
+    "us_watchlist": 25
+  },
+  "protectedRows": {
+    "access_share_links": 8,
+    "asset_operation_group_columns": 48,
+    "asset_operation_snapshots": 106,
+    "asset_operation_sync_operations": 92,
+    "asset_operation_sync_state": 1,
+    "ocr_evaluations": 43,
+    "ocr_jobs": 382,
+    "ocr_user_routing": 2,
+    "ocr_workers": 2,
+    "asset_performance_valuations": 0,
+    "asset_stock_review": 14
+  },
+  "files": {
+    "2026-12-18.backup.cms": {
+      "sha256": "da10d50590ad8ad5a165f440d420b58e65aad9d48778a343da96a6cd835e6137",
+      "bytes": 553668
+    }
+  },
+  "materialEvents": {
+    "file": "2026-12-18.json.gz.cms",
+    "sha256": "f2de32178d3da196dc62175be7d3839ab334cc195aeb27b2ca588fc98dfc3da1",
+    "chainFiles": 31,
+    "rows": 20400
+  },
+  "omitted": [
+    "daily_quotes",
+    "intraday_quotes",
+    "intraday_runs",
+    "intraday_topic_heat",
+    "monthly_revenue",
+    "revenue_history",
+    "revenue_latest",
+    "material_events",
+    "device_sessions",
+    "private_notes",
+    "admin_bgm"
+  ],
+  "encryption": "CMS AES-256-GCM"
+}
