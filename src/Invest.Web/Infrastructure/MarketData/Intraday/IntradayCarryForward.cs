@@ -30,12 +30,29 @@ namespace Invest.Web.Infrastructure.MarketData.Intraday;
 /// 補進來的是 MIS 原始報價（累計量沒有變）。後面逐輪累加金額的
 /// <see cref="IntradayTurnoverAccumulator"/> 因此視為「這段時間沒有新成交」，
 /// 等下一輪新鮮資料回來，新增的量會一次用當時的價補上，金額不會少算也不會重複算。
-/// 只補同一交易日、<see cref="MaxAge"/> 以內剛收到的報價（輪距兩分鐘，約等於最多連補兩輪）。
+/// 只補同一交易日、<see cref="MaxAge"/> 以內剛收到的報價。
+///
+/// <para>
+/// <b>第三種來源：排程沿用</b>（2026-12-18 起）。分層抓取（<see cref="IntradayRefreshPlanner"/>）
+/// 每輪只問熱門股與一部分冷門股，這一輪沒排到的代號沿用最後一次收到的報價，
+/// 同樣受 <see cref="MaxAge"/> 限制；超過的不補，記在 <see cref="CarryReport.Expired"/>。
+/// 沒排到的代號不參與「悄悄消失」的比較——沒問就不會有回應，不是 MIS 異常。
+/// </para>
+///
+/// <para>
+/// <b>上限從 5 分鐘改成 15 分鐘的原因</b>（使用者 2026-12-18 定案）：12/17 開盤後每輪要 8 分鐘以上，
+/// 上一輪的報價一律超過 5 分鐘，任何一批失敗都「補回 0 檔」而整輪不發布，
+/// 量能曲線上 10:27→11:14 空了 47 分鐘。改成 15 分鐘後，再加一道防線：同一檔<b>連續兩次</b>
+/// 被問都整批失敗就不再補（<see cref="MaxConsecutiveFailuresToCarry"/>），持續故障仍會現形。
+/// </para>
 /// </summary>
 public sealed class IntradayCarryForward
 {
-    /// <summary>補洞用的報價最多可以舊到多久。</summary>
-    public static readonly TimeSpan MaxAge = TimeSpan.FromMinutes(5);
+    /// <summary>補洞用的報價最多可以舊到多久（以輪次開始時間計）。也是分層抓取冷門股的年齡上限。</summary>
+    public static readonly TimeSpan MaxAge = TimeSpan.FromMinutes(15);
+
+    /// <summary>同一檔連續整批失敗幾次以內才補。第二次連續失敗就不補，算缺漏。</summary>
+    public const int MaxConsecutiveFailuresToCarry = 1;
 
     /// <summary>整批失敗的缺席代號中，補得到的比例下限。留 10% 是因為停牌個股本來就沒有報價可補。</summary>
     public const double MinCarryShare = 0.9;
@@ -48,6 +65,9 @@ public sealed class IntradayCarryForward
 
     private readonly Dictionary<Market, (MarketIndexQuote Quote, DateTimeOffset FreshAt)> latestIndices = [];
 
+    // 每一檔連續整批失敗的次數；收到新鮮報價就歸零。
+    private readonly Dictionary<string, Dictionary<string, int>> failureStreaks = new(StringComparer.Ordinal);
+
     private DateOnly? currentTradeDate;
 
     /// <summary>最近一次 <see cref="Complete"/> 的補洞結果，給呼叫端寫日誌用。</summary>
@@ -57,9 +77,20 @@ public sealed class IntradayCarryForward
     public int TrackedCount => groups.Values.Sum(group => group.Count);
 
     /// <summary>
-    /// 一次補洞的結果：整批失敗缺席幾檔、補回幾檔；悄悄消失幾檔、補回幾檔。
+    /// 一次補洞的結果：整批失敗缺席幾檔、補回幾檔；悄悄消失幾檔、補回幾檔；
+    /// 這一輪沒排到（分層抓取）的有報價代號幾檔、補回幾檔。
     /// </summary>
-    public readonly record struct CarryReport(int Missing, int CarriedMissing, int Vanished, int CarriedVanished);
+    public readonly record struct CarryReport(
+        int Missing,
+        int CarriedMissing,
+        int Vanished,
+        int CarriedVanished,
+        int Scheduled = 0,
+        int CarriedScheduled = 0)
+    {
+        /// <summary>沒排到、報價又已超過 <see cref="MaxAge"/> 而沒補的檔數。正常情況應為 0。</summary>
+        public int Expired => Scheduled - CarriedScheduled;
+    }
 
     /// <summary>換一天就重來：昨天的報價與指數不能拿來補今天。</summary>
     private void ResetOnNewTradeDate(DateOnly tradeDate)
@@ -71,6 +102,7 @@ public sealed class IntradayCarryForward
 
         groups.Clear();
         latestIndices.Clear();
+        failureStreaks.Clear();
         currentTradeDate = tradeDate;
     }
 
@@ -120,13 +152,18 @@ public sealed class IntradayCarryForward
     /// true 表示整批失敗的缺漏不補齊就不能寫入這一輪（個股）；補不齊時丟例外。
     /// false 表示額外資料源（ETF、TDR），補不齊就是這輪缺那幾檔，不影響其他資料。
     /// </param>
+    /// <param name="requested">
+    /// 這一輪實際問 MIS 的代號（分層抓取時只是一部分）。null 代表整群都問了（原本的行為）。
+    /// 不在這裡面的代號沿用最後一次收到的報價（排程沿用），不當成悄悄消失。
+    /// </param>
     public IReadOnlyList<IntradayQuote> Complete(
         string group,
         DateOnly tradeDate,
         DateTimeOffset capturedAt,
         IReadOnlyList<IntradayQuote> fresh,
         IReadOnlyList<(Market Market, string Ticker)> missing,
-        bool required)
+        bool required,
+        IReadOnlySet<string>? requested = null)
     {
         ResetOnNewTradeDate(tradeDate);
 
@@ -136,29 +173,52 @@ public sealed class IntradayCarryForward
             groups[group] = latest;
         }
 
+        if (!failureStreaks.TryGetValue(group, out var streaks))
+        {
+            streaks = new Dictionary<string, int>(StringComparer.Ordinal);
+            failureStreaks[group] = streaks;
+        }
+
         var freshTickers = fresh.Select(quote => quote.Ticker).ToHashSet(StringComparer.Ordinal);
         var missingTickers = missing.Select(item => item.Ticker).ToHashSet(StringComparer.Ordinal);
 
+        bool WasRequested(string ticker) => requested is null || requested.Contains(ticker);
+
         // 先挑出「上一輪還有、這一輪沒有」的代號，要在用這一輪的報價覆寫快取之前。
+        // 這一輪沒問的代號（分層抓取沒排到）另外算排程沿用。
         var vanished = latest
             .Where(pair => !freshTickers.Contains(pair.Key)
                 && !missingTickers.Contains(pair.Key)
+                && WasRequested(pair.Key)
                 && capturedAt - pair.Value.FreshAt <= MaxAge)
             .Select(pair => pair.Value.Quote)
+            .ToArray();
+        var scheduled = latest
+            .Where(pair => !freshTickers.Contains(pair.Key)
+                && !missingTickers.Contains(pair.Key)
+                && !WasRequested(pair.Key))
+            .Select(pair => pair.Value)
             .ToArray();
 
         foreach (var quote in fresh)
         {
             latest[quote.Ticker] = (quote, capturedAt);
+            streaks.Remove(quote.Ticker);
         }
 
         // 一、整批失敗的代號。同一檔若另一批已經有新鮮報價（理論上不會發生），以新鮮的為準，不算缺席。
+        // 連續第二次整批失敗就不補：持續故障要讓缺漏與通知現形，不能一直拿舊報價撐著。
         var stillMissing = missing.Where(item => !freshTickers.Contains(item.Ticker)).ToArray();
         var carried = new List<IntradayQuote>(stillMissing.Length);
 
         foreach (var (_, ticker) in stillMissing)
         {
-            if (latest.TryGetValue(ticker, out var entry) && capturedAt - entry.FreshAt <= MaxAge)
+            var streak = streaks.GetValueOrDefault(ticker) + 1;
+            streaks[ticker] = streak;
+
+            if (streak <= MaxConsecutiveFailuresToCarry
+                && latest.TryGetValue(ticker, out var entry)
+                && capturedAt - entry.FreshAt <= MaxAge)
             {
                 carried.Add(entry.Quote);
             }
@@ -167,8 +227,8 @@ public sealed class IntradayCarryForward
         if (required && stillMissing.Length > 0 && carried.Count < stillMissing.Length * MinCarryShare)
         {
             throw new InvalidOperationException(
-                $"有 {stillMissing.Length} 檔整批讀取失敗，但只有 {carried.Count} 檔有 {MaxAge.TotalMinutes:0} 分鐘內的上一輪報價可以沿用"
-                + $"（至少要 {MinCarryShare:P0}）；這一輪不寫入，避免寫進殘缺的快照。");
+                $"有 {stillMissing.Length} 檔整批讀取失敗，但只有 {carried.Count} 檔有 {MaxAge.TotalMinutes:0} 分鐘內、"
+                + $"而且不是連續失敗的報價可以沿用（至少要 {MinCarryShare:P0}）；這一輪不寫入，避免寫進殘缺的快照。");
         }
 
         // 二、悄悄消失的代號：一次消失太多代表 MIS 大範圍異常，不補，讓整體健康門檻去判斷。
@@ -180,22 +240,58 @@ public sealed class IntradayCarryForward
             carried.AddRange(vanished);
         }
 
+        var carriedFromVanished = carried.Count - carriedFromMissing;
+
+        // 三、排程沿用：這一輪沒排到的代號沿用最後一次收到的報價，超過上限就不補。
+        foreach (var entry in scheduled)
+        {
+            if (capturedAt - entry.FreshAt <= MaxAge)
+            {
+                carried.Add(entry.Quote);
+            }
+        }
+
         LastReport = new CarryReport(
             stillMissing.Length,
             carriedFromMissing,
             vanished.Length,
-            carried.Count - carriedFromMissing);
+            carriedFromVanished,
+            scheduled.Length,
+            carried.Count - carriedFromMissing - carriedFromVanished);
 
         return carried.Count == 0 ? fresh : [.. fresh, .. carried];
     }
 }
 
-/// <summary>個股盤中輪次的通知與完整行情品質條件。</summary>
-internal readonly record struct IntradayStockCoverage(int Requested, int Available, IntradayCarryForward.CarryReport Carry)
+/// <summary>
+/// 個股盤中輪次的通知與完整行情品質條件。
+/// <paramref name="Requested"/> 是整份個股清單的檔數（80% 覆蓋門檻的分母）；
+/// <paramref name="Asked"/> 是這一輪實際問 MIS 的檔數（分層抓取時只是一部分，25% 整批缺漏通知的分母），
+/// 0 代表整份清單都問了。<paramref name="HotAsked"/>／<paramref name="HotMissing"/> 是熱門層問了幾檔、
+/// 其中幾檔整批失敗（2026-12-18 起：熱門層是排行與持倉的主體，缺漏門檻比全市場嚴）。
+/// </summary>
+internal readonly record struct IntradayStockCoverage(
+    int Requested,
+    int Available,
+    IntradayCarryForward.CarryReport Carry,
+    int Asked = 0,
+    int HotAsked = 0,
+    int HotMissing = 0)
 {
     internal const double MinimumQuoteShare = 0.8;
+
+    /// <summary>熱門層整批失敗超過這個比例就通知。</summary>
+    internal const double HotLossWarningShare = 0.1;
+
+    /// <summary>沒排到又超過沿用上限而沒補的檔數，超過清單的這個比例就通知（正常應為 0）。</summary>
+    internal const double ExpiredWarningShare = 0.01;
+
+    private int AskedCount => Asked > 0 ? Asked : Requested;
+
     internal bool HasMinimumQuotes => Requested > 0 && Available >= Math.Ceiling(Requested * MinimumQuoteShare);
-    internal bool HasExcessiveBatchLoss => Carry.Missing > Requested * MisIntradayClient.BatchLossWarningShare;
+    internal bool HasExcessiveBatchLoss => Carry.Missing > AskedCount * MisIntradayClient.BatchLossWarningShare;
+    internal bool HasExcessiveHotLoss => HotAsked > 0 && HotMissing > HotAsked * HotLossWarningShare;
+    internal bool HasExpiredQuotes => Carry.Expired > Requested * ExpiredWarningShare;
     internal bool CanPublish => HasMinimumQuotes && Carry.CarriedMissing >= Carry.Missing * IntradayCarryForward.MinCarryShare;
-    internal bool NeedsWarning => HasExcessiveBatchLoss || !CanPublish;
+    internal bool NeedsWarning => HasExcessiveBatchLoss || HasExcessiveHotLoss || HasExpiredQuotes || !CanPublish;
 }

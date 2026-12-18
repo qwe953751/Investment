@@ -237,7 +237,7 @@ public class IntradayCarryForwardTests
     }
 
     [Fact]
-    public void 悄悄消失超過五分鐘就不再補()
+    public void 悄悄消失超過沿用上限就不再補()
     {
         var carry = new IntradayCarryForward();
         carry.Complete("stock", Day, T0, Quotes(1101, 1102, 1103, 1104, 1105, 1106, 1107, 1108, 1109, 1110), [], required: true);
@@ -296,6 +296,131 @@ public class IntradayCarryForwardTests
 
         Assert.Equal(40, result.Count);
         Assert.Equal(new IntradayCarryForward.CarryReport(5, 5, 1, 1), carry.LastReport);
+    }
+
+    // ───────── 2026-12-18：沿用上限 15 分鐘、連續失敗不補、分層抓取的排程沿用 ─────────
+
+    /// <summary>
+    /// 12/17 開盤後每輪 8 分鐘以上，舊的 5 分鐘上限讓任何一批失敗都「補回 0 檔」而整輪不發布
+    /// （量能曲線 10:27→11:14 空了 47 分鐘）。上一輪只隔 8～14 分鐘時要補得到。
+    /// </summary>
+    [Fact]
+    public void 上一輪隔了十四分鐘仍然補得到()
+    {
+        var carry = new IntradayCarryForward();
+        carry.Complete("stock", Day, T0, Quotes(1101, 1102, 1103, 1104), [], required: true);
+
+        var result = carry.Complete(
+            "stock", Day, T0.AddMinutes(14), Quotes(1101, 1102), Missing(1103, 1104), required: true);
+
+        Assert.Equal(4, result.Count);
+        Assert.Equal(TimeSpan.FromMinutes(15), IntradayCarryForward.MaxAge);
+    }
+
+    /// <summary>同一檔連續兩次被問都整批失敗就不再補：持續故障要現形，不能一直拿舊報價撐著。</summary>
+    [Fact]
+    public void 連續第二次整批失敗就不補()
+    {
+        var carry = new IntradayCarryForward();
+        carry.Complete("stock", Day, T0, Quotes(1101, 1102, 1103), [], required: false);
+
+        var second = carry.Complete("stock", Day, T0.AddMinutes(2), Quotes(1101, 1102), Missing(1103), required: false);
+        Assert.Equal(3, second.Count);
+
+        var third = carry.Complete("stock", Day, T0.AddMinutes(4), Quotes(1101, 1102), Missing(1103), required: false);
+        Assert.Equal(2, third.Count);
+        Assert.Equal(new IntradayCarryForward.CarryReport(1, 0, 0, 0), carry.LastReport);
+
+        // 收到新鮮報價就重新起算。
+        carry.Complete("stock", Day, T0.AddMinutes(6), Quotes(1101, 1102, 1103), [], required: false);
+        var fifth = carry.Complete("stock", Day, T0.AddMinutes(8), Quotes(1101, 1102), Missing(1103), required: false);
+        Assert.Equal(3, fifth.Count);
+    }
+
+    [Fact]
+    public void 分層抓取沒排到的代號沿用最後一次的報價而不算悄悄消失()
+    {
+        var carry = new IntradayCarryForward();
+        var first = Quotes(1101, 1102, 1103, 1104, 1105, 1106, 1107, 1108, 1109, 1110);
+        carry.Complete("stock", Day, T0, first, [], required: true);
+
+        // 這一輪只問 1101、1102，其餘八檔（80%，遠超過「消失 25% 不補」）沿用。
+        var requested = new HashSet<string> { "1101", "1102" };
+        var result = carry.Complete(
+            "stock", Day, T0.AddMinutes(2), Quotes(1101, 1102), [], required: true, requested);
+
+        Assert.Equal(10, result.Count);
+        Assert.Same(first[9], result.Single(quote => quote.Ticker == "1110"));
+        Assert.Equal(new IntradayCarryForward.CarryReport(0, 0, 0, 0, 8, 8), carry.LastReport);
+        Assert.Equal(0, carry.LastReport.Expired);
+    }
+
+    [Fact]
+    public void 沒排到又超過十五分鐘的報價不補並記為過期()
+    {
+        var carry = new IntradayCarryForward();
+        carry.Complete("stock", Day, T0, Quotes(1101, 1102, 1103), [], required: true);
+        carry.Complete("stock", Day, T0.AddMinutes(10), Quotes(1101, 1102), [], required: true,
+            new HashSet<string> { "1101", "1102" });
+
+        var late = T0 + IntradayCarryForward.MaxAge + TimeSpan.FromSeconds(1);
+        var result = carry.Complete("stock", Day, late, Quotes(1101, 1102), [], required: true,
+            new HashSet<string> { "1101", "1102" });
+
+        Assert.Equal(2, result.Count);
+        Assert.Equal(1, carry.LastReport.Expired);
+    }
+
+    /// <summary>有問卻悄悄沒回的代號，跟沒排到的代號分開計算。</summary>
+    [Fact]
+    public void 有問卻沒回的仍算悄悄消失沒問的算排程沿用()
+    {
+        var carry = new IntradayCarryForward();
+        var all = Enumerable.Range(2000, 20).ToArray();
+        carry.Complete("stock", Day, T0, Quotes(all), [], required: true);
+
+        var requested = all.Take(10).Select(ticker => ticker.ToString()).ToHashSet();
+        var result = carry.Complete(
+            "stock", Day, T0.AddMinutes(2), Quotes([.. all.Take(9)]), [], required: true, requested);
+
+        Assert.Equal(20, result.Count);
+        Assert.Equal(new IntradayCarryForward.CarryReport(0, 0, 1, 1, 10, 10), carry.LastReport);
+    }
+
+    // ───────── 通知門檻：分母是這一輪實際問的檔數；熱門層與過期另外看 ─────────
+
+    [Fact]
+    public void 整批缺漏比例以這一輪實際問的檔數為分母()
+    {
+        // 清單 2000 檔、這一輪只問 600 檔、缺 200 檔：200/600 = 33%，超過 25%。
+        var coverage = new IntradayStockCoverage(2000, 1900, new IntradayCarryForward.CarryReport(200, 200, 0, 0), Asked: 600);
+
+        Assert.True(coverage.HasExcessiveBatchLoss);
+        Assert.True(coverage.NeedsWarning);
+        Assert.True(coverage.CanPublish);
+    }
+
+    [Fact]
+    public void 熱門層缺漏超過一成就通知()
+    {
+        var ok = new IntradayStockCoverage(2000, 2000, new IntradayCarryForward.CarryReport(40, 40, 0, 0),
+            Asked: 800, HotAsked: 400, HotMissing: 40);
+        var bad = ok with { HotMissing = 41 };
+
+        Assert.False(ok.NeedsWarning);
+        Assert.True(bad.HasExcessiveHotLoss);
+        Assert.True(bad.NeedsWarning);
+    }
+
+    [Fact]
+    public void 超過十五分鐘沒更新的檔數過多就通知()
+    {
+        var coverage = new IntradayStockCoverage(2000, 1970,
+            new IntradayCarryForward.CarryReport(0, 0, 0, 0, 1500, 1479), Asked: 500);
+
+        Assert.True(coverage.HasExpiredQuotes);
+        Assert.True(coverage.NeedsWarning);
+        Assert.False((coverage with { Carry = new IntradayCarryForward.CarryReport(0, 0, 0, 0, 1500, 1480) }).HasExpiredQuotes);
     }
 
     private static IntradayQuote[] Quotes(params int[] tickers)

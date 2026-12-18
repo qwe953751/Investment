@@ -130,6 +130,9 @@ const exceptions = [];
 const missingBatchValues = new Map();
 const emerging = { getq30: 0, openApi: 0, dateMismatch: 0, failed: 0, fallbackWarnings: 0 };
 
+// 分層抓取（2026-12-18 起）：每輪一行，記問了幾檔、熱門幾檔、沿用最舊幾分鐘、估計速度。
+const tiered = { rounds: 0, fullRounds: 0, asked: [], hot: [], oldest: [], rates: [] };
+
 const bump = (map, key) => map.set(key, (map.get(key) ?? 0) + 1);
 
 function classifyFailure(message) {
@@ -274,6 +277,19 @@ for (const hop of hops.filter(candidate => candidate.collected)) {
             counters.carryVanishedUsed += Number(r[4]);
             continue;
         }
+
+        r = /分層抓取：本輪問 MIS (\d+) 檔（熱門 (\d+)、.*?最舊 ([\d.]+) 分鐘.*?估計每秒 ([\d.]+) 檔/.exec(message);
+
+        if (r) {
+            tiered.rounds++;
+            tiered.asked.push(Number(r[1]));
+            tiered.hot.push(Number(r[2]));
+            tiered.oldest.push(Number(r[3]));
+            tiered.rates.push(Number(r[4]));
+            continue;
+        }
+
+        if (/全市場抓取（/.test(message)) { tiered.fullRounds++; continue; }
 
         if (/^收工：/.test(message)) { summaries.push(`#${hop.id} ${message.trim()}`); continue; }
 
@@ -437,6 +453,17 @@ if (etfTotal === 0) {
         `中位數 ${med?.toFixed(0) ?? '—'} 秒、p90 ${p90?.toFixed(0) ?? '—'} 秒、超過 120 秒 ${over120}/${durations.length} 輪`
         + `（${BASELINE.old.label}：${BASELINE.old.medianSeconds} 秒／${BASELINE.old.p90Seconds} 秒／${BASELINE.old.overTwoMinutes}；`
         + `${BASELINE.wave2.label}：中位數 ${BASELINE.wave2.medianSeconds} 秒、${BASELINE.wave2.overTwoMinutes}）。`);
+}
+
+// 4b. 分層抓取（熱門股每輪、冷門股輪流；沿用的報價不得超過 15 分鐘）
+if (tiered.rounds + tiered.fullRounds > 0) {
+    const oldest = tiered.oldest.reduce((max, value) => Math.max(max, value), 0);
+    check(
+        '分層抓取',
+        oldest > 15 ? 'FAIL' : tiered.rounds === 0 ? 'WARN' : 'PASS',
+        `分層 ${tiered.rounds} 輪、全市場 ${tiered.fullRounds} 輪（含盤前與收盤）；每輪問 MIS 中位數 ${median(tiered.asked) ?? '—'} 檔`
+        + `（熱門 ${median(tiered.hot) ?? '—'}）；沿用的報價最舊 ${oldest.toFixed(1)} 分鐘（上限 15）；`
+        + `MIS 速度中位數每秒 ${median(tiered.rates)?.toFixed(1) ?? '—'} 檔。`);
 }
 
 // 5. 第一批逾時

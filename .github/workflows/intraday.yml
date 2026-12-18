@@ -70,6 +70,9 @@ jobs:
       TZ: Asia/Taipei
       INTRADAY_SOURCE: github-actions
       IntradayMis__Recovery: ${{ vars.INTRADAY_MIS_RECOVERY || 'false' }}
+      # 分層抓取（熱門股與持倉每輪問、冷門股輪流問，見 IntradayRefreshPlanner）。預設開啟；
+      # 出問題時把 repo 變數 INTRADAY_TIERED 設成 false，再 cancel 正在跑的那一棒，下一棒就回到每輪全市場。
+      IntradayTiering__Enabled: ${{ vars.INTRADAY_TIERED || 'true' }}
 
       # 提早 20 分鐘開跑：checkout、setup-dotnet、還原套件要幾分鐘，
       # 要讓第一輪快照落在 09:00 而不是 09:05。

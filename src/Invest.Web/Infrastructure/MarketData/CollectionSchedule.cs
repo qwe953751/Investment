@@ -97,4 +97,28 @@ public static class CollectionSchedule
 
         return new DateTimeOffset((now.Ticks / ticks + 1) * ticks, now.Offset);
     }
+
+    /// <summary>
+    /// 分層抓取時的下一輪：來得及就照 2 分鐘的格子；<b>超時</b>才改等下一個整分鐘，不再等到下一格。
+    /// MIS 慢的時候一輪常是 4～6 分鐘多一點，等到下一格會白白空掉最多 2 分鐘（2026-12-18）。
+    /// </summary>
+    /// <param name="startedAt">這一輪開始的時間。</param>
+    /// <param name="now">這一輪做完的時間。</param>
+    public static DateTimeOffset NextTieredRound(DateTimeOffset startedAt, DateTimeOffset now)
+    {
+        var planned = NextRound(NearestMinute(startedAt));
+
+        return now < planned ? planned : NextRound(now, TimeSpan.FromMinutes(1));
+    }
+
+    /// <summary>
+    /// 取最近的整分鐘。<c>Task.Delay</c> 常提早幾十毫秒醒來，09:00 那輪記到的是 08:59:59.98；
+    /// 不取整的話，會被當成盤前，下一格也會算成同一分鐘。
+    /// </summary>
+    public static DateTimeOffset NearestMinute(DateTimeOffset at)
+    {
+        var ticks = TimeSpan.TicksPerMinute;
+
+        return new DateTimeOffset((at.Ticks + ticks / 2) / ticks * ticks, at.Offset);
+    }
 }
