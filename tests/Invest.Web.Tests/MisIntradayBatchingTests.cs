@@ -56,60 +56,16 @@ public class MisIntradayBatchingTests
         Assert.Equal(stocks, batches.SelectMany(batch => batch).ToArray());
     }
 
-    /// <summary>四碼個股只受檔數上限限制（長度上限遠用不到），每批剛好 <see cref="MisIntradayClient.BatchSize"/> 檔。</summary>
+    /// <summary>四碼個股的批次數維持不變，切批方式的改動不能拖慢原本就正常的個股那一路。</summary>
     [Fact]
-    public void 四碼個股依檔數上限切批()
+    public void 四碼個股的批次數與原本相同()
     {
         var stocks = StockUniverse(1981);
 
         var batches = MisIntradayClient.BuildBatches(stocks, includeMarketIndices: true);
 
-        Assert.Equal((int)Math.Ceiling(stocks.Length / (double)MisIntradayClient.BatchSize), batches.Count);
-        Assert.All(batches, batch => Assert.True(batch.Length <= MisIntradayClient.BatchSize));
-    }
-
-    /// <summary>
-    /// 2026-12-18：MIS 一個請求內逐檔處理，開盤後一輪逐批送要 6～22 分鐘。
-    /// 全市場必須以小批次、有上限地並行送出，結果仍依原本順序合併。
-    /// </summary>
-    [Fact]
-    public async Task 全市場以小批次並行送出而且結果順序不變()
-    {
-        var stocks = StockUniverse(600);
-        var handler = new ConcurrencyTrackingHandler();
-        var client = new MisIntradayClient(new HttpClient(handler), NullLogger<MisIntradayClient>.Instance) { MinRequestSpacing = TimeSpan.Zero };
-
-        var snapshot = await client.GetQuotesAsync(stocks);
-
-        Assert.Equal(stocks.Select(stock => stock.Ticker), snapshot.Quotes.Select(quote => quote.Ticker));
-        Assert.Equal(2, snapshot.MarketIndices.Count);
-        Assert.Empty(snapshot.MissingTickers);
-        Assert.True(handler.MaxInFlight > 1, $"同時在途的請求只有 {handler.MaxInFlight} 個，沒有並行");
-        Assert.True(handler.MaxInFlight <= MisIntradayClient.MaxConcurrentRequests,
-            $"同時在途 {handler.MaxInFlight} 個，超過上限 {MisIntradayClient.MaxConcurrentRequests}");
-        Assert.All(handler.ChannelCounts, count => Assert.True(count <= MisIntradayClient.BatchSize + 2));
-    }
-
-    /// <summary>
-    /// 2026-12-18 本機每秒約 20 個請求連打後，證交所對該 IP 直接斷線數分鐘以上。
-    /// 並行時任兩個請求的開始時間仍要相隔 <see cref="MisIntradayClient.MinRequestSpacing"/>。
-    /// </summary>
-    [Fact]
-    public async Task 並行時請求開始時間仍保持最小間隔()
-    {
-        var stocks = StockUniverse(MisIntradayClient.BatchSize * 6);
-        var spacing = TimeSpan.FromMilliseconds(60);
-        var client = new MisIntradayClient(new HttpClient(new ConcurrencyTrackingHandler()), NullLogger<MisIntradayClient>.Instance)
-        {
-            MinRequestSpacing = spacing
-        };
-        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
-
-        var snapshot = await client.GetQuotesAsync(stocks);
-
-        Assert.Equal(stocks.Length, snapshot.Quotes.Count);
-        // 6 個請求之間有 5 段間隔；留兩成給計時器誤差。
-        Assert.True(stopwatch.Elapsed >= spacing * 5 * 0.8, $"只花了 {stopwatch.Elapsed.TotalMilliseconds:0} 毫秒");
+        Assert.Equal((int)Math.Ceiling(stocks.Length / 150d), batches.Count);
+        Assert.All(batches, batch => Assert.True(batch.Length <= 150));
     }
 
     [Fact]
@@ -117,7 +73,7 @@ public class MisIntradayBatchingTests
     {
         var etfs = MixedEtfUniverse();
         var handler = new LimitedMisHandler(ObservedMisLimit);
-        var client = new MisIntradayClient(new HttpClient(handler), NullLogger<MisIntradayClient>.Instance) { MinRequestSpacing = TimeSpan.Zero };
+        var client = new MisIntradayClient(new HttpClient(handler), NullLogger<MisIntradayClient>.Instance);
 
         var snapshot = await client.GetEtfQuotesAsync(etfs);
 
@@ -137,8 +93,8 @@ public class MisIntradayBatchingTests
     public async Task 上限變小時被拒的批次會拆半重送而不是整批略過()
     {
         var etfs = MixedEtfUniverse();
-        var handler = new LimitedMisHandler(100);
-        var client = new MisIntradayClient(new HttpClient(handler), NullLogger<MisIntradayClient>.Instance) { MinRequestSpacing = TimeSpan.Zero };
+        var handler = new LimitedMisHandler(700);
+        var client = new MisIntradayClient(new HttpClient(handler), NullLogger<MisIntradayClient>.Instance);
 
         var snapshot = await client.GetEtfQuotesAsync(etfs);
 
@@ -153,8 +109,8 @@ public class MisIntradayBatchingTests
     public async Task 拆批時指數只會讀一次()
     {
         var stocks = StockUniverse(600);
-        var handler = new LimitedMisHandler(100);
-        var client = new MisIntradayClient(new HttpClient(handler), NullLogger<MisIntradayClient>.Instance) { MinRequestSpacing = TimeSpan.Zero };
+        var handler = new LimitedMisHandler(700);
+        var client = new MisIntradayClient(new HttpClient(handler), NullLogger<MisIntradayClient>.Instance);
 
         var snapshot = await client.GetQuotesAsync(stocks);
 
@@ -169,7 +125,7 @@ public class MisIntradayBatchingTests
     {
         var client = new MisIntradayClient(
             new HttpClient(new LimitedMisHandler(5)),
-            NullLogger<MisIntradayClient>.Instance) { MinRequestSpacing = TimeSpan.Zero };
+            NullLogger<MisIntradayClient>.Instance);
 
         await Assert.ThrowsAsync<InvalidOperationException>(
             () => client.GetQuotesAsync(StockUniverse(10)));
@@ -231,10 +187,7 @@ public class MisIntradayBatchingTests
     /// </summary>
     private sealed class LimitedMisHandler(int limit) : HttpMessageHandler
     {
-        private int rejectedCount;
-
-        // 請求會並行送出，計數要用 Interlocked。
-        public int RejectedCount => Volatile.Read(ref rejectedCount);
+        public int RejectedCount { get; private set; }
 
         protected override Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
@@ -245,77 +198,10 @@ public class MisIntradayBatchingTests
 
             if (exCh.Length > limit)
             {
-                Interlocked.Increment(ref rejectedCount);
+                RejectedCount++;
                 return Task.FromResult(Json("""{"queryTime":{},"rtmessage":"參數不足","rtcode":"5001"}"""));
             }
 
-            return Task.FromResult(Json(MisReply.Quotes(exCh)));
-        }
-
-        private static HttpResponseMessage Json(string body) => new(HttpStatusCode.OK)
-        {
-            Content = new StringContent(body, Encoding.UTF8, "application/json")
-        };
-    }
-
-    /// <summary>記錄同時在途的最大請求數與每個請求的頻道數；每個請求稍等一下，讓並行看得出來。</summary>
-    private sealed class ConcurrencyTrackingHandler : HttpMessageHandler
-    {
-        private readonly Lock gate = new();
-        private readonly List<int> channelCounts = [];
-        private int inFlight;
-        private int maxInFlight;
-
-        public int MaxInFlight => Volatile.Read(ref maxInFlight);
-
-        public IReadOnlyList<int> ChannelCounts
-        {
-            get
-            {
-                lock (gate)
-                {
-                    return [.. channelCounts];
-                }
-            }
-        }
-
-        protected override async Task<HttpResponseMessage> SendAsync(
-            HttpRequestMessage request,
-            CancellationToken cancellationToken)
-        {
-            var exCh = System.Web.HttpUtility.ParseQueryString(request.RequestUri!.Query)["ex_ch"] ?? string.Empty;
-            lock (gate)
-            {
-                channelCounts.Add(exCh.Split('|', StringSplitOptions.RemoveEmptyEntries).Length);
-            }
-
-            var now = Interlocked.Increment(ref inFlight);
-            int seen;
-            while ((seen = Volatile.Read(ref maxInFlight)) < now
-                && Interlocked.CompareExchange(ref maxInFlight, now, seen) != seen)
-            {
-            }
-
-            try
-            {
-                await Task.Delay(20, cancellationToken);
-                return new HttpResponseMessage(HttpStatusCode.OK)
-                {
-                    Content = new StringContent(MisReply.Quotes(exCh), Encoding.UTF8, "application/json")
-                };
-            }
-            finally
-            {
-                Interlocked.Decrement(ref inFlight);
-            }
-        }
-    }
-
-    /// <summary>仿 MIS 的正常回應：每個頻道回一筆報價（指數頻道 t00／o00 回指數）。</summary>
-    private static class MisReply
-    {
-        public static string Quotes(string exCh)
-        {
             var items = exCh.Split('|', StringSplitOptions.RemoveEmptyEntries).Select(channel =>
             {
                 var exchange = channel[..3];
@@ -334,13 +220,18 @@ public class MisIntradayBatchingTests
                     };
             }).ToArray();
 
-            return JsonSerializer.Serialize(new
+            return Task.FromResult(Json(JsonSerializer.Serialize(new
             {
                 msgArray = items,
                 rtmessage = "OK",
                 rtcode = "0000"
-            });
+            })));
         }
+
+        private static HttpResponseMessage Json(string body) => new(HttpStatusCode.OK)
+        {
+            Content = new StringContent(body, Encoding.UTF8, "application/json")
+        };
     }
 }
 
@@ -378,9 +269,18 @@ public class MisIntradayFailureToleranceTests
     public async Task 失敗的批次在重試成功後不會被記為缺席()
     {
         var universe = StockUniverse(600);
-        var first = 1;
-        // 整輪只有第一個請求回空白，重試就好了（請求並行送出，用 Interlocked 判斷誰是第一個）。
-        var handler = new ScriptedHandler(_ => Interlocked.Exchange(ref first, 0) == 1 ? Reply.Blank : Reply.Ok);
+        var first = true;
+        var handler = new ScriptedHandler(_ =>
+        {
+            // 整輪只有第一個請求回空白，重試就好了。
+            if (first)
+            {
+                first = false;
+                return Reply.Blank;
+            }
+
+            return Reply.Ok;
+        });
 
         var snapshot = await NewClient(handler).GetQuotesAsync(universe);
 
@@ -404,14 +304,11 @@ public class MisIntradayFailureToleranceTests
 
     [Theory]
     [InlineData(0)]
-    [InlineData(2)]
-    public async Task 復原模式只列出失敗的那幾批且其餘報價順序不變(int failedBatchOffset)
+    [InlineData(50)]
+    public async Task 復原拆成兩半時只列出失敗的半批(int failedOffset)
     {
         var universe = StockUniverse(100);
-        // 連續兩批失敗（40 檔，超過兩成五所以不補抓），其他批次照常收下。
-        var failed = universe.Skip(failedBatchOffset * MisIntradayClient.BatchSize)
-            .Take(MisIntradayClient.BatchSize * 2)
-            .ToHashSet();
+        var failed = universe.Skip(failedOffset).Take(50).ToHashSet();
         var handler = new ScriptedHandler(channels =>
             failed.Any(item => channels.Contains(item.Ticker, StringComparison.Ordinal)) ? Reply.Blank : Reply.Ok);
         var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
@@ -420,8 +317,7 @@ public class MisIntradayFailureToleranceTests
         }).Build();
         var client = new MisIntradayClient(new HttpClient(handler), NullLogger<MisIntradayClient>.Instance, config)
         {
-            RetryDelayUnit = TimeSpan.Zero,
-            MinRequestSpacing = TimeSpan.Zero
+            RetryDelayUnit = TimeSpan.Zero
         };
 
         var snapshot = await client.GetQuotesAsync(universe);
@@ -484,32 +380,25 @@ public class MisIntradayFailureToleranceTests
     }
 
     [Fact]
-    public async Task 復原模式補抓少量缺席代號後全市場驗證資料仍完整()
+    public async Task 復原模式遇到大型請求回空白時直接拆成小批並保留全市場驗證資料()
     {
         var universe = StockUniverse(200);
-        var flaky = universe[57].Ticker;
-        var failuresLeft = 3;
-        var handler = new ScriptedHandler(channels =>
-            channels.Contains(flaky, StringComparison.Ordinal) && Interlocked.Decrement(ref failuresLeft) >= 0
-                ? Reply.Blank
-                : Reply.Ok);
+        var handler = new ScriptedHandler(channels => channels.Split('|').Length > 52 ? Reply.Blank : Reply.Ok);
         var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["IntradayMis:Recovery"] = "true"
         }).Build();
         var client = new MisIntradayClient(new HttpClient(handler), NullLogger<MisIntradayClient>.Instance, config)
         {
-            RetryDelayUnit = TimeSpan.Zero,
-            MinRequestSpacing = TimeSpan.Zero
+            RetryDelayUnit = TimeSpan.Zero
         };
 
         var snapshot = await client.GetQuotesAsync(universe);
 
+        Assert.Equal(universe.Select(item => item.Ticker), snapshot.Quotes.Select(quote => quote.Ticker));
         Assert.Empty(snapshot.MissingTickers);
-        Assert.Equal(2, snapshot.MarketIndices.Count);
-        Assert.Equal(universe.Select(item => item.Ticker).Order(), snapshot.Quotes.Select(quote => quote.Ticker).Order());
-        // 主要一輪三次都失敗，補抓再問一次才成功。
-        Assert.Equal(4, handler.CallsFor(channels => channels.Contains(flaky, StringComparison.Ordinal)));
+        Assert.Equal(2, handler.CallsFor(channels => channels.Split('|').Length > 52));
+        Assert.Equal(4, handler.CallsFor(channels => channels.Split('|').Length <= 52));
     }
 
     [Fact]
@@ -529,8 +418,7 @@ public class MisIntradayFailureToleranceTests
         }).Build();
         var client = new MisIntradayClient(new HttpClient(handler), NullLogger<MisIntradayClient>.Instance, config)
         {
-            RetryDelayUnit = TimeSpan.Zero,
-            MinRequestSpacing = TimeSpan.Zero
+            RetryDelayUnit = TimeSpan.Zero
         };
 
         var snapshot = await client.GetQuotesAsync(universe);
@@ -545,8 +433,7 @@ public class MisIntradayFailureToleranceTests
         new HttpClient(handler),
         NullLogger<MisIntradayClient>.Instance)
     {
-        RetryDelayUnit = TimeSpan.Zero,
-            MinRequestSpacing = TimeSpan.Zero
+        RetryDelayUnit = TimeSpan.Zero
     };
 
     private static (Market Market, string Ticker)[] StockUniverse(int count)
@@ -562,27 +449,16 @@ public class MisIntradayFailureToleranceTests
     /// <summary>依 ex_ch 內容決定這個請求回正常報價還是一串空白行，並記錄每個請求。</summary>
     private sealed class ScriptedHandler(Func<string, Reply> decide) : HttpMessageHandler
     {
-        // 請求會並行送出，紀錄要上鎖。
-        private readonly Lock gate = new();
         private readonly List<string> requests = [];
 
-        public int CallsFor(Func<string, bool> predicate)
-        {
-            lock (gate)
-            {
-                return requests.Count(predicate);
-            }
-        }
+        public int CallsFor(Func<string, bool> predicate) => requests.Count(predicate);
 
         protected override Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
             CancellationToken cancellationToken)
         {
             var exCh = System.Web.HttpUtility.ParseQueryString(request.RequestUri!.Query)["ex_ch"] ?? string.Empty;
-            lock (gate)
-            {
-                requests.Add(exCh);
-            }
+            requests.Add(exCh);
 
             if (decide(exCh) == Reply.Blank)
             {

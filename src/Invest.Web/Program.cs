@@ -142,11 +142,10 @@ builder.Services.AddSingleton<TopicEditStore>();
 builder.Services.AddSingleton<TopicSheetCacheStore>();
 
 builder.Services.AddHttpClient<StockUniverseClient>(ConfigureQuoteClient);
-// MIS 連線要重用。2026-10-06 實測：曾試過把閒置 20 秒的連線丟掉、每輪重新連線，
+// MIS 連線沿用預設的連線池。2026-10-06 實測：曾試過把閒置 20 秒的連線丟掉、每輪重新連線，
 // 結果每輪第一批請求有八成卡滿 15 秒逾時（舊連線池約兩到三成），整輪中位數從 88 秒拉長到 123 秒，已還原。
-// 2026-12-18 起改成小批次並行，連線閒置上限拉長到 5 分鐘，DNS 由 MisConnectionFactory 快取並備援。
-builder.Services.AddHttpClient<MisIntradayClient>(ConfigureQuoteClient)
-    .ConfigurePrimaryHttpMessageHandler(MisConnectionFactory.CreatePrimaryHandler);
+// 重用中的連線反而比每輪重新建立可靠。
+builder.Services.AddHttpClient<MisIntradayClient>(ConfigureQuoteClient);
 builder.Services.AddHttpClient<EmergingIntradayClient>(ConfigureQuoteClient);
 builder.Services.AddHttpClient<IntradaySnapshotPublisher>()
     .ConfigurePrimaryHttpMessageHandler(IntradaySnapshotPublisher.CreatePrimaryHandler);
