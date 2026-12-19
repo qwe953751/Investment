@@ -15244,7 +15244,12 @@ function makeAssetHoldings(view) {
     table.append(
         makeAssetHoldingTableHead(),
         body);
-    section.append(table, makeAssetHoldingEditor(view));
+    // 表格的最小寬度可能大於卡片（長名稱、大金額、較窄的桌機視窗）：只在卡片內橫向捲動，
+    // 不讓後面的欄位溢出、壓到右側的截圖上傳區。
+    const tableScroll = document.createElement('div');
+    tableScroll.className = 'asset-holdings-table-scroll';
+    tableScroll.append(table);
+    section.append(tableScroll, makeAssetHoldingEditor(view));
     return section;
 }
 

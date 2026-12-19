@@ -2858,8 +2858,50 @@ body {
 
 .asset-account-lower {
     display: grid;
-    grid-template-columns: minmax(0, 1.35fr) minmax(300px, .65fr);
+    grid-template-columns: minmax(0, 1fr) 300px;
     gap: 18px;
+}
+
+/* 辨識完成、要逐列校對時，右側才需要較寬的空間；平常把寬度留給九欄的持倉表。 */
+.asset-account-lower:has(.asset-screenshot-review) {
+    grid-template-columns: minmax(0, 1.35fr) minmax(300px, .65fr);
+}
+
+/* 持倉表放不下時只在卡片內橫向捲動，不可溢出壓到右側的截圖上傳區。 */
+.asset-holdings-table-scroll {
+    overflow-x: auto;
+}
+
+/* 新增持倉的輸入框不可超出自己的欄位、壓到右邊的說明文字。 */
+.asset-account-holdings > .asset-editor-form input {
+    box-sizing: border-box;
+    width: 100%;
+    min-width: 0;
+}
+
+/* 720px 以下由表格自己橫向捲動（見下方手機版規則），這裡只調桌機與平板。 */
+@media (min-width: 721px) {
+    .asset-holdings-table-scroll .asset-preview-table th,
+    .asset-holdings-table-scroll .asset-preview-table td {
+        padding-inline: 9px;
+    }
+
+    /* 名稱欄可換行，但要保底寬度，避免被擠成一個字一行。 */
+    .asset-holdings-table-scroll .asset-preview-table th:nth-child(2),
+    .asset-holdings-table-scroll .asset-preview-table td:nth-child(2) {
+        min-width: 84px;
+    }
+
+    /* 需要捲動時，刪除鈕仍固定在右緣，不會被捲到看不見。 */
+    .asset-holdings-table-scroll .asset-preview-table th:nth-child(9),
+    .asset-holdings-table-scroll .asset-preview-table td:nth-child(9) {
+        position: sticky;
+        right: 0;
+    }
+
+    .asset-holdings-table-scroll .asset-preview-table td:nth-child(9) {
+        background: var(--surface);
+    }
 }
 
 .asset-account-holdings,
@@ -6244,8 +6286,9 @@ body.revenue-kline-preview-active .kline-popover {
         grid-template-columns: repeat(2, minmax(0, 1fr));
     }
 
-    .asset-account-lower {
-        grid-template-columns: 1fr;
+    .asset-account-lower,
+    .asset-account-lower:has(.asset-screenshot-review) {
+        grid-template-columns: minmax(0, 1fr);
     }
 
     .market-heat-panel {
