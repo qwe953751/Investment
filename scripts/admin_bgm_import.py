@@ -144,7 +144,7 @@ def download_and_convert(url: str, destination: pathlib.Path) -> str:
     with tempfile.TemporaryDirectory(prefix="bgm-import-") as folder:
         work = pathlib.Path(folder)
         command = [
-            sys.executable, "-m", "yt_dlp", "--no-config", "--no-playlist",
+            sys.executable, "-m", "yt_dlp", "--no-config", "--js-runtimes", "node", "--no-playlist",
             "--playlist-items", "1",
             # Instagram Reels can omit duration metadata; ffprobe validates the actual file below.
             "--max-filesize", str(MAX_SOURCE_BYTES), "--match-filter", f"duration <=? {MAX_SECONDS}",
