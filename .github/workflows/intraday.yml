@@ -308,7 +308,49 @@ jobs:
               return 0
           }
 
+          # 美股、日韓流程準時派工（它們自己的 cron 常晚 3～23 小時，只當備援）。
+          # 參數：workflow 檔名、星期範圍（1＝週一）、派工起訖時刻、從幾點起的 run 算今天的、名稱。
+          maybe_kick_market() {
+              local file=$1 first_day=$2 last_day=$3 from=$4 to=$5 since=$6 label=$7
+              local d h now last decision
+              d=$(date +%u); h=$(date +%H%M)
+              [ "$d" -ge "$first_day" ] && [ "$d" -le "$last_day" ] || return 0
+              [ "$h" -ge "$from" ] && [ "$h" -lt "$to" ] || return 0
+
+              # 剛派工的 run 不一定馬上查得到；20 分鐘內不重複問。
+              now=$(date +%s)
+              last=$(cat "$RUNNER_TEMP/kicked-$file" 2>/dev/null || echo 0)
+              [ $(( now - last )) -ge 1200 ] || return 0
+
+              if ! decision=$(node scripts/market-run-gate.mjs --repository "$GITHUB_REPOSITORY" \
+                      --workflow "$file" --business-date "$(date +%F)" --since "$since") \
+                  || [ -z "$decision" ]; then
+                  echo "::warning::查不到${label}的執行狀態，下一次醒來再檢查。"
+                  return 0
+              fi
+              [ "$(echo "$decision" | jq -r '.dispatch')" = 'true' ] || return 0
+
+              echo "台北 $(date '+%F %T')：派工${label}（$(echo "$decision" | jq -r '.reason')）。"
+              if gh api --method POST \
+                  "repos/$GITHUB_REPOSITORY/actions/workflows/$file/dispatches" -f ref=main; then
+                  echo "$now" > "$RUNNER_TEMP/kicked-$file"
+              else
+                  echo "::warning::派工${label}失敗，下一次醒來再試。"
+              fi
+              return 0
+          }
+
+          maybe_kick_markets() {
+              # 美股：台北週二～週六。07:30 派工，流程自己等到 10:30（接力鏈 08:40 起在收台股，沒空派工）。
+              maybe_kick_market us-daily-snapshot.yml 2 6 0730 2000 07:30 '美股盤後快照'
+              # 日韓盤中：07:30 派工，流程自己等到 07:50；06:30 的 cron 若準時送到就不重複。
+              maybe_kick_market asia-market-overview-intraday.yml 1 5 0730 1330 06:00 '日韓盤中快照'
+              # 日韓盤後：兩地收盤後 3 小時。
+              maybe_kick_market asia-market-overview-daily.yml 1 5 1730 2300 17:30 '日韓盤後快取'
+          }
+
           # 配息排程只看台北日曆與去重狀態，不看星期／休市日／行情收集模式。
+          maybe_kick_markets
           maybe_kick_etf_dividends
 
           if in_session; then
@@ -364,6 +406,7 @@ jobs:
               now=$(date +%s)
 
               # 必須在退場邊界先留一次派工機會，避免剛跨 07:30 就交給下一棒。
+              maybe_kick_markets
               maybe_kick_etf_dividends
 
               if [ "$now" -ge "$retire" ]; then

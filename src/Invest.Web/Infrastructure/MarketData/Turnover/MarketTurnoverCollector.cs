@@ -24,7 +24,11 @@ public sealed class MarketTurnoverCollector(
             try
             {
                 var collectedAt = now ?? DateTimeOffset.UtcNow;
-                var tradingDate = ToMarketDate(market, collectedAt);
+                // 盤後排行屬於「最近一個已收盤的交易日」，跟流程幾點啟動無關；盤中才是當地的今天。
+                // 日期只決定要核對哪一天：來源資料不是那一天時，下面的涵蓋檢查照樣會拒絕。
+                var tradingDate = isFinal
+                    ? MarketTurnoverTradingDates.LatestCompleted(market, collectedAt)
+                    : ToMarketDate(market, collectedAt);
                 // 2026-09-19 事故：手動在週六觸發收集，把週五收盤資料標成週六日期寫進
                 // data 分支與 Storage。週末與交易所休市日都必須在來源呼叫前擋下，否則
                 // Yahoo 會回傳上一個交易日的數值，卻被這裡貼上今天的日期。
@@ -50,7 +54,17 @@ public sealed class MarketTurnoverCollector(
                 // 否則會把同一天的臨時列反覆提交到 git 並放大快取流量。
                 if (isFinal)
                 {
-                    await store.SaveAsync(snapshot, cancellationToken);
+                    // 同一天重跑、排行又完全相同時保留原檔：只差擷取時間的新版本會讓 data 多一個提交，
+                    // 並多觸發一次網站發布。
+                    var existing = await store.LoadAsync(market, tradingDate, cancellationToken);
+                    if (existing is { IsFinal: true } && existing.Rows.SequenceEqual(snapshot.Rows))
+                    {
+                        snapshot = existing;
+                    }
+                    else
+                    {
+                        await store.SaveAsync(snapshot, cancellationToken);
+                    }
                 }
                 var publishResult = await publisher.PublishAsync(snapshot, cancellationToken);
                 if (!isFinal && !publishResult.Published)

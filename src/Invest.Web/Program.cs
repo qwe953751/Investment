@@ -89,7 +89,7 @@ if (command == "asset-formulas")
 }
 var isConsoleCommand =
     command == "backfill-periods" ||
-    command is "backfill" or "backfill-bars" or "backfill-index-weights" or "backfill-etfs" or "backfill-emerging" or "backfill-tdr" or "backfill-reference" or "close-coverage" or "verify-kline-cache" or "backfill-us" or "backfill-overview" or "crypto-overview" or "market-overview-intraday" or "market-turnover" or "backfill-turnover" or "sync-revenue-filings" or "verify-us-freshness" or "export" or "intraday" or "backfill-intraday-heat" or "backfill-intraday-topic"
+    command is "backfill" or "backfill-bars" or "backfill-index-weights" or "backfill-etfs" or "backfill-emerging" or "backfill-tdr" or "backfill-reference" or "close-coverage" or "verify-kline-cache" or "backfill-us" or "backfill-overview" or "crypto-overview" or "market-overview-intraday" or "market-turnover" or "backfill-turnover" or "verify-turnover" or "sync-revenue-filings" or "verify-us-freshness" or "export" or "intraday" or "backfill-intraday-heat" or "backfill-intraday-topic"
         or "market-structure-intraday-audit" or "market-structure-audit" or "repair-market-indices" or "rebuild-market-structure" or "rebuild-intraday-ranking" or "sync" or "sync-fx" or "verify" or "status" or "curve" or "revenue" or "material-events" or "alert" or "alert-clear" or "ocr-poc" or "ocr-worker" or "market-day" or "export-market-calendar" or "import-asset-operation-sheet" or "etf-dividends";
 
 string[] hostArgs = isConsoleCommand || command == "asset-preview" ? [] : args;
@@ -492,6 +492,12 @@ if (command is "market-turnover")
 if (command is "backfill-turnover")
 {
     await RunMarketTurnoverBackfillAsync(app.Services, args);
+    return;
+}
+
+if (command is "verify-turnover")
+{
+    await RunMarketTurnoverCheckAsync(app.Services, args);
     return;
 }
 
@@ -2983,6 +2989,28 @@ static async Task RunMarketTurnoverAsync(IServiceProvider services, string[] arg
     // 提交與 Supabase 同步——2026-09-15 起這裡的例外讓美股快取落後 7 天、日韓落後
     // 4 天，卻沒有任何一項失敗跟這些既有功能本身有關。缺資料的市場已經在上面
     // 印出警告，指令本身不再視為失敗。
+}
+
+/// <summary>
+/// 檢查各市場最近一個已收盤交易日的成交排行有沒有存到。收集指令刻意不因缺市場而失敗
+/// （不能擋住行情回補），所以漏收時整輪仍是綠燈；workflow 用這個指令的結果決定警報。
+/// </summary>
+static async Task RunMarketTurnoverCheckAsync(IServiceProvider services, string[] args)
+{
+    using var scope = services.CreateScope();
+    var store = scope.ServiceProvider.GetRequiredService<MarketTurnoverStore>();
+
+    foreach (var market in ParseMarketOverviewMarkets(args) ?? ["us", "jp", "kr"])
+    {
+        var expected = MarketTurnoverTradingDates.LatestCompleted(market, DateTimeOffset.UtcNow);
+        var saved = await store.LoadAsync(market, expected) is not null;
+        Console.WriteLine($"{market} {expected:yyyy-MM-dd} 成交排行：{(saved ? "已保存" : "沒有收到")}。");
+
+        if (!saved)
+        {
+            Environment.ExitCode = 1;
+        }
+    }
 }
 
 /// <summary>

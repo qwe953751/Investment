@@ -28,6 +28,8 @@ name: 每日美股快照
 
 on:
   schedule:
+    # 備援。平常由盤中接力鏈（intraday.yml）在台北 07:30 準時派工；GitHub schedule 常晚 3～23 小時。
+    #
     # UTC 23:30、週一到五。刻意選在還沒跨過 ET 午夜的時間點觸發，
     # 讓 UTC 星期幾直接等於 ET 星期幾（此時 ET 還是週一到五的白天/傍晚），
     # 不需要另外處理「UTC 已經是週二但 ET 還是週一」的星期偏移。
@@ -48,7 +50,31 @@ concurrency:
   group: us-daily-snapshot
 
 jobs:
+  # 台北 21:00～07:00 涵蓋美股整個交易時段與剛收盤的時間。這時抓會把盤中數字當成收盤存進快取；
+  # 午夜後才送到的排程還會在 runner 裡等到 10:30，超過上限而被取消。
+  # 晚到這個時段的排程直接結束，由隔天早上的場次一起補（日線每次都重抓，不會漏）。
+  gate:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.window.outputs.run }}
+    steps:
+      - name: 確認現在不是美股交易時段
+        id: window
+        env:
+          TZ: Asia/Taipei
+          SKIP_WAIT: ${{ inputs.skip-wait }}
+        run: |
+          now=$(date +%H%M)
+          if [ "$SKIP_WAIT" != 'true' ] && { [ "$now" -ge 2100 ] || [ "$now" -lt 0700 ]; }; then
+              echo "::notice::台北 $now 美股當天日線尚未完成，這一輪不執行，由早上的場次更新。"
+              echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+              echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
   snapshot:
+    needs: gate
+    if: ${{ needs.gate.outputs.run == 'true' }}
     runs-on: ubuntu-latest
     # cron 在 UTC 23:30 觸發 ＝ 台北 07:30，進場到台北 10:30 最多要睡 3 小時，
     # 加上回補（有節流延遲）與同步，四小時留得住餘裕。
@@ -114,6 +140,13 @@ jobs:
       - name: 回補美股成交金額前 20
         continue-on-error: true
         run: dotnet run -c Release --project src/Invest.Web -- market-turnover --markets us
+
+      # 上一步允許失敗，漏收時整輪仍是綠燈；這裡讀檔確認最近一個已收盤交易日真的存到了。
+      - name: 檢查美股成交排行
+        id: turnover
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: dotnet run -c Release --project src/Invest.Web -- verify-turnover --markets us
 
       - name: 保存行情快取
         id: cache
@@ -228,4 +261,17 @@ jobs:
               dotnet run -c Release --project src/Invest.Web -- alert "美股資料新鮮度" warning \
                   "美股個股或市場總覽還沒有今天預期的收盤資料，可能是 Yahoo Finance 還沒更新，也可能是美股假日（本檢查不接假日日曆）。" \
                   "$RUN_URL"
+          fi
+
+      - name: 更新「美股成交排行」警報
+        if: ${{ always() && (steps.turnover.outcome == 'success' || steps.turnover.outcome == 'failure') }}
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ '${{ steps.turnover.outcome }}' = 'success' ]; then
+              dotnet run -c Release --project src/Invest.Web -- alert-clear "美股成交排行"
+          else
+              dotnet run -c Release --project src/Invest.Web -- alert "美股成交排行" warning \
+                  "美股最近一個交易日的成交金額前 20 沒有收到，可用「補抓歷史資料」補上；個股與指數不受影響。" "$RUN_URL"
           fi

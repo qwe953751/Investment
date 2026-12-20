@@ -7,13 +7,14 @@ name: 日韓市場總覽盤後快取
 
 on:
   schedule:
-    # UTC 06:00 = 台北 14:00 排隊；GitHub schedule 實際常延遲數小時（見 TODO #13），
-    # 提早排隊只是多買緩衝，內部仍會等到 17:30 才真正開始抓，不會提前抓到未公布的行情。
-    - cron: '0 6 * * 1-5'
+    # 備援。平常由盤中接力鏈（intraday.yml）在台北 17:30 準時派工；GitHub schedule 常晚 3～15 小時。
+    # 原本 14:00 就排隊、在 runner 裡等到 17:30，準時送到時要等 210 分鐘，反而超過 150 分鐘上限而被取消
+    # （2026-12 的 13 次排程被取消 10 次）。現在 17:30 才排，不再等待。
+    - cron: '30 9 * * 1-5'
   workflow_dispatch:
     inputs:
       skip-wait:
-        description: 跳過等待，立刻回補（診斷用）
+        description: 不看時段，立刻回補（診斷用）
         type: boolean
         default: false
 
@@ -26,9 +27,32 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  backfill:
+  # 台北 08:00～17:30 日韓還在交易或當天日線尚未公布，這時抓會把盤中數字當成收盤存進快取。
+  # 晚到這個時段的排程直接結束，由當天 17:30 的場次一起補（日線每次都重抓，不會漏）。
+  gate:
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    outputs:
+      run: ${{ steps.window.outputs.run }}
+    steps:
+      - name: 確認現在不是日韓交易時段
+        id: window
+        env:
+          TZ: Asia/Taipei
+          SKIP_WAIT: ${{ inputs.skip-wait }}
+        run: |
+          now=$(date +%H%M)
+          if [ "$SKIP_WAIT" != 'true' ] && [ "$(date +%u)" -le 5 ] && [ "$now" -ge 0800 ] && [ "$now" -lt 1730 ]; then
+              echo "::notice::台北 $now 日韓當天日線尚未完成，這一輪不執行，由 17:30 的場次更新。"
+              echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+              echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  backfill:
+    needs: gate
+    if: ${{ needs.gate.outputs.run == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
     env:
       TZ: Asia/Taipei
 
@@ -47,15 +71,6 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: 等到台北 17:30
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.skip-wait != true }}
-        run: |
-          target=$(date -d '17:30' +%s)
-          wait=$(( target - $(date +%s) ))
-          if [ "$wait" -gt 0 ]; then
-              sleep "$wait"
-          fi
-
       - name: 回補日韓市場總覽日線
         run: dotnet run -c Release --project src/Invest.Web -- backfill-overview --markets jp,kr
 
@@ -63,6 +78,12 @@ jobs:
       - name: 回補日韓成交金額前 20
         continue-on-error: true
         run: dotnet run -c Release --project src/Invest.Web -- market-turnover --markets jp,kr
+
+      # 上一步允許失敗，漏收時整輪仍是綠燈；這裡讀檔確認最近一個已收盤交易日真的存到了。
+      - name: 檢查日韓成交排行
+        id: turnover
+        continue-on-error: true
+        run: dotnet run -c Release --project src/Invest.Web -- verify-turnover --markets jp,kr
 
       - name: 保存日韓市場總覽快取
         id: save
@@ -120,3 +141,29 @@ jobs:
           gh api --method POST "repos/$GITHUB_REPOSITORY/actions/workflows/daily-snapshot.yml/dispatches" \
               -f ref="$GITHUB_REF_NAME" \
               -f 'inputs[publish-only]=true'
+
+      - name: 更新網站上的警報
+        if: always()
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ '${{ job.status }}' = 'success' ]; then
+              dotnet run -c Release --project src/Invest.Web -- alert-clear "日韓盤後行情"
+          else
+              dotnet run -c Release --project src/Invest.Web -- alert "日韓盤後行情" error \
+                  "這一輪有步驟失敗，日韓行情可能還停在前一個交易日。" "$RUN_URL"
+          fi
+
+      - name: 更新「日韓成交排行」警報
+        if: ${{ always() && (steps.turnover.outcome == 'success' || steps.turnover.outcome == 'failure') }}
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ '${{ steps.turnover.outcome }}' = 'success' ]; then
+              dotnet run -c Release --project src/Invest.Web -- alert-clear "日韓成交排行"
+          else
+              dotnet run -c Release --project src/Invest.Web -- alert "日韓成交排行" warning \
+                  "日股或韓股最近一個交易日的成交金額前 20 沒有收到，可用「補抓歷史資料」補上；指數與類股不受影響。" "$RUN_URL"
+          fi
