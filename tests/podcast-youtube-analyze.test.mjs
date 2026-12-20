@@ -10,6 +10,29 @@ const edgeSource = fs.readFileSync(path.join(root, 'supabase/functions/podcast-y
 const configToml = fs.readFileSync(path.join(root, 'supabase/config.toml'), 'utf8');
 const siteSource = fs.readFileSync(path.join(root, 'src/Invest.Web/Infrastructure/StaticSite/Assets/site.js'), 'utf8');
 const cssSource = fs.readFileSync(path.join(root, 'src/Invest.Web/Infrastructure/StaticSite/Assets/site.css'), 'utf8');
+const htmlSource = fs.readFileSync(path.join(root, 'src/Invest.Web/Infrastructure/StaticSite/Assets/index.html'), 'utf8');
+const promptMigrationSql = fs.readFileSync(path.join(root, 'db/079_podcast_prompts.sql'), 'utf8');
+
+const EXPECTED_DEFAULT_GOOAYE_PROMPT = [
+    '你是一位專業的產業與投資研究員。請根據這份上傳的音訊來源，產出一份結構嚴謹、細節豐富的「深度解析報告」，請包含以下章節：',
+    '',
+    '1. 【核心主題與市場背景】',
+    '   - 本集探討的主要市場現象或核心議題是什麼？',
+    '',
+    '2. 【主要論點與邏輯推演】',
+    '   - 主講者提出了哪些關鍵觀點？',
+    '   - 支持這些觀點的事實、數據或產業邏輯為何？',
+    '',
+    '3. 【具體產業、標的與操作思維】（若有提及）',
+    '   - 節目中具體提及的產業趨勢、個股/標的觀察與評價。',
+    '   - 主講者的部位配置邏輯、停損/停利思維或風險提示。',
+    '',
+    '4. 【Q&A 精華整理】（若該集有聽眾問答）',
+    '   - 條列重要問題與主講者的核心回覆邏輯。',
+    '',
+    '5. 【總結與行動啟示】',
+    '   - 提煉 3~5 點能應用於實際決策的核心啟示。'
+].join('\n');
 
 const SAMPLE_GEMINI_RESULT = {
     episode: 'EP724',
@@ -54,6 +77,7 @@ function createEdgeHarness({
         { name: 'models/gemini-2.5-flash-lite', supportedGenerationMethods: ['generateContent'] }
     ],
     geminiHandler = null,
+    savedPrompt = null,
     envOverrides = {}
 } = {}) {
     const calls = [];
@@ -86,6 +110,12 @@ function createEdgeHarness({
             }
             if (target.endsWith('/rest/v1/rpc/site_session_is_current')) {
                 return Response.json(sessionStatus === 200, { status: sessionStatus });
+            }
+            if (target.includes('/rest/v1/podcast_prompts?')) {
+                const rows = typeof savedPrompt === 'string' && savedPrompt.length > 0
+                    ? [{ content: savedPrompt }]
+                    : [];
+                return Response.json(rows, { status: 200 });
             }
             if (target.startsWith('https://www.youtube.com/oembed')) {
                 return oembedStatus === 200
@@ -311,4 +341,87 @@ test('60s notes background refresh and passive renderNotes must not wipe an open
         siteSource,
         /const keepOpenImportPanel = !podcastPreview\.hidden\s*&& isPodcastImportPanelBusyOrOpen\(\)\s*&& podcastPreview\.querySelector\('\.podcast-preview-import-panel:not\(\[hidden\]\)'\) !== null;/
     );
+    // 60s refreshNotes must also skip gooaye-prompt tab
+    assert.match(siteSource, /podcastPreviewTabKey\(\) !== 'gooaye-prompt'/);
+});
+
+test('Edge Function uses database-saved prompt, falls back to request prompt and default prompt, and rejects invalid prompts', async () => {
+    const dbCustomPrompt = '你是資深半導體研究員，請聚焦 CoWoS 與 ASIC 供應鏈產能變化。';
+    const dbHarness = createEdgeHarness({ savedPrompt: dbCustomPrompt });
+    const dbResp = await dbHarness.handler(makeRequest({
+        url: 'https://youtu.be/okDII8G-uvo',
+        prompt: '這段應被資料庫最新版本覆蓋'
+    }));
+    assert.equal(dbResp.status, 200);
+    const dbData = await dbResp.json();
+    assert.equal(dbData.meta.promptSource, 'database');
+    const dbGeminiCall = dbHarness.calls.find(call => call.url.includes(':generateContent'));
+    const dbPayload = JSON.parse(dbGeminiCall.options.body);
+    assert.match(dbPayload.contents[0].parts[1].text, /你是資深半導體研究員，請聚焦 CoWoS 與 ASIC 供應鏈產能變化。/);
+
+    const reqCustomPrompt = '請著重整理美股科技巨頭資本支出與台灣供應鏈受惠族群。';
+    const reqHarness = createEdgeHarness({ savedPrompt: null });
+    const reqResp = await reqHarness.handler(makeRequest({
+        url: 'https://youtu.be/okDII8G-uvo',
+        prompt: reqCustomPrompt
+    }));
+    assert.equal(reqResp.status, 200);
+    const reqData = await reqResp.json();
+    assert.equal(reqData.meta.promptSource, 'request');
+    const reqGeminiCall = reqHarness.calls.find(call => call.url.includes(':generateContent'));
+    const reqPayload = JSON.parse(reqGeminiCall.options.body);
+    assert.match(reqPayload.contents[0].parts[1].text, /請著重整理美股科技巨頭資本支出與台灣供應鏈受惠族群。/);
+
+    const defaultHarness = createEdgeHarness({ savedPrompt: null });
+    const defaultResp = await defaultHarness.handler(makeRequest({ url: 'https://youtu.be/okDII8G-uvo' }));
+    assert.equal(defaultResp.status, 200);
+    const defaultData = await defaultResp.json();
+    assert.equal(defaultData.meta.promptSource, 'default');
+    const defaultGeminiCall = defaultHarness.calls.find(call => call.url.includes(':generateContent'));
+    const defaultPayload = JSON.parse(defaultGeminiCall.options.body);
+    assert.ok(defaultPayload.contents[0].parts[1].text.includes(EXPECTED_DEFAULT_GOOAYE_PROMPT));
+
+    const overLimit = await defaultHarness.handler(makeRequest({
+        url: 'https://youtu.be/okDII8G-uvo',
+        prompt: '字'.repeat(4001)
+    }));
+    assert.equal(overLimit.status, 400);
+    assert.equal((await overLimit.json()).error, 'prompt_too_long');
+
+    const badType = await defaultHarness.handler(makeRequest({
+        url: 'https://youtu.be/okDII8G-uvo',
+        prompt: { text: 'bad' }
+    }));
+    assert.equal(badType.status, 400);
+    assert.equal((await badType.json()).error, 'invalid_prompt');
+});
+
+test('gooaye-prompt tab HTML, CSS, JS default prompt, and migration 079 contract stay in sync', () => {
+    assert.match(htmlSource, /id="podcast-prompt-layout"/);
+    assert.match(htmlSource, /id="podcast-prompt-textarea"/);
+    assert.match(htmlSource, /id="podcast-prompt-counter"/);
+    assert.match(htmlSource, /id="podcast-prompt-save"/);
+    assert.match(htmlSource, /id="podcast-prompt-reset"/);
+
+    assert.match(siteSource, /key:\s*'gooaye-prompt',\s*label:\s*'股癌 Prompt'/);
+    assert.match(siteSource, /const PODCAST_PROMPTS_TABLE = 'podcast_prompts';/);
+    assert.match(siteSource, /prompt:\s*getSavedPodcastPrompt\(\)/);
+    assert.match(cssSource, /\.podcast-prompt-card\s*\{/);
+    assert.match(cssSource, /:root\[data-theme="dark"\] \.podcast-prompt-save-button\s*\{/);
+
+    const promptConstMatch = siteSource.match(/const PODCAST_PROMPT_DEFAULT_GOOAYE = \[[\s\S]*?\]\.join\('\\n'\);/);
+    assert.ok(promptConstMatch, 'missing PODCAST_PROMPT_DEFAULT_GOOAYE in site.js');
+    const sitePromptValue = vm.runInNewContext(`${promptConstMatch[0]} PODCAST_PROMPT_DEFAULT_GOOAYE;`);
+    assert.equal(sitePromptValue, EXPECTED_DEFAULT_GOOAYE_PROMPT);
+
+    const edgePromptMatch = edgeSource.match(/const DEFAULT_GOOAYE_PROMPT = \[[\s\S]*?\]\.join\('\\n'\);/);
+    assert.ok(edgePromptMatch, 'missing DEFAULT_GOOAYE_PROMPT in Edge Function');
+    const edgePromptValue = vm.runInNewContext(`${edgePromptMatch[0]} DEFAULT_GOOAYE_PROMPT;`);
+    assert.equal(edgePromptValue, EXPECTED_DEFAULT_GOOAYE_PROMPT);
+
+    assert.match(promptMigrationSql, /create table if not exists public\.podcast_prompts/);
+    assert.match(promptMigrationSql, /enable row level security/);
+    assert.match(promptMigrationSql, /grant select on public\.podcast_prompts to anon, authenticated, invest_writer/);
+    assert.match(promptMigrationSql, /'079_podcast_prompts\.sql'/);
+    assert.ok(promptMigrationSql.includes(EXPECTED_DEFAULT_GOOAYE_PROMPT));
 });

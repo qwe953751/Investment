@@ -10046,6 +10046,180 @@ button.podcast-preview-database-row:hover {
     color: var(--danger);
 }
 
+.podcast-prompt-card {
+    margin-top: 14px;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: var(--surface);
+    overflow: hidden;
+}
+
+.podcast-prompt-header {
+    padding: 20px 24px 16px;
+    border-bottom: 1px solid var(--border);
+}
+
+.podcast-prompt-header h2 {
+    margin: 0;
+    font-size: 22px;
+    font-weight: 700;
+    color: var(--text);
+}
+
+.podcast-prompt-description {
+    margin: 8px 0 0;
+    font-size: 13px;
+    line-height: 1.6;
+    color: var(--text-muted);
+}
+
+.podcast-prompt-body {
+    padding: 18px 24px 22px;
+    display: grid;
+    gap: 12px;
+}
+
+.podcast-prompt-field-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+}
+
+.podcast-prompt-label {
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--text);
+}
+
+.podcast-prompt-counter {
+    font-size: 13px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+}
+
+.podcast-prompt-counter.is-over-limit {
+    color: var(--danger);
+    font-weight: 700;
+}
+
+.podcast-prompt-textarea {
+    width: 100%;
+    min-height: 320px;
+    padding: 14px 16px;
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
+    background: var(--bg);
+    color: var(--text);
+    font: inherit;
+    font-size: 14px;
+    line-height: 1.7;
+    resize: vertical;
+    box-sizing: border-box;
+}
+
+.podcast-prompt-textarea:focus {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+    border-color: var(--accent);
+}
+
+.podcast-prompt-textarea[readonly] {
+    background: var(--surface-alt);
+    color: var(--text-secondary);
+}
+
+.podcast-prompt-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-top: 2px;
+}
+
+.podcast-prompt-status {
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--text-muted);
+    min-height: 20px;
+}
+
+.podcast-prompt-status.is-success {
+    color: var(--down-text);
+}
+
+.podcast-prompt-status.is-warning {
+    color: var(--warning);
+}
+
+.podcast-prompt-status.is-error {
+    color: var(--danger);
+}
+
+.podcast-prompt-buttons {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-left: auto;
+}
+
+.podcast-prompt-save-button {
+    padding: 9px 18px;
+    border: 1px solid var(--accent-strong);
+    border-radius: 7px;
+    background: var(--accent-strong);
+    color: #ffffff;
+    font: inherit;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: opacity 120ms ease, background-color 120ms ease;
+}
+
+.podcast-prompt-save-button:hover:not(:disabled),
+.podcast-prompt-save-button:focus-visible:not(:disabled) {
+    background: var(--accent);
+    border-color: var(--accent);
+}
+
+:root[data-theme="dark"] .podcast-prompt-save-button {
+    background: #2563eb;
+    border-color: #3b82f6;
+    color: #ffffff;
+}
+
+:root[data-theme="dark"] .podcast-prompt-save-button:hover:not(:disabled),
+:root[data-theme="dark"] .podcast-prompt-save-button:focus-visible:not(:disabled) {
+    background: #3b82f6;
+    border-color: #60a5fa;
+}
+
+.podcast-prompt-save-button:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
+@media (max-width: 720px) {
+    .podcast-prompt-header {
+        padding: 16px 16px 14px;
+    }
+
+    .podcast-prompt-body {
+        padding: 14px 16px 16px;
+    }
+
+    .podcast-prompt-textarea {
+        min-height: 260px;
+    }
+
+    .podcast-prompt-buttons {
+        width: 100%;
+        justify-content: flex-end;
+    }
+}
+
 .podcast-preview-import-field input,
 .podcast-preview-import-field textarea {
     width: 100%;

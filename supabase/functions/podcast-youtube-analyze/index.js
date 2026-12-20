@@ -34,6 +34,28 @@ const FALLBACK_FLASH_MODELS = [
 const VALID_STANCES = new Set(['偏多', '偏空', '待驗證', '中性']);
 const TOTAL_GEMINI_BUDGET_MS = 130_000;
 const MODEL_LIST_CACHE_MS = 30 * 60 * 1000;
+const PODCAST_PROMPT_KEY = 'gooaye';
+const PODCAST_PROMPT_MAX_LENGTH = 4000;
+const DEFAULT_GOOAYE_PROMPT = [
+    '你是一位專業的產業與投資研究員。請根據這份上傳的音訊來源，產出一份結構嚴謹、細節豐富的「深度解析報告」，請包含以下章節：',
+    '',
+    '1. 【核心主題與市場背景】',
+    '   - 本集探討的主要市場現象或核心議題是什麼？',
+    '',
+    '2. 【主要論點與邏輯推演】',
+    '   - 主講者提出了哪些關鍵觀點？',
+    '   - 支持這些觀點的事實、數據或產業邏輯為何？',
+    '',
+    '3. 【具體產業、標的與操作思維】（若有提及）',
+    '   - 節目中具體提及的產業趨勢、個股/標的觀察與評價。',
+    '   - 主講者的部位配置邏輯、停損/停利思維或風險提示。',
+    '',
+    '4. 【Q&A 精華整理】（若該集有聽眾問答）',
+    '   - 條列重要問題與主講者的核心回覆邏輯。',
+    '',
+    '5. 【總結與行動啟示】',
+    '   - 提煉 3~5 點能應用於實際決策的核心啟示。'
+].join('\n');
 
 let cachedModels = null;
 let cachedModelsAt = 0;
@@ -320,7 +342,47 @@ async function resolveCandidateModels() {
     return ordered.slice(0, 4);
 }
 
-function buildAnalysisPrompt(metadata) {
+function normalizeCustomPrompt(raw) {
+    if (raw === undefined || raw === null) {
+        return { ok: true, value: '' };
+    }
+    if (typeof raw !== 'string') {
+        return { ok: false, error: 'invalid_prompt', message: 'Prompt 格式不正確。' };
+    }
+    const trimmed = raw.trim();
+    if (trimmed.length > PODCAST_PROMPT_MAX_LENGTH) {
+        return {
+            ok: false,
+            error: 'prompt_too_long',
+            message: `Prompt 長度不可超過 ${PODCAST_PROMPT_MAX_LENGTH} 字。`
+        };
+    }
+    return { ok: true, value: trimmed };
+}
+
+async function fetchSavedGooayePrompt(authorization) {
+    try {
+        const resp = await fetchWithTimeout(
+            `${SUPABASE_URL}/rest/v1/podcast_prompts?key=eq.${encodeURIComponent(PODCAST_PROMPT_KEY)}&select=content&limit=1`,
+            {
+                method: 'GET',
+                headers: {
+                    apikey: SERVICE_KEY,
+                    Authorization: authorization
+                }
+            },
+            5_000
+        );
+        if (!resp.ok) return '';
+        const rows = await resp.json();
+        const content = Array.isArray(rows) ? String(rows[0]?.content ?? '').trim() : '';
+        return content ? content.slice(0, PODCAST_PROMPT_MAX_LENGTH) : '';
+    } catch {
+        return '';
+    }
+}
+
+function buildAnalysisPrompt(metadata, analysisPrompt = DEFAULT_GOOAYE_PROMPT) {
     const contextLines = [];
     if (metadata.title) contextLines.push(`影片標題：${metadata.title}`);
     if (metadata.author) contextLines.push(`頻道名稱：${metadata.author}`);
@@ -329,30 +391,12 @@ function buildAnalysisPrompt(metadata) {
     const contextBlock = contextLines.length > 0
         ? `【已知影片資訊】\n${contextLines.join('\n')}\n（若主講者提到「今年」「去年」「明年」「本季」等相對時間，請以已知發布日期為基準正確判讀年份，切勿誤寫成其他年份。）\n\n`
         : '';
+    const activePrompt = String(analysisPrompt ?? '').trim() || DEFAULT_GOOAYE_PROMPT;
 
-    return `${contextBlock}你是一位專業的產業與投資研究員。請根據這份音訊／影片來源，全程使用**正體中文**產出一份結構嚴謹、細節豐富的「深度解析報告」，並同步輸出網站所需的結構化欄位 JSON。
+    return `${contextBlock}${activePrompt}
 
-請嚴格遵守以下規則：
-1. \`analysisMarkdown\` 必須完整包含以下 5 個章節與標題，內容詳實、條理清楚、不可偷懶敷衍：
-
-1. 【核心主題與市場背景】
-   - 本集探討的主要市場現象或核心議題是什麼？
-
-2. 【主要論點與邏輯推演】
-   - 主講者提出了哪些關鍵觀點？（每條建議以「關鍵觀點一：…」「關鍵觀點二：…」開頭）
-   - 支持這些觀點的事實、數據或產業邏輯為何？
-
-3. 【具體產業、標的與操作思維】（若有提及）
-   - 節目中具體提及的產業趨勢、個股／標的觀察與評價。
-   - 提及台股個股時請盡量附上 4 碼代號，例如「聯發科 (2454)」、「台積電 (2330)」；提及美股或海外企業時請盡量附上 ticker，例如「Broadcom (AVGO)」、「Nvidia (NVDA)」。
-   - 主講者的部位配置邏輯、停損／停利思維或風險提示。
-
-4. 【Q&A 精華整理】（若該集有聽眾問答）
-   - 條列重要問題與主講者的核心回覆邏輯；若該集沒有聽眾問答，請明確寫明「本集無聽眾問答」。
-
-5. 【總結與行動啟示】
-   - 提煉 3~5 點能應用於實際決策與後續追蹤的核心啟示（定位為研究整理與觀察指標，禁止捏造節目未提及的數據，也不得給出具體下單或買賣指令）。
-
+【輸出格式與網站結構化欄位規則】
+1. 請全程使用**正體中文**，嚴格依照上方 Prompt 要求產出完整報告本文，並放入 JSON 的 \`analysisMarkdown\` 欄位（內容詳實、條理清楚、不可省略或敷衍；提及台股個股時請盡量附上 4 碼代號，例如「聯發科 (2454)」、「台積電 (2330)」，提及美股或海外企業時請盡量附上 ticker，例如「Broadcom (AVGO)」、「Nvidia (NVDA)」；定位為研究整理與觀察指標，禁止捏造節目未提及的數據，也不得給出具體下單或買賣指令）。
 2. \`generated\` 物件必須嚴格對齊以下欄位供網站總覽卡片使用：
    - \`coreTheme\`：一句話精煉本集核心主題（不超過 60 字）。
    - \`groups\`：最多 8 個關聯產業／族群標籤（精簡名詞，如「AI 伺服器」「ASIC」「先進封裝」）。
@@ -474,9 +518,9 @@ function parseGeminiStructuredOutput(responseBody) {
     };
 }
 
-async function invokeGemini(canonicalUrl, metadata, startedAt) {
+async function invokeGemini(canonicalUrl, metadata, startedAt, analysisPrompt = DEFAULT_GOOAYE_PROMPT) {
     const models = await resolveCandidateModels();
-    const prompt = buildAnalysisPrompt(metadata);
+    const prompt = buildAnalysisPrompt(metadata, analysisPrompt);
     let lastStatus = 502;
     let lastDetail = 'Gemini API 暫時無法回應。';
 
@@ -642,7 +686,18 @@ Deno.serve(async request => {
             });
         }
 
-        const metadata = await fetchYouTubeMetadata(normalized.canonicalUrl, normalized.videoId);
+        const customPrompt = normalizeCustomPrompt(body?.prompt);
+        if (!customPrompt.ok) {
+            return json(request, 400, {
+                error: customPrompt.error,
+                message: customPrompt.message
+            });
+        }
+
+        const [metadata, dbPrompt] = await Promise.all([
+            fetchYouTubeMetadata(normalized.canonicalUrl, normalized.videoId),
+            fetchSavedGooayePrompt(authorization)
+        ]);
         if (metadata.unavailable) {
             return json(request, 422, {
                 error: 'youtube_unavailable',
@@ -650,7 +705,10 @@ Deno.serve(async request => {
             });
         }
 
-        const gemini = await invokeGemini(normalized.canonicalUrl, metadata, startedAt);
+        const effectivePrompt = dbPrompt || customPrompt.value || DEFAULT_GOOAYE_PROMPT;
+        const promptSource = dbPrompt ? 'database' : (customPrompt.value ? 'request' : 'default');
+
+        const gemini = await invokeGemini(normalized.canonicalUrl, metadata, startedAt, effectivePrompt);
         if (!gemini.ok) {
             return json(request, gemini.status, {
                 error: gemini.error,
@@ -675,6 +733,8 @@ Deno.serve(async request => {
                 model: gemini.model,
                 elapsedMs,
                 timeDetected: Boolean(metadata.time),
+                promptSource,
+                promptLength: effectivePrompt.length,
                 promptTokens: gemini.usage?.promptTokenCount ?? null,
                 outputTokens: gemini.usage?.candidatesTokenCount ?? null
             }

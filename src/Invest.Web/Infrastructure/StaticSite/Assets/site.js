@@ -2730,6 +2730,29 @@ let podcastPreviewFilter = 'all';
 // 舊版 localStorage 鍵值仍保留常數名稱供歷史追溯；資料本體已改讀寫 db/039_podcast_sources.sql。
 const PODCAST_PREVIEW_SOURCES_KEY = 'invest.podcast.gooaye.sources.v1';
 const PODCAST_SOURCES_TABLE = 'podcast_sources';
+const PODCAST_PROMPTS_TABLE = 'podcast_prompts';
+const PODCAST_PROMPT_KEY = 'gooaye';
+const PODCAST_PROMPT_MAX_LENGTH = 4000;
+const PODCAST_PROMPT_DEFAULT_GOOAYE = [
+    '你是一位專業的產業與投資研究員。請根據這份上傳的音訊來源，產出一份結構嚴謹、細節豐富的「深度解析報告」，請包含以下章節：',
+    '',
+    '1. 【核心主題與市場背景】',
+    '   - 本集探討的主要市場現象或核心議題是什麼？',
+    '',
+    '2. 【主要論點與邏輯推演】',
+    '   - 主講者提出了哪些關鍵觀點？',
+    '   - 支持這些觀點的事實、數據或產業邏輯為何？',
+    '',
+    '3. 【具體產業、標的與操作思維】（若有提及）',
+    '   - 節目中具體提及的產業趨勢、個股/標的觀察與評價。',
+    '   - 主講者的部位配置邏輯、停損/停利思維或風險提示。',
+    '',
+    '4. 【Q&A 精華整理】（若該集有聽眾問答）',
+    '   - 條列重要問題與主講者的核心回覆邏輯。',
+    '',
+    '5. 【總結與行動啟示】',
+    '   - 提煉 3~5 點能應用於實際決策的核心啟示。'
+].join('\n');
 let podcastPreviewEditingId = '';
 let podcastPreviewImportOpen = false;
 let podcastPreviewGeneratedDraft = null;
@@ -2739,6 +2762,18 @@ let podcastYouTubeAnalyzeSession = 0;
 const podcastPreviewRowGenerated = new WeakMap();
 let podcastPreviewActiveModal = null;
 let podcastPreviewModalKeyHandler = null;
+
+// 股癌 AI 自動填寫 Prompt（db/079_podcast_prompts.sql）。
+let podcastPromptSaved = PODCAST_PROMPT_DEFAULT_GOOAYE;
+let podcastPromptDraft = null;
+let podcastPromptLoaded = false;
+let podcastPromptLoadError = null;
+let podcastPromptUpdatedAt = '';
+let podcastPromptSaving = false;
+let podcastPromptStatusText = '';
+let podcastPromptStatusTone = '';
+let podcastPromptRevision = 0;
+let podcastPromptControlsWired = false;
 
 // Podcast 來源跟筆記共用同一個「notes」頁籤的重讀節奏，見 refreshNotes()。
 let podcastSourceRows = [];
@@ -6445,6 +6480,11 @@ async function refreshNotes() {
         return;
     }
 
+    if (podcastPreviewTabKey() === 'gooaye-prompt') {
+        await refreshPodcastPrompt();
+        return;
+    }
+
     lastNotesLoadedAt = Date.now();
 
     if (isPodcastNotesStaticView()) {
@@ -7716,6 +7756,7 @@ function renderNotes() {
     const legacyLayout = el('legacy-notes-layout');
     const privateLayout = el('private-notes-layout');
     const exceptionLayout = el('exception-notes-layout');
+    const podcastPromptLayout = el('podcast-prompt-layout');
 
     if (!canAccessPrivateNotes()) {
         clearPrivateNotesState();
@@ -7738,6 +7779,9 @@ function renderNotes() {
         if (podcastPreview) {
             podcastPreview.hidden = true;
         }
+        if (podcastPromptLayout) {
+            podcastPromptLayout.hidden = true;
+        }
         if (exceptionLayout) {
             exceptionLayout.hidden = false;
         }
@@ -7747,6 +7791,27 @@ function renderNotes() {
 
     if (exceptionLayout) {
         exceptionLayout.hidden = true;
+    }
+
+    if (podcastTab === 'gooaye-prompt') {
+        if (legacyLayout) {
+            legacyLayout.hidden = true;
+        }
+        if (privateLayout) {
+            privateLayout.hidden = true;
+        }
+        if (podcastPreview) {
+            podcastPreview.hidden = true;
+        }
+        if (podcastPromptLayout) {
+            podcastPromptLayout.hidden = false;
+        }
+        renderPodcastPrompt();
+        return;
+    }
+
+    if (podcastPromptLayout) {
+        podcastPromptLayout.hidden = true;
     }
 
     if (isPodcastNotesStaticView() && podcastTab === 'gooaye') {
@@ -8613,6 +8678,276 @@ function podcastPreviewNormalizeYouTubeUrl(raw) {
     return `https://www.youtube.com/watch?v=${videoId}`;
 }
 
+function getSavedPodcastPrompt() {
+    const saved = String(podcastPromptSaved ?? '').trim();
+    return saved || PODCAST_PROMPT_DEFAULT_GOOAYE;
+}
+
+async function loadPodcastPromptRemote() {
+    if (supabase === null) {
+        return null;
+    }
+
+    const response = await fetch(
+        `${supabase.url}/rest/v1/${PODCAST_PROMPTS_TABLE}?key=eq.${encodeURIComponent(PODCAST_PROMPT_KEY)}&select=key,content,updated_at&limit=1`,
+        {
+            method: 'GET',
+            headers: { apikey: supabase.anonKey },
+            cache: 'no-store'
+        });
+
+    if (!response.ok) {
+        throw new Error(String(response.status));
+    }
+
+    const rows = await response.json();
+    if (!Array.isArray(rows) || rows.length === 0) {
+        return null;
+    }
+
+    const row = rows[0];
+    const content = typeof row?.content === 'string' ? row.content.trim() : '';
+    if (!content) {
+        return null;
+    }
+
+    return {
+        content: content.slice(0, PODCAST_PROMPT_MAX_LENGTH),
+        updatedAt: typeof row?.updated_at === 'string' ? row.updated_at : ''
+    };
+}
+
+async function refreshPodcastPrompt() {
+    const revision = podcastPromptRevision;
+
+    if (supabase === null || PODCAST_NOTES_LOCAL_PREVIEW) {
+        podcastPromptLoaded = true;
+        podcastPromptLoadError = null;
+        return;
+    }
+
+    try {
+        const remote = await loadPodcastPromptRemote();
+        if (revision !== podcastPromptRevision) {
+            return;
+        }
+
+        if (remote) {
+            podcastPromptSaved = remote.content;
+            podcastPromptUpdatedAt = remote.updatedAt;
+        } else {
+            podcastPromptSaved = PODCAST_PROMPT_DEFAULT_GOOAYE;
+            podcastPromptUpdatedAt = '';
+        }
+        podcastPromptLoadError = null;
+    } catch {
+        if (revision !== podcastPromptRevision) {
+            return;
+        }
+
+        podcastPromptLoadError = '讀不到資料庫中的股癌 Prompt，目前暫用預設內容。';
+    }
+
+    podcastPromptLoaded = true;
+}
+
+async function savePodcastPromptRemote(content, retryAuthentication = true) {
+    if (!canUsePodcastYouTubeAi()) {
+        throw new Error('只有已登入的最高權限帳號可以儲存股癌 Prompt。');
+    }
+    if (supabase === null) {
+        throw new Error('目前沒有 Supabase 連線設定，無法儲存。');
+    }
+    if (authAccessToken === null && !await refreshAuthAccessToken()) {
+        throw new Error('登入已失效，請重新登入最高權限帳號。');
+    }
+
+    const updatedAt = new Date().toISOString();
+    const response = await fetch(
+        `${supabase.url}/rest/v1/${PODCAST_PROMPTS_TABLE}?on_conflict=key`,
+        {
+            method: 'POST',
+            headers: {
+                apikey: supabase.anonKey,
+                Authorization: `Bearer ${authAccessToken}`,
+                'Content-Type': 'application/json',
+                Prefer: 'resolution=merge-duplicates,return=representation'
+            },
+            body: JSON.stringify([{
+                key: PODCAST_PROMPT_KEY,
+                content,
+                updated_at: updatedAt
+            }]),
+            cache: 'no-store'
+        });
+
+    if (response.status === 401
+        && retryAuthentication
+        && await refreshAuthAccessToken()) {
+        return savePodcastPromptRemote(content, false);
+    }
+
+    if (!response.ok) {
+        let message = '';
+        try {
+            const payload = await response.json();
+            message = String(payload?.message ?? payload?.error ?? '').trim();
+        } catch {
+            message = '';
+        }
+        throw new Error(message || `儲存股癌 Prompt 失敗（HTTP ${response.status}）。`);
+    }
+
+    let returnedUpdatedAt = updatedAt;
+    try {
+        const rows = await response.json();
+        if (Array.isArray(rows) && typeof rows[0]?.updated_at === 'string') {
+            returnedUpdatedAt = rows[0].updated_at;
+        }
+    } catch {
+        // Keep client timestamp when representation body is empty.
+    }
+
+    return { content, updatedAt: returnedUpdatedAt };
+}
+
+function wirePodcastPromptControls() {
+    if (podcastPromptControlsWired) {
+        return;
+    }
+
+    const textarea = el('podcast-prompt-textarea');
+    const saveButton = el('podcast-prompt-save');
+    const resetButton = el('podcast-prompt-reset');
+    if (!textarea || !saveButton || !resetButton) {
+        return;
+    }
+
+    podcastPromptControlsWired = true;
+
+    textarea.addEventListener('input', () => {
+        podcastPromptDraft = textarea.value;
+        podcastPromptStatusText = '';
+        podcastPromptStatusTone = '';
+        renderPodcastPrompt();
+    });
+
+    resetButton.addEventListener('click', () => {
+        if (!canUsePodcastYouTubeAi() || podcastPromptSaving) {
+            return;
+        }
+        podcastPromptDraft = PODCAST_PROMPT_DEFAULT_GOOAYE;
+        textarea.value = PODCAST_PROMPT_DEFAULT_GOOAYE;
+        podcastPromptStatusText = PODCAST_PROMPT_DEFAULT_GOOAYE === getSavedPodcastPrompt()
+            ? '目前已是預設 Prompt 內容。'
+            : '已帶入預設 Prompt，按「儲存 Prompt」即可生效。';
+        podcastPromptStatusTone = '';
+        renderPodcastPrompt();
+    });
+
+    saveButton.addEventListener('click', async () => {
+        if (!canUsePodcastYouTubeAi() || podcastPromptSaving) {
+            return;
+        }
+
+        const raw = textarea.value;
+        const trimmed = raw.trim();
+        if (!trimmed) {
+            podcastPromptStatusText = 'Prompt 內容不可為空白。';
+            podcastPromptStatusTone = 'error';
+            renderPodcastPrompt();
+            return;
+        }
+        if (trimmed.length > PODCAST_PROMPT_MAX_LENGTH) {
+            podcastPromptStatusText = `Prompt 長度不可超過 ${PODCAST_PROMPT_MAX_LENGTH} 字。`;
+            podcastPromptStatusTone = 'error';
+            renderPodcastPrompt();
+            return;
+        }
+
+        podcastPromptSaving = true;
+        podcastPromptStatusText = '儲存中…';
+        podcastPromptStatusTone = '';
+        renderPodcastPrompt();
+
+        try {
+            const saved = await savePodcastPromptRemote(trimmed);
+            podcastPromptRevision += 1;
+            podcastPromptSaved = saved.content;
+            podcastPromptUpdatedAt = saved.updatedAt;
+            podcastPromptDraft = null;
+            podcastPromptLoaded = true;
+            podcastPromptLoadError = null;
+            podcastPromptStatusText = '已儲存 Prompt，下次執行「AI 自動填寫」將使用此內容。';
+            podcastPromptStatusTone = 'success';
+        } catch (error) {
+            podcastPromptStatusText = error instanceof Error ? error.message : '儲存 Prompt 失敗，請稍後重試。';
+            podcastPromptStatusTone = 'error';
+        } finally {
+            podcastPromptSaving = false;
+            renderPodcastPrompt();
+        }
+    });
+}
+
+function renderPodcastPrompt() {
+    wirePodcastPromptControls();
+
+    const textarea = el('podcast-prompt-textarea');
+    const counter = el('podcast-prompt-counter');
+    const status = el('podcast-prompt-status');
+    const saveButton = el('podcast-prompt-save');
+    const resetButton = el('podcast-prompt-reset');
+    if (!textarea || !counter || !status || !saveButton || !resetButton) {
+        return;
+    }
+
+    const savedPrompt = getSavedPodcastPrompt();
+    const currentValue = podcastPromptDraft === null ? savedPrompt : podcastPromptDraft;
+    if (textarea.value !== currentValue) {
+        textarea.value = currentValue;
+    }
+
+    const trimmed = currentValue.trim();
+    const length = currentValue.length;
+    const isOverLimit = length > PODCAST_PROMPT_MAX_LENGTH;
+    const isDirty = trimmed !== savedPrompt;
+    const canEdit = canUsePodcastYouTubeAi();
+
+    counter.textContent = `${length} / ${PODCAST_PROMPT_MAX_LENGTH}`;
+    counter.classList.toggle('is-over-limit', isOverLimit);
+
+    textarea.readOnly = !canEdit || podcastPromptSaving;
+    resetButton.hidden = !canEdit;
+    resetButton.disabled = !canEdit || podcastPromptSaving || trimmed === PODCAST_PROMPT_DEFAULT_GOOAYE;
+    saveButton.disabled = !canEdit || podcastPromptSaving || !trimmed || isOverLimit || !isDirty;
+    saveButton.textContent = podcastPromptSaving ? '儲存中…' : '儲存 Prompt';
+
+    let message = podcastPromptStatusText;
+    let tone = podcastPromptStatusTone;
+    if (!message) {
+        if (podcastPromptLoadError) {
+            message = podcastPromptLoadError;
+            tone = 'warning';
+        } else if (!canEdit) {
+            message = '目前為唯讀檢視；登入最高權限帳號後即可編輯並儲存 Prompt。';
+            tone = '';
+        } else if (isDirty) {
+            message = '尚有未儲存的修改，按「儲存 Prompt」後會同步到 AI 自動填寫。';
+            tone = 'warning';
+        } else if (podcastPromptUpdatedAt) {
+            message = `已套用資料庫內容（更新於 ${toTaipeiText(podcastPromptUpdatedAt)}）。`;
+            tone = '';
+        } else if (!podcastPromptLoaded && supabase !== null) {
+            message = '載入中…';
+            tone = '';
+        }
+    }
+
+    status.textContent = message;
+    status.className = 'podcast-prompt-status' + (tone ? ` is-${tone}` : '');
+}
+
 async function analyzePodcastYouTubeRemote(youtubeUrl, retryAuthentication = true) {
     if (!canUsePodcastYouTubeAi()) {
         throw new Error('只有已登入的最高權限帳號可以使用 YouTube AI 自動填寫。');
@@ -8623,6 +8958,9 @@ async function analyzePodcastYouTubeRemote(youtubeUrl, retryAuthentication = tru
     if (authAccessToken === null && !await refreshAuthAccessToken()) {
         throw new Error('登入已失效，請重新登入最高權限帳號。');
     }
+    if (!podcastPromptLoaded) {
+        await refreshPodcastPrompt();
+    }
 
     const response = await fetch(`${supabase.url}/functions/v1/podcast-youtube-analyze`, {
         method: 'POST',
@@ -8631,7 +8969,10 @@ async function analyzePodcastYouTubeRemote(youtubeUrl, retryAuthentication = tru
             Authorization: `Bearer ${authAccessToken}`,
             'Content-Type': 'application/json'
         },
-        body: JSON.stringify({ url: youtubeUrl }),
+        body: JSON.stringify({
+            url: youtubeUrl,
+            prompt: getSavedPodcastPrompt()
+        }),
         cache: 'no-store'
     });
 
@@ -8759,6 +9100,9 @@ function podcastPreviewTabKey() {
     if (tab === 'gooaye') {
         return 'gooaye';
     }
+    if (tab === 'gooaye-prompt') {
+        return 'gooaye-prompt';
+    }
 
     if (tab === 'my') {
         return 'my';
@@ -8864,7 +9208,8 @@ function podcastPreviewMakeSubtabs(active) {
     const items = [
         { key: 'my', label: '網站維護' },
         { key: 'exceptions', label: '異常紀錄' },
-        { key: 'gooaye', label: '股癌' }
+        { key: 'gooaye', label: '股癌' },
+        { key: 'gooaye-prompt', label: '股癌 Prompt' }
     ];
     if (canAccessPrivateNotes()) {
         items.push({ key: 'private', label: '私人筆記' });
@@ -8893,6 +9238,16 @@ function podcastPreviewMakeSubtabs(active) {
                         }
                     });
                 }
+            }
+
+            if (item.key === 'gooaye-prompt') {
+                podcastPromptStatusText = '';
+                podcastPromptStatusTone = '';
+                void refreshPodcastPrompt().then(() => {
+                    if (podcastPreviewTabKey() === 'gooaye-prompt') {
+                        renderNotes();
+                    }
+                });
             }
 
             if (item.key === 'private') {
@@ -9631,7 +9986,7 @@ function podcastPreviewMakeSourcePanel(options = {}) {
     importHeading.firstChild.append(
         podcastPreviewElement('h2', '', isEditing ? '編輯 Podcast 來源' : '多筆匯入'),
         podcastPreviewElement('p', '',
-            '可貼上公開 YouTube 連結由 Gemini AI 自動填寫，或手動輸入時間、集數與逐字稿分析；確認後儲存至資料庫，任何裝置打開網站都看得到。'));
+            '可貼上公開 YouTube 連結由 Gemini AI 依「股癌 Prompt」設定自動填寫，或手動輸入時間、集數與逐字稿分析；確認後儲存至資料庫，任何裝置打開網站都看得到。'));
     if (compact) {
         const close = podcastPreviewButton('×', 'podcast-preview-popover-close', () => {
             podcastYouTubeAnalyzeSession += 1;
@@ -33818,7 +34173,7 @@ async function load() {
         el('assets-page').hidden = true;
         el('notes-page').hidden = false;
         renderNotes();
-        await Promise.all([refreshNotes(), refreshPodcastSources()]);
+        await Promise.all([refreshNotes(), refreshPodcastSources(), refreshPodcastPrompt()]);
 
         if (state.view === 'notes' && !isPodcastImportPanelBusyOrOpen()) {
             renderNotes();
@@ -34074,6 +34429,11 @@ function renderSnapshotNote() {
             return;
         }
 
+        if (podcastPreviewTabKey() === 'gooaye-prompt') {
+            el('snapshot-note').textContent = '股癌 Prompt 存在資料庫，跨裝置共用；「股癌」頁籤的 YouTube AI 自動填寫每次執行時會讀取已儲存的內容。';
+            return;
+        }
+
         el('snapshot-note').textContent = podcastPreviewTabKey() === 'private' && canAccessPrivateNotes()
             ? '私人筆記只由 Frank 的最高權限登入存取，資料由 Supabase RLS 保護。'
             : isPodcastNotesStaticView() && podcastPreviewTabKey() === 'gooaye'
@@ -34317,10 +34677,12 @@ function startIntradayTimer() {
             // 會整塊重畫並清空正在輸入或等待回填的表單。
             if (state.view === 'notes'
                 && !document.hidden
+                && podcastPreviewTabKey() !== 'gooaye-prompt'
                 && podcastPreviewTabKey() !== 'gooaye'
                 && notesIsStale()) {
                 void refreshNotes().then(() => {
                     if (state.view === 'notes'
+                        && podcastPreviewTabKey() !== 'gooaye-prompt'
                         && podcastPreviewTabKey() !== 'gooaye'
                         && !isPodcastImportPanelBusyOrOpen()) {
                         renderNotes();
@@ -38827,7 +39189,7 @@ async function start() {
 
     if (state.view === 'notes') {
         renderNotes();
-        await Promise.all([refreshNotes(), refreshPodcastSources()]);
+        await Promise.all([refreshNotes(), refreshPodcastSources(), refreshPodcastPrompt()]);
 
         if (state.view === 'notes' && !isPodcastImportPanelBusyOrOpen()) {
             renderNotes();

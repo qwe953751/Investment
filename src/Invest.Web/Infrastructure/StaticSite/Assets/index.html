@@ -517,6 +517,29 @@
             </div>
             <div class="exception-record-list" id="exception-record-list" aria-live="polite"></div>
         </div>
+
+        <div id="podcast-prompt-layout" hidden>
+            <section class="podcast-prompt-card" aria-labelledby="podcast-prompt-title">
+                <div class="podcast-prompt-header">
+                    <h2 id="podcast-prompt-title">股癌 Prompt</h2>
+                    <p class="podcast-prompt-description" id="podcast-prompt-description">儲存在資料庫，跨裝置共用。「股癌」頁籤每次執行 YouTube AI 自動填寫時會讀取已儲存的內容。</p>
+                </div>
+                <div class="podcast-prompt-body">
+                    <div class="podcast-prompt-field-head">
+                        <label class="podcast-prompt-label" for="podcast-prompt-textarea">Prompt 內容</label>
+                        <span class="podcast-prompt-counter" id="podcast-prompt-counter" aria-live="polite">0 / 4000</span>
+                    </div>
+                    <textarea id="podcast-prompt-textarea" class="podcast-prompt-textarea" rows="16" maxlength="4000" spellcheck="false" placeholder="輸入股癌 YouTube AI 自動填寫使用的深度解析 Prompt…"></textarea>
+                    <div class="podcast-prompt-actions">
+                        <span class="podcast-prompt-status" id="podcast-prompt-status" role="status"></span>
+                        <div class="podcast-prompt-buttons">
+                            <button type="button" class="notes-secondary-button" id="podcast-prompt-reset">重設為預設</button>
+                            <button type="button" class="podcast-prompt-save-button" id="podcast-prompt-save">儲存 Prompt</button>
+                        </div>
+                    </div>
+                </div>
+            </section>
+        </div>
     </section>
 </div>
 
