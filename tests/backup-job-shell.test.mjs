@@ -61,6 +61,7 @@ async function withWorkspace(body) {
     try {
         await mkdir(join(directory, 'scripts'));
         await symlink(join(root, 'scripts/backup-bundle.py'), join(directory, 'scripts/backup-bundle.py'));
+        await symlink(join(root, 'scripts/push-data-branch.sh'), join(directory, 'scripts/push-data-branch.sh'));
         return await body(directory);
     } finally {
         await rm(directory, { recursive: true, force: true });

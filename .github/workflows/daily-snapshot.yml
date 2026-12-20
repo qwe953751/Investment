@@ -482,7 +482,7 @@ jobs:
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git commit -qm "行情快取 $(date +%Y-%m-%d)"
-          git push -q
+          bash ../scripts/push-data-branch.sh
 
       - name: 盤後資料對帳
         if: ${{ !cancelled() && inputs.publish-only != true && steps.save_quotes.outcome == 'success' }}
@@ -742,7 +742,12 @@ jobs:
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git commit -qm "狀態 $(date +%Y-%m-%d)"
-          git push -q
+
+          # STATUS.md 只是紀錄，下一輪會重寫。推不上去不能讓整輪變紅：
+          # 那會讓鈴鐺說「排行可能還停在前一個交易日」，但網站其實已經發布。
+          if ! bash ../scripts/push-data-branch.sh; then
+              echo "::warning::STATUS.md 沒有推上 data 分支，下一輪會重寫；行情與網站不受影響。"
+          fi
 
       # 網站上那個鈴鐺。放在最後、而且用 always()，因為它要回答的是
       # 「這一輪整體有沒有成功」——前面任何一步紅了都算沒成功。
@@ -916,8 +921,7 @@ jobs:
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git diff --cached --quiet || git commit -qm "完整原生備份 $BACKUP_DATE"
           # 其他行情 workflow 可能已前進 data；只 rebase 本次 snapshots 提交，不覆蓋行情。
-          git pull --rebase origin data
-          git push origin HEAD:data
+          bash ../scripts/push-data-branch.sh
           git fetch origin data
           git merge-base --is-ancestor HEAD origin/data
           for suffix in backup.cms backup.json; do
