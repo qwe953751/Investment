@@ -214,8 +214,9 @@ test('Edge Function parses EP724 metadata, converts to Taipei time, and calls Ge
     assert.equal(geminiCall.options.headers['x-goog-api-key'], 'fake-gemini-key');
     const payload = JSON.parse(geminiCall.options.body);
     assert.equal(payload.contents[0].parts[0].fileData.fileUri, 'https://www.youtube.com/watch?v=okDII8G-uvo');
-    assert.equal(payload.contents[0].parts[0].videoMetadata.fps, 0.1);
+    assert.equal(payload.contents[0].parts[0].videoMetadata.fps, 0.05);
     assert.equal(payload.generationConfig.mediaResolution, 'MEDIA_RESOLUTION_LOW');
+    assert.deepEqual(payload.generationConfig.thinkingConfig, { thinkingLevel: 'low' });
     assert.equal(payload.generationConfig.responseMimeType, 'application/json');
 });
 
@@ -244,11 +245,11 @@ test('Edge Function retries without videoMetadata/mediaResolution on 400 and fal
     const response = await harness.handler(makeRequest());
     assert.equal(response.status, 200);
     const data = await response.json();
-    assert.equal(data.meta.model, 'gemini-3.6-flash');
+    assert.equal(data.meta.model, 'gemini-2.5-flash-lite');
     assert.equal(seen.length, 3);
     assert.equal(seen[0].hasLowOpts, true);
     assert.equal(seen[1].hasLowOpts, false);
-    assert.match(seen[2].url, /gemini-3\.6-flash:generateContent$/);
+    assert.match(seen[2].url, /gemini-2\.5-flash-lite:generateContent$/);
 });
 
 test('frontend podcast YouTube URL normalizer, Taiwan ticker parser, and form wiring contract', () => {

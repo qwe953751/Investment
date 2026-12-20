@@ -27,12 +27,13 @@ const YOUTUBE_BROWSER_HEADERS = {
 };
 const FALLBACK_FLASH_MODELS = [
     'gemini-3.8-flash',
+    'gemini-3.8-flash-lite',
     'gemini-3.6-flash',
-    'gemini-3-flash-preview',
     'gemini-2.5-flash-lite'
 ];
 const VALID_STANCES = new Set(['偏多', '偏空', '待驗證', '中性']);
 const TOTAL_GEMINI_BUDGET_MS = 130_000;
+const PER_MODEL_TIMEOUT_MS = 45_000;
 const MODEL_LIST_CACHE_MS = 30 * 60 * 1000;
 const PODCAST_PROMPT_KEY = 'gooaye';
 const PODCAST_PROMPT_MAX_LENGTH = 4000;
@@ -208,11 +209,11 @@ async function fetchYouTubeMetadata(canonicalUrl, videoId) {
 
     const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(canonicalUrl)}&format=json`;
     const [oembedSettled, watchSettled] = await Promise.allSettled([
-        fetchWithTimeout(oembedUrl, { method: 'GET' }, 10_000),
+        fetchWithTimeout(oembedUrl, { method: 'GET' }, 5_000),
         fetchWithTimeout(canonicalUrl, {
             method: 'GET',
             headers: YOUTUBE_BROWSER_HEADERS
-        }, 12_000)
+        }, 6_000)
     ]);
 
     if (oembedSettled.status === 'fulfilled') {
@@ -271,7 +272,10 @@ async function fetchYouTubeMetadata(canonicalUrl, videoId) {
         if (channelId) {
             result.channelId = channelId;
             result.time = await fetchPublishedTimeFromRss(channelId, videoId);
+            if (result.time) result.timeSource = 'rss';
         }
+    } else {
+        result.timeSource = 'watch';
     }
 
     return result;
@@ -328,7 +332,16 @@ async function resolveCandidateModels() {
                     .sort((a, b) => b.score - a.score)
                     .map(item => item.id);
                 if (ranked.length > 0) {
-                    cachedModels = ranked;
+                    // 避免 4 個候選全擠在同一世代重載池：優先排最新 Flash、最新 Flash-Lite、次新 Flash、次新 Flash-Lite。
+                    const standard = ranked.filter(id => !id.toLowerCase().includes('lite'));
+                    const lite = ranked.filter(id => id.toLowerCase().includes('lite'));
+                    const diverse = [];
+                    const maxLen = Math.max(standard.length, lite.length);
+                    for (let i = 0; i < maxLen; i++) {
+                        if (standard[i]) diverse.push(standard[i]);
+                        if (lite[i]) diverse.push(lite[i]);
+                    }
+                    cachedModels = diverse;
                     cachedModelsAt = now;
                 }
             }
@@ -430,17 +443,32 @@ const GEMINI_RESPONSE_SCHEMA = {
     }
 };
 
-function buildGeminiPayload(canonicalUrl, prompt, useLowMediaOptions) {
-    const filePart = useLowMediaOptions
-        ? { fileData: { fileUri: canonicalUrl }, videoMetadata: { fps: 0.1 } }
+function thinkingConfigForModel(model) {
+    const id = String(model ?? '').toLowerCase();
+    if (/^gemini-(?:3|4)/.test(id)) {
+        return { thinkingLevel: 'low' };
+    }
+    if (/^gemini-2\.5/.test(id)) {
+        return { thinkingBudget: 0 };
+    }
+    return null;
+}
+
+function buildGeminiPayload(canonicalUrl, prompt, model, useOptimizedOptions) {
+    const filePart = useOptimizedOptions
+        ? { fileData: { fileUri: canonicalUrl }, videoMetadata: { fps: 0.05 } }
         : { fileData: { fileUri: canonicalUrl } };
     const generationConfig = {
         temperature: 0.2,
         responseMimeType: 'application/json',
         responseSchema: GEMINI_RESPONSE_SCHEMA
     };
-    if (useLowMediaOptions) {
+    if (useOptimizedOptions) {
         generationConfig.mediaResolution = 'MEDIA_RESOLUTION_LOW';
+        const thinkingConfig = thinkingConfigForModel(model);
+        if (thinkingConfig) {
+            generationConfig.thinkingConfig = thinkingConfig;
+        }
     }
     return {
         contents: [
@@ -521,6 +549,7 @@ function parseGeminiStructuredOutput(responseBody) {
 async function invokeGemini(canonicalUrl, metadata, startedAt, analysisPrompt = DEFAULT_GOOAYE_PROMPT) {
     const models = await resolveCandidateModels();
     const prompt = buildAnalysisPrompt(metadata, analysisPrompt);
+    const attempts = [];
     let lastStatus = 502;
     let lastDetail = 'Gemini API 暫時無法回應。';
 
@@ -531,13 +560,16 @@ async function invokeGemini(canonicalUrl, metadata, startedAt, analysisPrompt = 
                 ok: false,
                 status: 504,
                 error: 'gemini_timeout',
-                message: '分析耗時超過伺服器上限（約 130 秒），請稍後重試或改以手動匯入。'
+                message: '分析耗時超過伺服器上限（約 130 秒），請稍後重試或改以手動匯入。',
+                attempts
             };
         }
 
-        let useLowMediaOptions = true;
+        let useOptimizedOptions = true;
         for (let attempt = 0; attempt < 2; attempt++) {
-            const perAttemptTimeout = Math.max(10_000, TOTAL_GEMINI_BUDGET_MS - (Date.now() - startedAt));
+            const budgetLeft = TOTAL_GEMINI_BUDGET_MS - (Date.now() - startedAt);
+            const perAttemptTimeout = Math.max(10_000, Math.min(PER_MODEL_TIMEOUT_MS, budgetLeft));
+            const attemptStartedAt = Date.now();
             let resp;
             try {
                 resp = await fetchWithTimeout(
@@ -548,35 +580,40 @@ async function invokeGemini(canonicalUrl, metadata, startedAt, analysisPrompt = 
                             'Content-Type': 'application/json',
                             'x-goog-api-key': GEMINI_API_KEY
                         },
-                        body: JSON.stringify(buildGeminiPayload(canonicalUrl, prompt, useLowMediaOptions))
+                        body: JSON.stringify(buildGeminiPayload(canonicalUrl, prompt, model, useOptimizedOptions))
                     },
                     perAttemptTimeout
                 );
             } catch (error) {
+                const elapsedMs = Date.now() - attemptStartedAt;
                 if (error?.name === 'AbortError') {
-                    return {
-                        ok: false,
-                        status: 504,
-                        error: 'gemini_timeout',
-                        message: 'Gemini 分析超過時間上限，請稍後重試。'
-                    };
+                    attempts.push({ model, optimized: useOptimizedOptions, status: 'timeout', elapsedMs });
+                    lastStatus = 504;
+                    lastDetail = `${model} 逾時（${Math.round(elapsedMs / 1000)}s）`;
+                    // Try the next candidate model if time remains.
+                    break;
                 }
+                attempts.push({ model, optimized: useOptimizedOptions, status: 'network_error', elapsedMs });
                 lastStatus = 502;
                 lastDetail = '無法連線至 Gemini API。';
                 break;
             }
 
+            const elapsedMs = Date.now() - attemptStartedAt;
             const body = await resp.json().catch(() => null);
             if (resp.ok) {
                 try {
                     const parsed = parseGeminiStructuredOutput(body);
+                    attempts.push({ model, optimized: useOptimizedOptions, status: 200, elapsedMs });
                     return {
                         ok: true,
                         model,
                         parsed,
-                        usage: body?.usageMetadata ?? null
+                        usage: body?.usageMetadata ?? null,
+                        attempts
                     };
                 } catch (parseError) {
+                    attempts.push({ model, optimized: useOptimizedOptions, status: 'parse_error', elapsedMs });
                     lastStatus = 502;
                     lastDetail = parseError instanceof Error ? parseError.message : 'Gemini 回應解析失敗。';
                     break;
@@ -584,13 +621,14 @@ async function invokeGemini(canonicalUrl, metadata, startedAt, analysisPrompt = 
             }
 
             const errMessage = String(body?.error?.message ?? '').trim();
+            attempts.push({ model, optimized: useOptimizedOptions, status: resp.status, elapsedMs });
             lastStatus = resp.status;
             lastDetail = errMessage.slice(0, 200) || `HTTP ${resp.status}`;
 
             if (resp.status === 400
-                && useLowMediaOptions
-                && /(videoMetadata|mediaResolution|fps|Unknown name|INVALID_ARGUMENT)/i.test(errMessage)) {
-                useLowMediaOptions = false;
+                && useOptimizedOptions
+                && /(videoMetadata|mediaResolution|thinkingConfig|thinkingLevel|thinkingBudget|fps|Unknown name|INVALID_ARGUMENT)/i.test(errMessage)) {
+                useOptimizedOptions = false;
                 continue;
             }
 
@@ -604,7 +642,8 @@ async function invokeGemini(canonicalUrl, metadata, startedAt, analysisPrompt = 
                     ok: false,
                     status: 502,
                     error: 'gemini_auth_failed',
-                    message: 'Supabase 設定的 GEMINI_API_KEY 權限或金鑰無效，請檢查 Google AI Studio 金鑰設定。'
+                    message: 'Supabase 設定的 GEMINI_API_KEY 權限或金鑰無效，請檢查 Google AI Studio 金鑰設定。',
+                    attempts
                 };
             }
 
@@ -612,7 +651,8 @@ async function invokeGemini(canonicalUrl, metadata, startedAt, analysisPrompt = 
                 ok: false,
                 status: resp.status === 400 ? 422 : 502,
                 error: 'gemini_request_failed',
-                message: `Gemini 無法分析這支影片（HTTP ${resp.status}：${lastDetail}）。`
+                message: `Gemini 無法分析這支影片（HTTP ${resp.status}：${lastDetail}）。`,
+                attempts
             };
         }
     }
@@ -622,15 +662,19 @@ async function invokeGemini(canonicalUrl, metadata, startedAt, analysisPrompt = 
             ok: false,
             status: 429,
             error: 'gemini_rate_limited',
-            message: 'Gemini 免費額度暫時達上限（HTTP 429），請稍候 1 分鐘後重試。'
+            message: 'Gemini 免費額度暫時達上限（HTTP 429），請稍候 1 分鐘後重試。',
+            attempts
         };
     }
 
     return {
         ok: false,
         status: lastStatus === 504 ? 504 : 502,
-        error: 'gemini_unavailable',
-        message: `Gemini 分析失敗（${lastDetail}）。`
+        error: lastStatus === 504 ? 'gemini_timeout' : 'gemini_unavailable',
+        message: lastStatus === 504
+            ? `Gemini 分析超過時間上限（${lastDetail}），請稍後重試。`
+            : `Gemini 分析失敗（${lastDetail}）。`,
+        attempts
     };
 }
 
@@ -694,10 +738,12 @@ Deno.serve(async request => {
             });
         }
 
+        const metadataStartedAt = Date.now();
         const [metadata, dbPrompt] = await Promise.all([
             fetchYouTubeMetadata(normalized.canonicalUrl, normalized.videoId),
             fetchSavedGooayePrompt(authorization)
         ]);
+        const metadataMs = Date.now() - metadataStartedAt;
         if (metadata.unavailable) {
             return json(request, 422, {
                 error: 'youtube_unavailable',
@@ -712,7 +758,13 @@ Deno.serve(async request => {
         if (!gemini.ok) {
             return json(request, gemini.status, {
                 error: gemini.error,
-                message: gemini.message
+                message: gemini.message,
+                diagnostics: {
+                    metadataMs,
+                    timeDetected: Boolean(metadata.time),
+                    timeSource: metadata.timeSource ?? 'none',
+                    attempts: gemini.attempts ?? []
+                }
             });
         }
 
@@ -722,8 +774,6 @@ Deno.serve(async request => {
         return json(request, 200, {
             time: metadata.time,
             episode,
-            analysis: gemini.parsed.analysis,
-            generated: gemini.parsed.generated,
             meta: {
                 videoId: normalized.videoId,
                 canonicalUrl: normalized.canonicalUrl,
@@ -732,12 +782,17 @@ Deno.serve(async request => {
                 durationSeconds: metadata.durationSeconds,
                 model: gemini.model,
                 elapsedMs,
+                metadataMs,
                 timeDetected: Boolean(metadata.time),
+                timeSource: metadata.timeSource ?? 'none',
                 promptSource,
                 promptLength: effectivePrompt.length,
                 promptTokens: gemini.usage?.promptTokenCount ?? null,
-                outputTokens: gemini.usage?.candidatesTokenCount ?? null
-            }
+                outputTokens: gemini.usage?.candidatesTokenCount ?? null,
+                attempts: gemini.attempts ?? []
+            },
+            generated: gemini.parsed.generated,
+            analysis: gemini.parsed.analysis
         });
     } catch (error) {
         console.error('podcast-youtube-analyze failed', error?.name ?? 'Error');
