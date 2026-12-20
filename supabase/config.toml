@@ -30,3 +30,8 @@ verify_jwt = true
 [functions.us-watchlist-dispatch]
 entrypoint = './functions/us-watchlist-dispatch/index.ts'
 verify_jwt = false
+
+# 管理員 JWT 呼叫公開 YouTube 連結的 Gemini 深度解析；函式另查驗 app_metadata.access_role 與權限版本。
+[functions.podcast-youtube-analyze]
+entrypoint = './functions/podcast-youtube-analyze/index.js'
+verify_jwt = true

@@ -9997,8 +9997,53 @@ button.podcast-preview-database-row:hover {
     font-weight: 700;
 }
 
+.podcast-preview-import-field.is-youtube,
 .podcast-preview-import-field.is-analysis {
     grid-column: 1 / -1;
+}
+
+.podcast-preview-youtube-controls {
+    display: flex;
+    gap: 8px;
+    align-items: stretch;
+}
+
+.podcast-preview-youtube-controls input {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.podcast-preview-youtube-button {
+    flex: 0 0 auto;
+    white-space: nowrap;
+}
+
+.podcast-preview-youtube-button:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+}
+
+.podcast-preview-youtube-status {
+    margin: 2px 0 0;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--text-muted);
+}
+
+.podcast-preview-youtube-status.is-loading {
+    color: var(--accent);
+}
+
+.podcast-preview-youtube-status.is-success {
+    color: var(--positive, #15803d);
+}
+
+.podcast-preview-youtube-status.is-warning {
+    color: var(--warning);
+}
+
+.podcast-preview-youtube-status.is-error {
+    color: var(--danger);
 }
 
 .podcast-preview-import-field input,
@@ -10337,8 +10382,13 @@ button.podcast-preview-database-row:hover {
         grid-template-columns: 1fr;
     }
 
+    .podcast-preview-import-field.is-youtube,
     .podcast-preview-import-field.is-analysis {
         grid-column: auto;
+    }
+
+    .podcast-preview-youtube-controls {
+        flex-direction: column;
     }
 
     .podcast-preview-import-actions {

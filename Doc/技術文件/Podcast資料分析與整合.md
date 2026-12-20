@@ -38,7 +38,7 @@ NotebookLM／Podcast 音檔分析
 4. NotebookLM 個人版不應依靠瀏覽器自動化作正式串接。自動化主線建議為 `GitHub Actions → Gemini API → JSON Schema 驗證 → Database`。
 5. Claude Code 與 Codex 只需擇一作為開發／例外處理代理，不應同時成為核心資料管線的必要依賴。
 6. Podcast 內容第一階段只作為研究脈絡，不改變目前族群熱度排行；研究權重維持 `0`。
-7. 本次已將確認過的 UI 方案 E 接入正式「筆記／股癌」子頁籤；目前版本已移除股癌硬編碼示意資料，來源可透過 Supabase 新增、編輯、移除，研究分析只依實際匯入來源產生；Gemini/API 自動產生流程尚未接通。
+7. 本次已將確認過的 UI 方案 E 接入正式「筆記／股癌」子頁籤；目前版本已移除股癌硬編碼示意資料，來源可透過 Supabase 新增、編輯、移除。2026-12-20 已新增最高權限專用的 `podcast-youtube-analyze` Supabase Edge Function，可在匯入表單貼上公開 YouTube 連結呼叫 Gemini API 自動填寫時間、集數、五章節深度解析報告與預覽欄位，經人工確認後寫入 `podcast_sources`。
 
 目前 UI 階段的交付邊界：使用者只需輸入時間、集數與 Gemini Notebook 逐字稿分析；其餘族群、標的、市場內容、觀點與追蹤欄位由內容解析建立可編輯預覽。來源資料寫入 `db/039_podcast_sources.sql` 對應的 Supabase 表，清除網站資料或更換裝置後仍可讀到同一份來源；分析仍是前端解析預覽，不代表 Gemini/API 已自動產出。
 
@@ -471,12 +471,10 @@ M = 0.705882F + 0.294118B
 
 ### 尚未進行
 
-- Podcast 來源已接入正式 Supabase `podcast_sources` 資料流程；尚未建立獨立的研究文件資料層與自動產生管線。
-- 尚未建立正式研究資料表。
-- 尚未串接 Gemini API 或 NotebookLM。
-- 尚未把 Podcast 分析結果寫入獨立的研究資料表；來源原文已寫入 `podcast_sources`。
+- 2026-12-20 已上線 `podcast-youtube-analyze` Edge Function 與「筆記 > 股癌」匯入表單的 YouTube 連結 AI 自動填寫功能（最高權限專用，金鑰置於 Supabase Secret `GEMINI_API_KEY`，確認後寫入既有 `podcast_sources`）。
+- 尚未建立獨立的修訂式 `research_notes` 資料表與定時頻道自動抓取流程。
 - 尚未改變任何族群／題材／熱度公式。
-- Podcast 目前沿用筆記頁的最高權限入口；來源表仍採既有 anon 可讀寫模型，正式權限收斂仍待 TODO 的 RLS 驗收。
+- Podcast 目前沿用筆記頁的最高權限入口；來源表仍採既有 anon 可讀寫模型，正式權限收斂仍待 TODO 的 RLS 驗收；AI 分析入口則已透過 Edge Function 嚴格限定最高權限帳號。
 
 ### 相關文件
 
