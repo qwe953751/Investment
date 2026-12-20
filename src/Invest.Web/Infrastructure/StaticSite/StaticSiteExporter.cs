@@ -61,7 +61,7 @@ public sealed class StaticSiteExporter(
     EtfDividendProjectionService etfDividendProjection,
     CryptoOverviewPublisher? cryptoOverviewPublisher = null,
     PeriodHistoryStore? periodHistoryStore = null,
-    MopsRevenueFilingClient? revenueFilings = null)
+    RevenueFilingStore? revenueFilings = null)
 {
     /// <summary>
     /// 催化事件頁最多列幾則。六十天的重大訊息篩掉例行公告之後還有一千多則，
@@ -1122,26 +1122,18 @@ public sealed class StaticSiteExporter(
         DateOnly? since,
         CancellationToken cancellationToken)
     {
-        var cachePath = Environment.GetEnvironmentVariable("REVENUE_ANNOUNCEMENTS_CACHE_FILE");
-        if (!string.IsNullOrWhiteSpace(cachePath) && since is { } cacheStart)
-        {
-            var json = await File.ReadAllTextAsync(cachePath, cancellationToken);
-            var count = ValidateRevenueAnnouncementCache(json, cacheStart);
-            await File.WriteAllTextAsync(Path.Combine(dataDirectory, "revenue-announcements.json"),
-                json, cancellationToken);
-            return $"沿用已發布的 {count} 筆 MOPS 月營收公告日期。";
-        }
-
-        IReadOnlyList<MonthlyRevenueAnnouncement> announcements = [];
-        var available = since is not null;
-        string? warning = null;
+        // 只讀 data 分支的申報紀錄，匯出時不連公開資訊觀測站：那裡連不上時不能擋住當天收盤資料的發布。
+        // 申報紀錄由 sync-revenue-filings 另外更新。
+        IReadOnlyList<MonthlyRevenueAnnouncement> material = [];
+        RevenueFilingCoverage? coverage = null;
+        IReadOnlyList<MonthlyRevenueAnnouncement> filings = [];
 
         if (since is { } start)
         {
             try
             {
-                var raw = await materialEvents.LoadRevenueAnnouncementsSinceAsync(start, cancellationToken);
-                announcements = MopsMonthlyRevenueAnnouncementParser.Parse(raw);
+                material = MopsMonthlyRevenueAnnouncementParser.Parse(
+                    await materialEvents.LoadRevenueAnnouncementsSinceAsync(start, cancellationToken));
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -1149,73 +1141,69 @@ public sealed class StaticSiteExporter(
             }
             catch (Exception)
             {
-                // 官方公告日期是選用圖層；來源不可用時輸出明確 unavailable，不回退到抓取時間。
-                available = false;
-                warning = "官方公告資料目前無法取得。";
-                logger.LogWarning("讀取 MOPS 月營收公告日期失敗；K 線不會顯示推估日期。");
+                logger.LogWarning("讀取 MOPS 重大訊息的營收公告失敗；興櫃公司不會顯示公告日期。");
+            }
+
+            if (revenueFilings is not null)
+            {
+                try
+                {
+                    coverage = await revenueFilings.LoadCoverageAsync(cancellationToken);
+                    filings = await revenueFilings.LoadFirstFilingsAsync(cancellationToken);
+                }
+                catch (Exception exception) when (exception is IOException or InvalidDataException or JsonException)
+                {
+                    coverage = null;
+                    logger.LogWarning(exception, "營收申報快取無法讀取；K 線不會顯示營收公告日期。");
+                }
             }
         }
 
-        if (since is { } filingStart && revenueFilings is not null)
-        {
-            // 官方 F22 是例行營收申報日期；失敗或截斷時中止 export，保留上一個正式版本。
-            // 先查完整上個月，讓月中起點以前的首次申報參與去重；不能把後來更正當首次公告。
-            var revenueStart = new DateOnly(filingStart.Year, filingStart.Month, 1).AddMonths(-1);
-            var filings = await revenueFilings.LoadAsync(revenueStart,
-                DateOnly.FromDateTime(DateTime.UtcNow.AddHours(8)), cancellationToken);
-            var filingKeys = filings.Select(item => (item.Ticker, item.Month)).ToHashSet();
-            var visibleFilings = filings.Where(item => item.Month >= revenueStart && item.AnnouncedOn >= filingStart).ToArray();
-            announcements = visibleFilings.Concat(announcements.Where(old =>
-                    !filingKeys.Contains((old.Ticker, old.Month))))
-                .OrderBy(item => item.AnnouncedOn).ThenBy(item => item.Ticker, StringComparer.Ordinal).ToArray();
-            available = true;
-            warning = "上市櫃使用官方 F22 申報紀錄；興櫃僅有已取得的官方重大訊息，歷史日期尚未全量涵蓋。";
-        }
+        var export = BuildRevenueAnnouncements(since, coverage, filings, material);
+        await WriteJsonAsync(Path.Combine(dataDirectory, "revenue-announcements.json"), export, cancellationToken);
 
-        await WriteJsonAsync(
-            Path.Combine(dataDirectory, "revenue-announcements.json"),
-            new RevenueAnnouncementsExport(
-                1,
-                "MOPS",
-                since?.ToString("yyyy-MM-dd"),
-                available,
-                warning,
-                [.. announcements.Select(item => new RevenueAnnouncementExport(
-                    item.Ticker,
-                    item.Month.ToString("yyyy-MM"),
-                    item.AnnouncedOn.ToString("yyyy-MM-dd"),
-                    item.AnnouncedTime?.ToString("HH:mm:ss")))]),
-            cancellationToken);
-
-        return available
-            ? $"已輸出 {announcements.Count} 筆 MOPS 月營收公告日期。"
+        return export.Available
+            ? $"已輸出 {export.Events.Count} 筆 MOPS 月營收公告日期。"
             : "MOPS 月營收公告日期不可用；K 線不會使用推估日期。";
     }
 
-    internal static int ValidateRevenueAnnouncementCache(string json, DateOnly since)
+    /// <summary>
+    /// 由已存的官方申報組出 K 線標記。涵蓋範圍不足時明確輸出 unavailable，不拿不完整的歷史充數：
+    /// 缺了前面的月份，日後的更正會被誤當成首次公告。
+    /// </summary>
+    internal static RevenueAnnouncementsExport BuildRevenueAnnouncements(
+        DateOnly? since,
+        RevenueFilingCoverage? coverage,
+        IReadOnlyList<MonthlyRevenueAnnouncement> filings,
+        IReadOnlyList<MonthlyRevenueAnnouncement> material)
     {
-        var cache = JsonSerializer.Deserialize<RevenueAnnouncementsExport>(json, JsonOptions);
-        if (cache is null || cache.SchemaVersion != 1 || cache.Source != "MOPS" || !cache.Available
-            || !DateOnly.TryParseExact(cache.From, "yyyy-MM-dd", CultureInfo.InvariantCulture,
-                DateTimeStyles.None, out var from) || from > since || cache.Events is not { Count: > 0 })
-            throw new InvalidDataException("已發布的 MOPS 公告快取格式或涵蓋範圍不足。");
+        // 先備齊完整上個月，讓月中起點以前的首次申報參與去重；不能把後來更正當首次公告。
+        var revenueStart = since is { } date ? new DateOnly(date.Year, date.Month, 1).AddMonths(-1) : default;
 
-        var keys = new HashSet<(string, string)>();
-        foreach (var row in cache.Events)
+        if (since is not { } start || coverage?.CompleteThrough is not { } through || coverage.Since > revenueStart)
         {
-            if (row is null || string.IsNullOrWhiteSpace(row.Ticker)
-                || row.Ticker.Length is < 4 or > 6 || !row.Ticker.All(char.IsAsciiDigit)
-                || !DateOnly.TryParseExact(row.Month + "-01", "yyyy-MM-dd", CultureInfo.InvariantCulture,
-                    DateTimeStyles.None, out var month)
-                || !DateOnly.TryParseExact(row.AnnouncedOn, "yyyy-MM-dd", CultureInfo.InvariantCulture,
-                    DateTimeStyles.None, out var date)
-                || date < from || date < month
-                || (row.AnnouncedTime is not null && !TimeOnly.TryParseExact(row.AnnouncedTime, "HH:mm:ss",
-                    CultureInfo.InvariantCulture, DateTimeStyles.None, out _))
-                || !keys.Add((row.Ticker, row.Month)))
-                throw new InvalidDataException("已發布的 MOPS 公告快取含無效或重複資料。");
+            return new RevenueAnnouncementsExport(
+                1, "MOPS", since?.ToString("yyyy-MM-dd"), false, "官方公告資料目前無法取得。", []);
         }
-        return cache.Events.Count;
+
+        var filingKeys = filings.Select(item => (item.Ticker, item.Month)).ToHashSet();
+        var visible = filings
+            .Where(item => item.Month >= revenueStart && item.AnnouncedOn >= start)
+            .Concat(material.Where(item => !filingKeys.Contains((item.Ticker, item.Month))))
+            .OrderBy(item => item.AnnouncedOn)
+            .ThenBy(item => item.Ticker, StringComparer.Ordinal);
+
+        return new RevenueAnnouncementsExport(
+            1,
+            "MOPS",
+            start.ToString("yyyy-MM-dd"),
+            true,
+            $"上市櫃使用官方 F22 申報紀錄，已查到 {through:yyyy-MM-dd}；興櫃僅有已取得的官方重大訊息，歷史日期尚未全量涵蓋。",
+            [.. visible.Select(item => new RevenueAnnouncementExport(
+                item.Ticker,
+                item.Month.ToString("yyyy-MM"),
+                item.AnnouncedOn.ToString("yyyy-MM-dd"),
+                item.AnnouncedTime?.ToString("HH:mm:ss")))]);
     }
 
     private static TopicExport ToExport(Topic topic) => new(
@@ -3193,7 +3181,7 @@ public sealed class StaticSiteExporter(
         IReadOnlyDictionary<string, TopicNewsHeatCalculator.TopicNews>? NewsByTopic,
         IReadOnlyDictionary<string, TopicNewsSourceExport>? NewsSources);
 
-    private sealed record RevenueAnnouncementsExport(
+    internal sealed record RevenueAnnouncementsExport(
         int SchemaVersion,
         string Source,
         string? From,
@@ -3201,7 +3189,7 @@ public sealed class StaticSiteExporter(
         string? Warning,
         IReadOnlyList<RevenueAnnouncementExport> Events);
 
-    private sealed record RevenueAnnouncementExport(
+    internal sealed record RevenueAnnouncementExport(
         string Ticker,
         string Month,
         string AnnouncedOn,

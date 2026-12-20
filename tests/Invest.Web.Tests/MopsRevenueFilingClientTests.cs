@@ -9,7 +9,7 @@ namespace Invest.Web.Tests;
 public sealed class MopsRevenueFilingClientTests
 {
     [Fact]
-    public async Task SplitsCappedRangesAndKeepsFirstOfficialFilingForEachMarket()
+    public async Task SplitsCappedRangesAndKeepsEveryOfficialFilingForEachMarket()
     {
         var requests = new List<string>();
         var client = new MopsRevenueFilingClient(new HttpClient(new Handler(request =>
@@ -24,10 +24,10 @@ public sealed class MopsRevenueFilingClientTests
             var date = q["SDATE"] == "2026/11/01" ? "115/11/01" : "115/11/02";
             return Success(Enumerable.Range(0, count).Select(_ => Row(ticker, market, date)));
         })));
-        var rows = await client.LoadAsync(new(2026, 11, 1), new(2026, 11, 2));
+        var rows = await LoadBoth(client, new(2026, 11, 1), new(2026, 11, 2));
         Assert.Equal(6, requests.Count);
-        Assert.Equal(2, rows.Count);
-        Assert.All(rows, row => Assert.Equal(new DateOnly(2026, 11, 1), row.AnnouncedOn));
+        Assert.Equal(4, rows.Count);
+        Assert.Equal(2, rows.Count(row => row.AnnouncedOn == new DateOnly(2026, 11, 1)));
         Assert.All(rows, row => Assert.Equal(new DateOnly(2026, 10, 1), row.Month));
     }
 
@@ -36,7 +36,7 @@ public sealed class MopsRevenueFilingClientTests
     {
         var client = new MopsRevenueFilingClient(new HttpClient(new Handler(_ =>
             Success([Row("6213", "上市", "115/10/05")]))));
-        await Assert.ThrowsAsync<InvalidDataException>(() => client.LoadAsync(new(2026, 11, 1), new(2026, 11, 2)));
+        await Assert.ThrowsAsync<InvalidDataException>(() => LoadBoth(client, new(2026, 11, 1), new(2026, 11, 2)));
     }
 
     [Fact]
@@ -52,7 +52,7 @@ public sealed class MopsRevenueFilingClientTests
             return Success([Row((q["TYPEK"] == "sii" ? "62" : "54") + day,
                 q["TYPEK"] == "sii" ? "上市" : "上櫃", "115/11/" + day)]);
         })));
-        var rows = await client.LoadAsync(new(2026, 11, 1), new(2026, 11, 2));
+        var rows = await LoadBoth(client, new(2026, 11, 1), new(2026, 11, 2));
         Assert.Equal(6, requests);
         Assert.Equal(4, rows.Count);
         Assert.Equal(2, rows.Count(row => row.AnnouncedOn == new DateOnly(2026, 11, 1)));
@@ -64,7 +64,7 @@ public sealed class MopsRevenueFilingClientTests
     {
         var client = new MopsRevenueFilingClient(new HttpClient(new Handler(_ =>
             Success(Enumerable.Range(0, 1000).Select(_ => Row("6213", "上市", "115/11/05"))))));
-        await Assert.ThrowsAsync<InvalidDataException>(() => client.LoadAsync(new(2026, 11, 5), new(2026, 11, 5)));
+        await Assert.ThrowsAsync<InvalidDataException>(() => LoadBoth(client, new(2026, 11, 5), new(2026, 11, 5)));
     }
 
     [Fact]
@@ -76,9 +76,18 @@ public sealed class MopsRevenueFilingClientTests
             return Success([Row(q["TYPEK"] == "sii" ? "6213" : "5483",
                 q["TYPEK"] == "sii" ? "上市" : "上櫃", "115/11/05", "")]);
         })));
-        var rows = await client.LoadAsync(new(2026, 11, 5), new(2026, 11, 5));
+        var rows = await LoadBoth(client, new(2026, 11, 5), new(2026, 11, 5));
         Assert.Equal(2, rows.Count);
         Assert.All(rows, row => Assert.Null(row.AnnouncedTime));
+    }
+
+    private static async Task<List<MonthlyRevenueAnnouncement>> LoadBoth(
+        MopsRevenueFilingClient client, DateOnly since, DateOnly through)
+    {
+        var rows = new List<MonthlyRevenueAnnouncement>();
+        foreach (var market in MopsRevenueFilingClient.Markets)
+            rows.AddRange(await client.LoadMarketAsync(market, since, through));
+        return rows;
     }
 
     private static object Row(string ticker, string market, string date, string time = "17:25:28") => new

@@ -89,7 +89,7 @@ if (command == "asset-formulas")
 }
 var isConsoleCommand =
     command == "backfill-periods" ||
-    command is "backfill" or "backfill-bars" or "backfill-index-weights" or "backfill-etfs" or "backfill-emerging" or "backfill-tdr" or "backfill-reference" or "close-coverage" or "verify-kline-cache" or "backfill-us" or "backfill-overview" or "crypto-overview" or "market-overview-intraday" or "market-turnover" or "backfill-turnover" or "verify-us-freshness" or "export" or "intraday" or "backfill-intraday-heat" or "backfill-intraday-topic"
+    command is "backfill" or "backfill-bars" or "backfill-index-weights" or "backfill-etfs" or "backfill-emerging" or "backfill-tdr" or "backfill-reference" or "close-coverage" or "verify-kline-cache" or "backfill-us" or "backfill-overview" or "crypto-overview" or "market-overview-intraday" or "market-turnover" or "backfill-turnover" or "sync-revenue-filings" or "verify-us-freshness" or "export" or "intraday" or "backfill-intraday-heat" or "backfill-intraday-topic"
         or "market-structure-intraday-audit" or "market-structure-audit" or "repair-market-indices" or "rebuild-market-structure" or "rebuild-intraday-ranking" or "sync" or "sync-fx" or "verify" or "status" or "curve" or "revenue" or "material-events" or "alert" or "alert-clear" or "ocr-poc" or "ocr-worker" or "market-day" or "export-market-calendar" or "import-asset-operation-sheet" or "etf-dividends";
 
 string[] hostArgs = isConsoleCommand || command == "asset-preview" ? [] : args;
@@ -200,6 +200,8 @@ builder.Services.AddTransient<IntradayTopicHeatWorker>();
 builder.Services.AddTransient<IntradayMarketStructureWorker>();
 builder.Services.AddSingleton<MarketFlagStore>();
 builder.Services.AddSingleton<RevenueStore>();
+builder.Services.AddSingleton<RevenueFilingStore>();
+builder.Services.AddTransient<RevenueFilingCollector>();
 builder.Services.AddSingleton<MaterialEventStore>();
 builder.Services.AddSingleton<DailyQuoteSyncStore>();
 builder.Services.AddSingleton<HeartbeatStore>();
@@ -490,6 +492,12 @@ if (command is "market-turnover")
 if (command is "backfill-turnover")
 {
     await RunMarketTurnoverBackfillAsync(app.Services, args);
+    return;
+}
+
+if (command is "sync-revenue-filings")
+{
+    await RunRevenueFilingSyncAsync(app.Services);
     return;
 }
 
@@ -3149,6 +3157,30 @@ static IReadOnlyList<string>? ParseMarketOverviewMarkets(string[] args)
     }
 
     return markets;
+}
+
+/// <summary>
+/// 增量更新上市櫃月營收的官方申報日期（見 <see cref="RevenueFilingCollector"/>）。
+/// 失敗時以非零狀態結束，但已查完的部分都已存檔，下一輪會接著查。
+/// </summary>
+static async Task RunRevenueFilingSyncAsync(IServiceProvider services)
+{
+    using var scope = services.CreateScope();
+    var collector = scope.ServiceProvider.GetRequiredService<RevenueFilingCollector>();
+    var today = DateOnly.FromDateTime(
+        TimeZoneInfo.ConvertTimeBySystemTimeZoneId(DateTimeOffset.UtcNow, "Asia/Taipei").DateTime);
+
+    try
+    {
+        var report = await collector.CollectAsync(today, new Progress<string>(Console.WriteLine));
+        Console.WriteLine($"營收申報日期已更新到 {report.Through:yyyy-MM-dd}：查詢 {report.Queries} 段，讀到 {report.Filings} 筆。");
+    }
+    catch (Exception exception) when (exception is HttpRequestException or OperationCanceledException
+        or InvalidDataException or System.Text.Json.JsonException or IOException)
+    {
+        Console.Error.WriteLine($"營收申報日期更新失敗：{exception.Message}。已查完的部分都保留，下一輪接著查。");
+        Environment.ExitCode = 1;
+    }
 }
 
 /// <summary>

@@ -455,6 +455,17 @@ jobs:
         timeout-minutes: 10
         run: dotnet run -c Release --project src/Invest.Web -- backfill-periods --refresh-existing
 
+      # K 線營收標記用的官方申報日期。原本在匯出網站時才整段重查，一次連線失敗就讓當天收盤資料
+      # 不發布（2026-12 的 21 次完整流程有 10 次）。現在是允許失敗的獨立步驟：平常只查最近一週，
+      # 結果存進 data/imports-revenue-filings，失敗時由最後面獨立的「營收公告日期」警報提醒，隔天接著補。
+      # 必須在「保存行情快取」之前，否則這一輪抓到的進不了 data 分支。
+      - name: 更新營收公告日期
+        id: revenue_filings
+        if: ${{ !cancelled() && inputs.publish-only != true }}
+        continue-on-error: true
+        timeout-minutes: 10
+        run: dotnet run -c Release --project src/Invest.Web -- sync-revenue-filings
+
       - name: 保存行情快取
         id: save_quotes
         if: ${{ !cancelled() && inputs.publish-only != true }}
@@ -462,8 +473,8 @@ jobs:
         run: |
           # imports-ref、imports-weights、imports-shares 要等第一次補抓成功才會生出來。目錄還不存在時
           # git add 會以 pathspec 錯誤整步中止，連帶擋掉上面已經抓好的行情。
-          mkdir -p imports-ref imports-weights imports-shares imports-periods
-          git add -A imports imports-ref imports-weights imports-shares market-calendar.json
+          mkdir -p imports-ref imports-weights imports-shares imports-periods imports-revenue-filings
+          git add -A imports imports-ref imports-weights imports-shares imports-revenue-filings market-calendar.json
           find imports-periods -type f -name '*.json' -print0 | xargs -0 -r git add --
 
           # 行情只增不減。真的少了檔案代表出了意外，寧可讓整個流程停在這裡，
@@ -582,7 +593,6 @@ jobs:
         id: export_site
         if: ${{ !cancelled() }}
         env:
-          PUBLISH_ONLY: ${{ inputs.publish-only }}
           SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
           # 只用來判斷 manifest 能否啟用已備妥的盤中 CDN；絕不寫入靜態輸出。
           SUPABASE_STORAGE_SECRET_KEY: ${{ secrets.SUPABASE_STORAGE_SECRET_KEY }}
@@ -592,18 +602,6 @@ jobs:
           ETF_DIVIDEND_BATCH: ${{ inputs.etf-dividends-batch }}
         run: |
           set -euo pipefail
-          if [ "$PUBLISH_ONLY" = 'true' ]; then
-              # 純發布沿用已成功發布的官方公告，避免每次重查整段 F22 歷史。
-              cache="$GITHUB_WORKSPACE/publish/revenue-cache"
-              mkdir -p "$cache"
-              base="https://frank-invest.github.io"
-              curl --fail --show-error --silent --retry 3 --max-time 45 "$base/manifest.json?verify=$GITHUB_RUN_ID" -o "$cache/manifest.json"
-              version=$(jq -er '.version | tostring | select(test("^[0-9]+$"))' "$cache/manifest.json")
-              curl --fail --show-error --silent --retry 3 --max-time 45 "$base/data/revenue-announcements.json?v=$version&verify=$GITHUB_RUN_ID" -o "$cache/revenue-announcements.json"
-              export REVENUE_ANNOUNCEMENTS_CACHE_FILE="$cache/revenue-announcements.json"
-              echo "MOPS 公告快取取自公開版本 $version；export 會驗證格式與日期範圍。"
-              sha256sum "$REVENUE_ANNOUNCEMENTS_CACHE_FILE"
-          fi
           # 無增量重建避免以過期的內嵌前端資源產生靜態網站；export 明確使用剛建好的組件。
           dotnet build -c Release --no-restore --no-incremental src/Invest.Web/Invest.Web.csproj
           dotnet run --no-build -c Release --project src/Invest.Web -- export "$GITHUB_WORKSPACE/publish/site"
@@ -795,6 +793,21 @@ jobs:
               else
                   exit 1
               fi
+          fi
+
+      # 營收公告日期查不到不影響排行發布，所以也用獨立的鈴鐺；規則和下面的匯率警報相同。
+      - name: 更新「營收公告日期」警報
+        if: ${{ always() && (steps.revenue_filings.outcome == 'success' || steps.revenue_filings.outcome == 'failure') }}
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ '${{ steps.revenue_filings.outcome }}' = 'success' ]; then
+              dotnet run -c Release --project src/Invest.Web -- alert-clear "營收公告日期"
+          else
+              dotnet run -c Release --project src/Invest.Web -- alert "營收公告日期" warning \
+                  "公開資訊觀測站這一輪查不到，K 線的營收標記可能少了最近幾天的公告；下一輪會自動補上，日期仍是官方公告日。排行與行情不受影響。" \
+                  "$RUN_URL"
           fi
 
       # 獨立於「每日排行快照」那顆鈴鐺：匯率取不到不代表排行沒發布（見「更新美元兌台幣參考匯率」）。

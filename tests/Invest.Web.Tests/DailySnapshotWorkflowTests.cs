@@ -388,7 +388,7 @@ public sealed class DailySnapshotWorkflowTests
         var save = workflow[workflow.IndexOf("- name: 保存行情快取", StringComparison.Ordinal)..];
         Assert.True(
             save.IndexOf("mkdir -p imports-ref imports-weights imports-shares", StringComparison.Ordinal)
-                < save.IndexOf("git add -A imports imports-ref imports-weights imports-shares market-calendar.json", StringComparison.Ordinal),
+                < save.IndexOf("git add -A imports imports-ref imports-weights imports-shares imports-revenue-filings market-calendar.json", StringComparison.Ordinal),
             "要先確保 imports-ref、imports-weights、imports-shares 目錄存在，再 git add。");
     }
 

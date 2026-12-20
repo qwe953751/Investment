@@ -10,23 +10,31 @@ public sealed partial class MopsRevenueFilingClient(HttpClient httpClient)
     private const string Endpoint = "https://mopsov.twse.com.tw/mops/web/ezsearch_query";
     private const int ResultLimit = 1000;
 
+    /// <summary>上市（sii）與上櫃（otc）。F22 一次只能查一個市場。</summary>
+    public static readonly IReadOnlyList<string> Markets = ["sii", "otc"];
+
+    /// <summary>
+    /// 連線類錯誤（拒絕連線、DNS、SSL、5xx、回錯誤網頁）每次重試前等多久。
+    /// 2026-12 的 21 次完整流程有 10 次只因其中一次連線失敗就整個中止。
+    /// </summary>
+    internal IReadOnlyList<TimeSpan> RetryDelays { get; init; } =
+        [TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(45)];
+
+    /// <summary>每次查詢之間的禮貌性間隔。</summary>
+    internal TimeSpan RequestDelay { get; init; } = TimeSpan.FromMilliseconds(600);
+
     [GeneratedRegex(@"^(?<year>\d{3,4})年(?<month>\d{1,2})月營業收入$")]
     private static partial Regex PeriodPattern { get; }
 
-    public async Task<IReadOnlyList<MonthlyRevenueAnnouncement>> LoadAsync(
-        DateOnly since, DateOnly through, CancellationToken cancellationToken = default)
+    /// <summary>查一個市場的一段日期，回傳官方列出的每一筆申報（含日後更正；由讀取端取最早一筆）。</summary>
+    public async Task<IReadOnlyList<MonthlyRevenueAnnouncement>> LoadMarketAsync(
+        string market, DateOnly since, DateOnly through, CancellationToken cancellationToken = default)
     {
         if (through < since) throw new ArgumentOutOfRangeException(nameof(through));
+        if (!Markets.Contains(market)) throw new ArgumentException($"不支援的申報市場 {market}。", nameof(market));
         var result = new List<MonthlyRevenueAnnouncement>();
-        foreach (var market in new[] { "sii", "otc" })
-            for (var start = since; start <= through; start = start.AddDays(7))
-                await LoadRangeAsync(market, start,
-                    start.AddDays(6) < through ? start.AddDays(6) : through, result, cancellationToken);
-        if (through.DayNumber - since.DayNumber >= 31 && result.Count == 0)
-            throw new InvalidDataException("MOPS F22 unexpectedly returned no historical filings.");
-        return result.GroupBy(row => (row.Ticker, row.Month))
-            .Select(group => group.OrderBy(row => row.AnnouncedOn).ThenBy(row => row.AnnouncedTime ?? TimeOnly.MaxValue).First())
-            .OrderBy(row => row.AnnouncedOn).ThenBy(row => row.Ticker, StringComparer.Ordinal).ToArray();
+        await LoadRangeAsync(market, since, through, result, cancellationToken);
+        return result;
     }
 
     private async Task LoadRangeAsync(string market, DateOnly since, DateOnly through,
@@ -43,13 +51,10 @@ public sealed partial class MopsRevenueFilingClient(HttpClient httpClient)
         using var content = new FormUrlEncodedContent(query);
         // 官方端點支援 GET，日期與市場條件完整保留在請求 URL。
         var url = Endpoint + "?" + await content.ReadAsStringAsync(cancellationToken);
-        await Task.Delay(600, cancellationToken);
-        string json;
+        JsonDocument document;
         try
         {
-            using var response = await httpClient.GetAsync(url, cancellationToken);
-            response.EnsureSuccessStatusCode();
-            json = (await response.Content.ReadAsStringAsync(cancellationToken)).TrimStart('\uFEFF', '\r', '\n', '\t', ' ');
+            document = await GetDocumentAsync(url, retryTimeout: since == through, cancellationToken);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && since < through)
         {
@@ -59,8 +64,8 @@ public sealed partial class MopsRevenueFilingClient(HttpClient httpClient)
             await LoadRangeAsync(market, middle.AddDays(1), through, result, cancellationToken);
             return;
         }
-        using var document = JsonDocument.Parse(json);
-        var root = document.RootElement;
+        using var response = document;
+        var root = response.RootElement;
         if (root.GetProperty("status").GetString() != "success")
         {
             if (root.TryGetProperty("message", out var message)
@@ -97,6 +102,36 @@ public sealed partial class MopsRevenueFilingClient(HttpClient httpClient)
             TimeOnly? time = string.IsNullOrWhiteSpace(timeText) ? null
                 : TimeOnly.ParseExact(timeText, "HH:mm:ss", CultureInfo.InvariantCulture);
             result.Add(new MonthlyRevenueAnnouncement(ticker, month, announced, time));
+        }
+    }
+
+    /// <summary>
+    /// 取回一次查詢；只重試連線類錯誤。多天的逾時交給呼叫端縮小範圍，單日逾時已經不能再縮小，
+    /// 所以在這裡重試。資料內容不對（日期、市場、筆數）一律不重試，直接讓呼叫端失敗。
+    /// </summary>
+    private async Task<JsonDocument> GetDocumentAsync(string url, bool retryTimeout, CancellationToken cancellationToken)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            await Task.Delay(RequestDelay, cancellationToken);
+            try
+            {
+                using var response = await httpClient.GetAsync(url, cancellationToken);
+                response.EnsureSuccessStatusCode();
+                var json = await response.Content.ReadAsStringAsync(cancellationToken);
+                return JsonDocument.Parse(json.TrimStart('\uFEFF', '\r', '\n', '\t', ' '));
+            }
+            catch (Exception exception) when (
+                attempt < RetryDelays.Count
+                && !cancellationToken.IsCancellationRequested
+                && (exception is HttpRequestException or JsonException
+                    || (retryTimeout && exception is OperationCanceledException)))
+            {
+                Console.WriteLine(
+                    $"MOPS F22 第 {attempt + 1} 次查詢失敗（{exception.GetType().Name}），"
+                    + $"{RetryDelays[attempt].TotalSeconds:0} 秒後重試。");
+                await Task.Delay(RetryDelays[attempt], cancellationToken);
+            }
         }
     }
 }

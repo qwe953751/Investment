@@ -1,0 +1,99 @@
+# 一次補一整段歷史，全程在 GitHub 上執行。只有手動觸發，平常用不到：
+#
+#   revenue-filings  月營收官方申報日期（data/imports-revenue-filings）。第一次上線要查約一年；
+#                    之後每天由 daily-snapshot.yml 增量更新，中斷也會自己從斷點接著查。
+#   turnover         美股／日韓成交金額前 20 的缺日（data/imports-turnover）。不覆蓋既有檔案。
+#
+# 已存在的資料不會重抓也不會覆蓋，失敗時直接重跑同一個選項就會接續。
+# 和每日完整快照共用同一個併發鎖：兩邊都會寫 data 分支。
+
+name: 補抓歷史資料
+
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        description: 要補哪一種資料
+        type: choice
+        options: [revenue-filings, turnover]
+        required: true
+      since:
+        description: 成交排行從哪一天開始補（yyyy-MM-dd，只用於 turnover）
+        default: '2026-11-02'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: daily-snapshot
+  cancel-in-progress: false
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+
+    env:
+      TZ: Asia/Taipei
+
+    steps:
+      - name: 取出原始碼
+        uses: actions/checkout@v4
+
+      - name: 取出行情快取
+        uses: actions/checkout@v4
+        with:
+          ref: data
+          path: data
+          # 等一下要從這裡 push，淺層 clone 有機會被拒絕。
+          fetch-depth: 0
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      # 失敗留到最後才回報，已抓到的部分一定先保存。
+      - name: 補抓
+        id: backfill
+        continue-on-error: true
+        timeout-minutes: 130
+        env:
+          TASK: ${{ inputs.task }}
+          SINCE: ${{ inputs.since }}
+        run: |
+          if [ "$TASK" = revenue-filings ]; then
+              dotnet run -c Release --project src/Invest.Web -- sync-revenue-filings
+          else
+              dotnet run -c Release --project src/Invest.Web -- backfill-turnover --markets us,jp,kr --since "$SINCE"
+          fi
+
+      - name: 保存
+        if: ${{ !cancelled() }}
+        working-directory: data
+        run: |
+          mkdir -p imports-revenue-filings imports-turnover
+          git add -A imports-revenue-filings imports-turnover
+
+          # 歷史只增不減。
+          if git diff --cached --name-only --diff-filter=D | grep -q .; then
+              echo "偵測到歷史檔案被刪除，中止：" >&2
+              git diff --cached --name-only --diff-filter=D >&2
+              exit 1
+          fi
+
+          if git diff --cached --quiet; then
+              echo "沒有新的資料。"
+              exit 0
+          fi
+
+          git diff --cached --stat | tail -1
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -qm "補抓歷史資料 $(date +%Y-%m-%d)"
+          bash ../scripts/push-data-branch.sh
+
+      - name: 回報結果
+        if: ${{ !cancelled() && steps.backfill.outcome != 'success' }}
+        run: |
+          echo "::error::沒有全部補完；已抓到的部分已保存，重跑同一個選項即可接續。"
+          exit 1
