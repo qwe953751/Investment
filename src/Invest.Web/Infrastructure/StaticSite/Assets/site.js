@@ -7757,8 +7757,13 @@ function renderNotes() {
             privateLayout.hidden = true;
         }
         if (podcastPreview) {
+            const keepOpenImportPanel = !podcastPreview.hidden
+                && isPodcastImportPanelBusyOrOpen()
+                && podcastPreview.querySelector('.podcast-preview-import-panel:not([hidden])') !== null;
             podcastPreview.hidden = false;
-            renderPodcastNotesPreview();
+            if (!keepOpenImportPanel) {
+                renderPodcastNotesPreview();
+            }
         }
         return;
     }
@@ -8555,6 +8560,12 @@ function podcastPreviewSourceFromInput(values, id, preferredGenerated = null) {
             : podcastPreviewGenerateAnalysis(analysis),
         updatedAt: new Date().toISOString()
     };
+}
+
+function isPodcastImportPanelBusyOrOpen() {
+    return podcastPreviewImportOpen
+        || Boolean(podcastPreviewEditingId)
+        || podcastYouTubeAnalyzeBusy;
 }
 
 function canUsePodcastYouTubeAi() {
@@ -33809,7 +33820,7 @@ async function load() {
         renderNotes();
         await Promise.all([refreshNotes(), refreshPodcastSources()]);
 
-        if (state.view === 'notes') {
+        if (state.view === 'notes' && !isPodcastImportPanelBusyOrOpen()) {
             renderNotes();
         }
 
@@ -34301,22 +34312,33 @@ function startIntradayTimer() {
                 refreshAlerts();
             }
 
-            // 筆記只在使用者正看著這一頁時背景重讀：不在這一頁時沒必要打資料庫，
-            // 而且正在編輯時被背景重讀蓋掉草稿——renderNoteEditor 會保留 notesDraft，
-            // 所以就算列表換新，正在打的字也不會不見。
-            if (state.view === 'notes' && !document.hidden && notesIsStale()) {
+            // 筆記只在使用者正看著這一頁且不在「股癌」子頁籤時背景重讀：
+            // 否則在「股癌」匯入面板開著或 AI 分析中時，refreshNotes() 結束後呼叫 renderNotes()
+            // 會整塊重畫並清空正在輸入或等待回填的表單。
+            if (state.view === 'notes'
+                && !document.hidden
+                && podcastPreviewTabKey() !== 'gooaye'
+                && notesIsStale()) {
                 void refreshNotes().then(() => {
-                    if (state.view === 'notes') {
+                    if (state.view === 'notes'
+                        && podcastPreviewTabKey() !== 'gooaye'
+                        && !isPodcastImportPanelBusyOrOpen()) {
                         renderNotes();
                     }
                 });
             }
 
-            // Podcast 來源同理：匯入面板開著時先不要重讀，避免蓋掉正在輸入的欄位
+            // Podcast 來源同理：匯入面板開著、編輯中或 AI 分析中都先不要重讀，避免蓋掉正在輸入的欄位
             // （這個表單沒有像筆記那樣的草稿機制，重畫會直接清空 input）。
-            if (state.view === 'notes' && !document.hidden && podcastSourcesIsStale() && !podcastPreviewImportOpen) {
+            if (state.view === 'notes'
+                && !document.hidden
+                && podcastPreviewTabKey() === 'gooaye'
+                && podcastSourcesIsStale()
+                && !isPodcastImportPanelBusyOrOpen()) {
                 void refreshPodcastSources().then(() => {
-                    if (state.view === 'notes' && !podcastPreviewImportOpen) {
+                    if (state.view === 'notes'
+                        && podcastPreviewTabKey() === 'gooaye'
+                        && !isPodcastImportPanelBusyOrOpen()) {
                         renderNotes();
                     }
                 });
@@ -38807,7 +38829,7 @@ async function start() {
         renderNotes();
         await Promise.all([refreshNotes(), refreshPodcastSources()]);
 
-        if (state.view === 'notes') {
+        if (state.view === 'notes' && !isPodcastImportPanelBusyOrOpen()) {
             renderNotes();
         }
 

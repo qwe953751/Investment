@@ -17,6 +17,14 @@ const YOUTUBE_HOSTS = new Set([
     'youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com',
     'youtu.be', 'www.youtu.be'
 ]);
+const KNOWN_CHANNEL_IDS_BY_HANDLE = {
+    '@gooaye': 'UC23rnlQU_qE3cec9x709peA'
+};
+const YOUTUBE_BROWSER_HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    'Accept-Language': 'zh-TW,zh;q=0.9,en;q=0.8',
+    Cookie: 'CONSENT=YES+cb.20210328-17-p0.en+FX+999; SOCS=CAI'
+};
 const FALLBACK_FLASH_MODELS = [
     'gemini-3.8-flash',
     'gemini-3.6-flash',
@@ -113,10 +121,63 @@ async function fetchWithTimeout(url, options, timeoutMs) {
     }
 }
 
-async function fetchYouTubeMetadata(canonicalUrl) {
+async function fetchPublishedTimeFromRss(channelId, videoId) {
+    if (!/^UC[A-Za-z0-9_-]{20,}$/.test(channelId)) return '';
+    try {
+        const resp = await fetchWithTimeout(
+            `https://www.youtube.com/feeds/videos.xml?channel_id=${encodeURIComponent(channelId)}`,
+            { method: 'GET', headers: { 'User-Agent': YOUTUBE_BROWSER_HEADERS['User-Agent'] } },
+            8_000
+        );
+        if (!resp.ok) return '';
+        const xml = await resp.text();
+        const entryPattern = new RegExp(`<yt:videoId>${videoId}</yt:videoId>[\\s\\S]*?<published>([^<]+)</published>`);
+        const match = xml.match(entryPattern);
+        return match ? toTaipeiDateTimeLocal(match[1]) : '';
+    } catch {
+        return '';
+    }
+}
+
+async function resolveChannelIdFromAuthorUrl(authorUrl) {
+    const raw = String(authorUrl ?? '').trim();
+    if (!raw) return '';
+    let parsed;
+    try {
+        parsed = new URL(raw);
+    } catch {
+        return '';
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (parsed.protocol !== 'https:' || (host !== 'www.youtube.com' && host !== 'youtube.com')) {
+        return '';
+    }
+    const directChannel = parsed.pathname.match(/^\/channel\/(UC[A-Za-z0-9_-]{20,})/);
+    if (directChannel) return directChannel[1];
+    const handleMatch = parsed.pathname.match(/^\/(@[^/]+)/);
+    if (handleMatch) {
+        const known = KNOWN_CHANNEL_IDS_BY_HANDLE[handleMatch[1].toLowerCase()];
+        if (known) return known;
+    }
+    try {
+        const resp = await fetchWithTimeout(parsed.href, { method: 'GET', headers: YOUTUBE_BROWSER_HEADERS }, 8_000);
+        if (!resp.ok) return '';
+        const html = await resp.text();
+        const idMatch = html.match(/"externalId":"(UC[A-Za-z0-9_-]{20,})"/)
+            ?? html.match(/"channelId":"(UC[A-Za-z0-9_-]{20,})"/)
+            ?? html.match(/https:\/\/www\.youtube\.com\/feeds\/videos\.xml\?channel_id=(UC[A-Za-z0-9_-]{20,})/);
+        return idMatch ? idMatch[1] : '';
+    } catch {
+        return '';
+    }
+}
+
+async function fetchYouTubeMetadata(canonicalUrl, videoId) {
     const result = {
         title: '',
         author: '',
+        authorUrl: '',
+        channelId: '',
         episode: '',
         time: '',
         durationSeconds: null,
@@ -128,10 +189,7 @@ async function fetchYouTubeMetadata(canonicalUrl) {
         fetchWithTimeout(oembedUrl, { method: 'GET' }, 10_000),
         fetchWithTimeout(canonicalUrl, {
             method: 'GET',
-            headers: {
-                'User-Agent': 'Mozilla/5.0 (compatible; InvestPodcastBot/1.0)',
-                'Accept-Language': 'zh-TW,zh;q=0.9,en;q=0.8'
-            }
+            headers: YOUTUBE_BROWSER_HEADERS
         }, 12_000)
     ]);
 
@@ -146,6 +204,7 @@ async function fetchYouTubeMetadata(canonicalUrl) {
                 const data = await resp.json();
                 result.title = String(data?.title ?? '').trim();
                 result.author = String(data?.author_name ?? '').trim();
+                result.authorUrl = String(data?.author_url ?? '').trim();
                 result.episode = extractEpisodeFromText(result.title);
             } catch {
                 // Ignore malformed oEmbed JSON; continue with watch metadata.
@@ -163,6 +222,10 @@ async function fetchYouTubeMetadata(canonicalUrl) {
             if (publishMatch) {
                 result.time = toTaipeiDateTimeLocal(publishMatch[1]);
             }
+            const channelMatch = html.match(/"channelId":"(UC[A-Za-z0-9_-]{20,})"/);
+            if (channelMatch) {
+                result.channelId = channelMatch[1];
+            }
             const lengthMatch = html.match(/"lengthSeconds":"(\d+)"/);
             if (lengthMatch) {
                 const secs = Number(lengthMatch[1]);
@@ -176,7 +239,16 @@ async function fetchYouTubeMetadata(canonicalUrl) {
                 }
             }
         } catch {
-            // Best-effort metadata extraction; Gemini can still proceed.
+            // Best-effort metadata extraction; fall back to RSS below.
+        }
+    }
+
+    // 雲端機房 IP 偶爾會被 YouTube watch 頁擋成同意頁而漏掉 publishDate，改走公開頻道 RSS 補齊精確發布時間。
+    if (!result.time) {
+        const channelId = result.channelId || await resolveChannelIdFromAuthorUrl(result.authorUrl);
+        if (channelId) {
+            result.channelId = channelId;
+            result.time = await fetchPublishedTimeFromRss(channelId, videoId);
         }
     }
 
@@ -253,8 +325,9 @@ function buildAnalysisPrompt(metadata) {
     if (metadata.title) contextLines.push(`影片標題：${metadata.title}`);
     if (metadata.author) contextLines.push(`頻道名稱：${metadata.author}`);
     if (metadata.episode) contextLines.push(`已知集數：${metadata.episode}`);
+    if (metadata.time) contextLines.push(`發布日期（台北時間）：${metadata.time.replace('T', ' ')}`);
     const contextBlock = contextLines.length > 0
-        ? `【已知影片資訊】\n${contextLines.join('\n')}\n\n`
+        ? `【已知影片資訊】\n${contextLines.join('\n')}\n（若主講者提到「今年」「去年」「明年」「本季」等相對時間，請以已知發布日期為基準正確判讀年份，切勿誤寫成其他年份。）\n\n`
         : '';
 
     return `${contextBlock}你是一位專業的產業與投資研究員。請根據這份音訊／影片來源，全程使用**正體中文**產出一份結構嚴謹、細節豐富的「深度解析報告」，並同步輸出網站所需的結構化欄位 JSON。
@@ -569,7 +642,7 @@ Deno.serve(async request => {
             });
         }
 
-        const metadata = await fetchYouTubeMetadata(normalized.canonicalUrl);
+        const metadata = await fetchYouTubeMetadata(normalized.canonicalUrl, normalized.videoId);
         if (metadata.unavailable) {
             return json(request, 422, {
                 error: 'youtube_unavailable',

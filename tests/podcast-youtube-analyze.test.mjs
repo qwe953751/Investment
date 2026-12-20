@@ -44,8 +44,9 @@ function createEdgeHarness({
     role = 'admin',
     sessionStatus = 200,
     oembedStatus = 200,
-    oembedBody = { title: 'EP724 | 🌧', author_name: 'Gooaye 股癌' },
+    oembedBody = { title: 'EP724 | 🌧', author_name: 'Gooaye 股癌', author_url: 'https://www.youtube.com/@Gooaye' },
     watchHtml = '<html><head><meta itemprop="uploadDate" content="2026-12-18T23:30:22-08:00"></head><body>"publishDate":"2026-12-18T23:30:22-08:00","lengthSeconds":"3203"</body></html>',
+    rssXml = '<feed><entry><yt:videoId>okDII8G-uvo</yt:videoId><published>2026-12-19T07:30:22+00:00</published></entry></feed>',
     modelsList = [
         { name: 'models/gemini-3.8-flash-tts', supportedGenerationMethods: ['generateContent'] },
         { name: 'models/gemini-3.8-flash', supportedGenerationMethods: ['generateContent'] },
@@ -93,6 +94,9 @@ function createEdgeHarness({
             }
             if (target.startsWith('https://www.youtube.com/watch?v=')) {
                 return new Response(watchHtml, { status: 200, headers: { 'Content-Type': 'text/html' } });
+            }
+            if (target.startsWith('https://www.youtube.com/feeds/videos.xml?channel_id=')) {
+                return new Response(rssXml, { status: 200, headers: { 'Content-Type': 'application/atom+xml' } });
             }
             if (target.includes('/v1beta/models?')) {
                 return Response.json({ models: modelsList });
@@ -275,4 +279,36 @@ test('frontend podcast YouTube URL normalizer, Taiwan ticker parser, and form wi
     assert.match(siteSource, /\/functions\/v1\/podcast-youtube-analyze/);
     assert.match(siteSource, /canUsePodcastYouTubeAi\(\)/);
     assert.match(cssSource, /\.podcast-preview-youtube-controls/);
+});
+
+test('Edge Function falls back to public YouTube channel RSS when watch page lacks publishDate and injects date into prompt', async () => {
+    const harness = createEdgeHarness({
+        watchHtml: '<html><body>consent interstitial without publish date</body></html>'
+    });
+    const response = await harness.handler(makeRequest());
+    assert.equal(response.status, 200);
+    const data = await response.json();
+    assert.equal(data.time, '2026-12-19T15:30');
+    assert.equal(data.meta.timeDetected, true);
+    assert.ok(harness.calls.some(call => call.url.includes('feeds/videos.xml?channel_id=UC23rnlQU_qE3cec9x709peA')));
+    const geminiCall = harness.calls.find(call => call.url.includes(':generateContent'));
+    const payload = JSON.parse(geminiCall.options.body);
+    assert.match(payload.contents[0].parts[1].text, /發布日期（台北時間）：2026-12-19 15:30/);
+});
+
+test('60s notes background refresh and passive renderNotes must not wipe an open podcast import panel', () => {
+    // 60s refreshNotes must skip gooaye tab and guard against open/analyzing import panel
+    assert.match(
+        siteSource,
+        /podcastPreviewTabKey\(\) !== 'gooaye'\s*&& notesIsStale\(\)/
+    );
+    assert.match(
+        siteSource,
+        /podcastPreviewTabKey\(\) === 'gooaye'\s*&& podcastSourcesIsStale\(\)\s*&& !isPodcastImportPanelBusyOrOpen\(\)/
+    );
+    // Passive renderNotes must keep an already-mounted open import panel intact
+    assert.match(
+        siteSource,
+        /const keepOpenImportPanel = !podcastPreview\.hidden\s*&& isPodcastImportPanelBusyOrOpen\(\)\s*&& podcastPreview\.querySelector\('\.podcast-preview-import-panel:not\(\[hidden\]\)'\) !== null;/
+    );
 });
