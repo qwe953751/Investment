@@ -380,8 +380,10 @@ public class MisIntradayFailureToleranceTests
     }
 
     [Fact]
-    public async Task 復原模式遇到大型請求回空白時直接拆成小批並保留全市場驗證資料()
+    public async Task 復原模式一開始就送五十檔一批_不先送大批再逾時拆半()
     {
+        // 2026-12-21：MIS 回 100 檔要 40 秒、逾時是 35 秒，先送 100 檔等於每批白丟 35 秒。
+        // 大批一律回空白來模擬「大批必定失敗」：復原模式不應該送出任何大批。
         var universe = StockUniverse(200);
         var handler = new ScriptedHandler(channels => channels.Split('|').Length > 52 ? Reply.Blank : Reply.Ok);
         var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
@@ -397,7 +399,7 @@ public class MisIntradayFailureToleranceTests
 
         Assert.Equal(universe.Select(item => item.Ticker), snapshot.Quotes.Select(quote => quote.Ticker));
         Assert.Empty(snapshot.MissingTickers);
-        Assert.Equal(2, handler.CallsFor(channels => channels.Split('|').Length > 52));
+        Assert.Equal(0, handler.CallsFor(channels => channels.Split('|').Length > 52));
         Assert.Equal(4, handler.CallsFor(channels => channels.Split('|').Length <= 52));
     }
 

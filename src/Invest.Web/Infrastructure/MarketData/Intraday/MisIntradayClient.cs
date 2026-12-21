@@ -20,7 +20,17 @@ public sealed class MisIntradayClient(
     IConfiguration? configuration = null)
 {
     private const int BatchSize = 150;
-    private const int RecoveryBatchSize = 100;
+
+    /// <summary>
+    /// 復原模式一批幾檔。2026-12-21 開盤後 MIS 回 100 檔要 40 秒上下，幾乎每一批 100 檔都在
+    /// <see cref="AttemptTimeout"/>（35 秒）被自己取消、再拆成兩批 50 檔重送：每 100 檔白白多花 35 秒，
+    /// 09:13 那一輪全市場 1,292 秒裡約 500 秒是這樣丟掉的，網站停在 09:13 半小時以上。
+    /// 50 檔一批同一時段約 20 秒回應，所以一開始就送 50 檔，不再先試 100 檔。
+    /// </summary>
+    private const int RecoveryBatchSize = 50;
+
+    /// <summary>復原模式事後補抓的上限：同一輪缺席不超過這麼多檔才補（維持 12/16 定案的 100 檔）。</summary>
+    private const int RecoveryRepairLimit = 100;
     private const int RecoverySplitThreshold = 50;
     private const int RecoveryRepairBatchSize = 25;
     private const int BatchDelayMilliseconds = 300;
@@ -126,7 +136,7 @@ public sealed class MisIntradayClient(
 
         // 開盤後首次復原沒有新鮮的上一輪可補洞。等全市場收完後，只補抓少量失敗的代號。
         if (RecoveryMode && expectedKind == StockKind.CommonStock && tradeDate is { } roundDate
-            && missing.Count is > 0 and <= RecoveryBatchSize && missing.Count <= universe.Count * BatchLossWarningShare)
+            && missing.Count is > 0 and <= RecoveryRepairLimit && missing.Count <= universe.Count * BatchLossWarningShare)
         {
             var repairUniverse = missing.ToArray();
             missing.Clear();
