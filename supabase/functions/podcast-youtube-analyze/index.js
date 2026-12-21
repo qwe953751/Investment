@@ -1,14 +1,13 @@
 import { siteSessionIsCurrent } from '../_shared/site-session.js';
 
-// 最高權限管理員送出公開 YouTube 連結後，由伺服器端代理呼叫 Gemini API
-// 並擷取影片標題與發布時間，回傳「筆記 > 股癌」匯入表單所需的預填資料。
+// 最高權限管理員送出公開 YouTube 或 Apple Podcast 單集連結後，由伺服器端代理呼叫 Gemini API
+// 並擷取節目／影片標題與發布時間，回傳「筆記 > 股癌」匯入表單所需的預填資料。
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL') ?? '';
 const SERVICE_KEY = Deno.env.get('INVEST_SERVICE_ROLE_KEY') ?? Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
 const GEMINI_API_KEY = Deno.env.get('GEMINI_API_KEY') ?? '';
-const GEMINI_PODCAST_MODEL = 'gemini-4-hydrogen';
-const GEMINI_PODCAST_THINKING_LEVEL = 'MEDIUM';
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
+const GEMINI_UPLOAD_BASE = 'https://generativelanguage.googleapis.com/upload/v1beta/files';
 const ALLOWED_ORIGINS = new Set([
     'https://frank-invest.github.io',
     'http://localhost:5000', 'http://localhost:5173',
@@ -17,6 +16,9 @@ const ALLOWED_ORIGINS = new Set([
 const YOUTUBE_HOSTS = new Set([
     'youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com',
     'youtu.be', 'www.youtu.be'
+]);
+const APPLE_PODCAST_HOSTS = new Set([
+    'podcasts.apple.com', 'itunes.apple.com'
 ]);
 const KNOWN_CHANNEL_IDS_BY_HANDLE = {
     '@gooaye': 'UC23rnlQU_qE3cec9x709peA'
@@ -27,10 +29,23 @@ const YOUTUBE_BROWSER_HEADERS = {
     Cookie: 'CONSENT=YES+cb.20210328-17-p0.en+FX+999; SOCS=CAI'
 };
 const VALID_STANCES = new Set(['偏多', '偏空', '待驗證', '中性']);
-const TOTAL_GEMINI_BUDGET_MS = 130_000;
-const MAX_GEMINI_OVERLOAD_RETRIES = 2;
-const GEMINI_OVERLOAD_BACKOFF_MS = 1_500;
+
+// 總預算控制在 115 秒內，連同前端往返確保在 2 分鐘內產出結果。
+// 採階梯式模型策略：先試使用者原本偏好的 gemini-4-hydrogen (MEDIUM)，
+// 若遇過載 (503) 或單次逾時則無縫切換同世代高吞吐的 gemini-4-helium (MEDIUM → LOW) 與備援池。
+const TOTAL_GEMINI_BUDGET_MS = 115_000;
+const GEMINI_OVERLOAD_BACKOFF_MS = 1_200;
 const MIN_GEMINI_RETRY_BUDGET_MS = 15_000;
+const MAX_AUDIO_BYTES = 200 * 1024 * 1024;
+const AUDIO_UPLOAD_TIMEOUT_MS = 45_000;
+const GEMINI_ANALYSIS_LADDER = [
+    { model: 'gemini-4-hydrogen', thinkingLevel: 'MEDIUM', maxAttemptMs: 42_000, minRemainingMs: 55_000 },
+    { model: 'gemini-4-helium', thinkingLevel: 'MEDIUM', maxAttemptMs: 75_000, minRemainingMs: 68_000 },
+    { model: 'gemini-4-helium', thinkingLevel: 'LOW', maxAttemptMs: 50_000, minRemainingMs: 18_000 },
+    { model: 'gemini-helium', thinkingLevel: 'LOW', maxAttemptMs: 45_000, minRemainingMs: 15_000 },
+    { model: 'gemini-3.8-flash', thinkingLevel: 'LOW', maxAttemptMs: 35_000, minRemainingMs: 15_000 }
+];
+
 const PODCAST_PROMPT_KEY = 'gooaye';
 const PODCAST_PROMPT_MAX_LENGTH = 4000;
 const DEFAULT_GOOAYE_PROMPT = [
@@ -99,9 +114,88 @@ function normalizeYouTubeUrl(raw) {
 
     if (!/^[A-Za-z0-9_-]{11}$/.test(videoId)) return null;
     return {
+        sourceType: 'youtube',
         videoId,
         canonicalUrl: `https://www.youtube.com/watch?v=${videoId}`
     };
+}
+
+function normalizeApplePodcastUrl(raw) {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.length > 2048) return null;
+
+    let parsed;
+    try {
+        parsed = new URL(trimmed);
+    } catch {
+        return null;
+    }
+
+    const host = parsed.hostname.toLowerCase();
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port || !APPLE_PODCAST_HOSTS.has(host)) {
+        return null;
+    }
+
+    const idMatch = parsed.pathname.match(/\/id(\d{5,15})(?:\/|$)/);
+    if (!idMatch) return null;
+    const podcastId = idMatch[1];
+
+    const episodeId = (parsed.searchParams.get('i') ?? '').trim();
+    if (!/^\d{5,20}$/.test(episodeId)) {
+        return {
+            sourceType: 'apple_podcast_missing_episode',
+            podcastId
+        };
+    }
+
+    const countryMatch = parsed.pathname.match(/^\/([a-z]{2})\/podcast\//i);
+    const country = countryMatch ? countryMatch[1].toLowerCase() : 'tw';
+
+    return {
+        sourceType: 'apple_podcast',
+        podcastId,
+        episodeId,
+        country,
+        canonicalUrl: `https://podcasts.apple.com/${country}/podcast/id${podcastId}?i=${episodeId}`
+    };
+}
+
+function normalizeMediaUrl(raw) {
+    const yt = normalizeYouTubeUrl(raw);
+    if (yt) return yt;
+    return normalizeApplePodcastUrl(raw);
+}
+
+function isSafePublicAudioUrl(raw) {
+    if (typeof raw !== 'string') return false;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.length > 2048) return false;
+    let parsed;
+    try {
+        parsed = new URL(trimmed);
+    } catch {
+        return false;
+    }
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) {
+        return false;
+    }
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
+        return false;
+    }
+    // Block IPv4 private / loopback / link-local / CGNAT ranges and bare IPv6 literals
+    if (host.includes(':')) return false;
+    const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (ipv4) {
+        const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+        if (a === 0 || a === 10 || a === 127) return false;
+        if (a === 169 && b === 254) return false;
+        if (a === 172 && b >= 16 && b <= 31) return false;
+        if (a === 192 && b === 168) return false;
+        if (a === 100 && b >= 64 && b <= 127) return false;
+    }
+    return host.includes('.');
 }
 
 function extractEpisodeFromText(text) {
@@ -190,6 +284,7 @@ async function resolveChannelIdFromAuthorUrl(authorUrl) {
 
 async function fetchYouTubeMetadata(canonicalUrl, videoId) {
     const result = {
+        sourceType: 'youtube',
         title: '',
         author: '',
         authorUrl: '',
@@ -274,6 +369,238 @@ async function fetchYouTubeMetadata(canonicalUrl, videoId) {
     return result;
 }
 
+function inferAudioMimeType(contentType, extension) {
+    const clean = String(contentType ?? '').split(';')[0].trim().toLowerCase();
+    if (clean.startsWith('audio/')) return clean;
+    const ext = String(extension ?? '').trim().toLowerCase();
+    if (ext === 'm4a' || ext === 'mp4') return 'audio/mp4';
+    if (ext === 'aac') return 'audio/aac';
+    if (ext === 'ogg') return 'audio/ogg';
+    if (ext === 'wav') return 'audio/wav';
+    return 'audio/mpeg';
+}
+
+async function fetchApplePodcastMetadata(podcastId, episodeId, country) {
+    const result = {
+        sourceType: 'apple_podcast',
+        title: '',
+        author: '',
+        episode: '',
+        time: '',
+        timeSource: 'none',
+        durationSeconds: null,
+        audioUrl: '',
+        audioMimeType: 'audio/mpeg',
+        audioBytes: null,
+        unavailable: false,
+        unavailableReason: ''
+    };
+
+    const countries = country === 'us' ? ['us'] : [country, 'us'];
+    let matchedEpisode = null;
+    let showCollection = null;
+
+    for (const c of countries) {
+        try {
+            const lookupUrl = `https://itunes.apple.com/lookup?id=${encodeURIComponent(podcastId)}&country=${encodeURIComponent(c)}&media=podcast&entity=podcastEpisode&limit=200`;
+            const resp = await fetchWithTimeout(lookupUrl, { method: 'GET' }, 10_000);
+            if (!resp.ok) continue;
+            const data = await resp.json();
+            const items = Array.isArray(data?.results) ? data.results : [];
+            if (!showCollection) {
+                showCollection = items.find(item => item?.wrapperType === 'track' && item?.kind === 'podcast') ?? null;
+            }
+            matchedEpisode = items.find(item => String(item?.trackId ?? '') === String(episodeId)) ?? null;
+            if (matchedEpisode) break;
+        } catch {
+            // Try next country fallback if available.
+        }
+    }
+
+    if (!matchedEpisode) {
+        result.unavailable = true;
+        result.unavailableReason = '找不到這集 Apple Podcast 單集（可能為未公開、已下架或超過近期 200 集查詢範圍）。';
+        return result;
+    }
+
+    result.title = String(matchedEpisode.trackName ?? '').trim();
+    result.author = String(matchedEpisode.collectionName ?? showCollection?.collectionName ?? '').trim();
+    result.episode = extractEpisodeFromText(result.title);
+    result.time = toTaipeiDateTimeLocal(matchedEpisode.releaseDate);
+    if (result.time) result.timeSource = 'itunes';
+
+    const millis = Number(matchedEpisode.trackTimeMillis);
+    if (Number.isFinite(millis) && millis > 0) {
+        result.durationSeconds = Math.round(millis / 1000);
+    }
+
+    const rawAudioUrl = String(matchedEpisode.episodeUrl ?? '').trim();
+    if (!isSafePublicAudioUrl(rawAudioUrl)) {
+        result.unavailable = true;
+        result.unavailableReason = '這集 Apple Podcast 缺少可用的公開 HTTPS 音檔來源，建議改貼對應的 YouTube 連結。';
+        return result;
+    }
+
+    result.audioUrl = rawAudioUrl;
+    result.audioMimeType = inferAudioMimeType('', matchedEpisode.episodeFileExtension);
+
+    // 預先透過 HEAD 取得重導向後的公開 CDN 音檔網址、檔案大小與 MIME Type（同步檢查防 SSRF）。
+    try {
+        const headResp = await fetchWithTimeout(rawAudioUrl, {
+            method: 'HEAD',
+            headers: { 'User-Agent': YOUTUBE_BROWSER_HEADERS['User-Agent'] },
+            redirect: 'follow'
+        }, 8_000);
+        if (headResp.url && !isSafePublicAudioUrl(headResp.url)) {
+            result.unavailable = true;
+            result.unavailableReason = '音檔重導向至非公開位址，已拒絕讀取。';
+            return result;
+        }
+        if (headResp.ok) {
+            if (headResp.url) result.audioUrl = headResp.url;
+            const len = Number(headResp.headers.get('content-length') ?? 0);
+            if (Number.isFinite(len) && len > 0) {
+                if (len > MAX_AUDIO_BYTES) {
+                    result.unavailable = true;
+                    result.unavailableReason = '音檔大小超過 200 MB 上限，請改貼對應的 YouTube 連結。';
+                    return result;
+                }
+                result.audioBytes = len;
+            }
+            result.audioMimeType = inferAudioMimeType(
+                headResp.headers.get('content-type'),
+                matchedEpisode.episodeFileExtension
+            );
+        }
+    } catch {
+        // Proceed with original episodeUrl; GET during upload will validate again.
+    }
+
+    return result;
+}
+
+async function uploadAudioToGeminiFileApi(audioUrl, mimeType, displayName, timeoutMs) {
+    const startedAt = Date.now();
+    const audioResp = await fetchWithTimeout(audioUrl, {
+        method: 'GET',
+        headers: { 'User-Agent': YOUTUBE_BROWSER_HEADERS['User-Agent'] },
+        redirect: 'follow'
+    }, timeoutMs);
+
+    if (audioResp.url && !isSafePublicAudioUrl(audioResp.url)) {
+        await audioResp.body?.cancel?.().catch(() => {});
+        throw new Error('音檔重導向至非公開位址，已拒絕下載。');
+    }
+    if (!audioResp.ok) {
+        await audioResp.body?.cancel?.().catch(() => {});
+        throw new Error(`無法下載 Podcast 音檔（HTTP ${audioResp.status}）。`);
+    }
+
+    const headerLen = Number(audioResp.headers.get('content-length') ?? 0);
+    const resolvedMime = inferAudioMimeType(audioResp.headers.get('content-type'), '') || mimeType;
+    let bodyToUpload = audioResp.body;
+    let numBytes = Number.isFinite(headerLen) && headerLen > 0 ? headerLen : 0;
+
+    if (numBytes > MAX_AUDIO_BYTES) {
+        await audioResp.body?.cancel?.().catch(() => {});
+        throw new Error('音檔大小超過 200 MB 上限，請改貼對應的 YouTube 連結。');
+    }
+
+    // 若來源未提供 Content-Length 或環境不支援 ReadableStream body，退回讀取位元組陣列。
+    if (!numBytes || !bodyToUpload) {
+        const buffer = new Uint8Array(await audioResp.arrayBuffer());
+        if (buffer.byteLength === 0) {
+            throw new Error('下載到的 Podcast 音檔為空。');
+        }
+        if (buffer.byteLength > MAX_AUDIO_BYTES) {
+            throw new Error('音檔大小超過 200 MB 上限。');
+        }
+        numBytes = buffer.byteLength;
+        bodyToUpload = buffer;
+    }
+
+    const startResp = await fetchWithTimeout(GEMINI_UPLOAD_BASE, {
+        method: 'POST',
+        headers: {
+            'x-goog-api-key': GEMINI_API_KEY,
+            'X-Goog-Upload-Protocol': 'resumable',
+            'X-Goog-Upload-Command': 'start',
+            'X-Goog-Upload-Header-Content-Length': String(numBytes),
+            'X-Goog-Upload-Header-Content-Type': resolvedMime,
+            'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ file: { display_name: displayName } })
+    }, 15_000);
+
+    if (!startResp.ok) {
+        const detail = (await startResp.text().catch(() => '')).slice(0, 160);
+        if (typeof bodyToUpload?.cancel === 'function') {
+            await bodyToUpload.cancel().catch(() => {});
+        }
+        throw new Error(`Gemini 音檔上傳初始化失敗（HTTP ${startResp.status}${detail ? `：${detail}` : ''}）。`);
+    }
+
+    const uploadUrl = startResp.headers.get('x-goog-upload-url');
+    if (!uploadUrl) {
+        if (typeof bodyToUpload?.cancel === 'function') {
+            await bodyToUpload.cancel().catch(() => {});
+        }
+        throw new Error('Gemini 未回傳音檔上傳位址。');
+    }
+
+    const remainingUploadMs = Math.max(10_000, timeoutMs - (Date.now() - startedAt));
+    const finalizeResp = await fetchWithTimeout(uploadUrl, {
+        method: 'PUT',
+        headers: {
+            'Content-Length': String(numBytes),
+            'X-Goog-Upload-Offset': '0',
+            'X-Goog-Upload-Command': 'upload, finalize'
+        },
+        body: bodyToUpload
+    }, remainingUploadMs);
+
+    const finalizeData = await finalizeResp.json().catch(() => null);
+    if (!finalizeResp.ok || !finalizeData?.file?.uri) {
+        throw new Error(`Gemini 音檔上傳失敗（HTTP ${finalizeResp.status}）。`);
+    }
+
+    const file = finalizeData.file;
+    let state = file.state;
+    const pollStart = Date.now();
+    while (state === 'PROCESSING' && Date.now() - pollStart < 15_000) {
+        await new Promise(resolve => setTimeout(resolve, 800));
+        const stResp = await fetchWithTimeout(`${GEMINI_API_BASE}/${file.name}`, {
+            method: 'GET',
+            headers: { 'x-goog-api-key': GEMINI_API_KEY }
+        }, 5_000);
+        const stData = await stResp.json().catch(() => null);
+        state = stData?.state ?? state;
+        if (state === 'FAILED') {
+            throw new Error('Gemini 音檔處理失敗。');
+        }
+    }
+
+    return {
+        uri: file.uri,
+        name: file.name,
+        mimeType: file.mimeType || resolvedMime,
+        numBytes,
+        uploadMs: Date.now() - startedAt
+    };
+}
+
+async function deleteGeminiFile(fileName) {
+    if (!fileName) return;
+    try {
+        await fetchWithTimeout(`${GEMINI_API_BASE}/${fileName}`, {
+            method: 'DELETE',
+            headers: { 'x-goog-api-key': GEMINI_API_KEY }
+        }, 5_000);
+    } catch {
+        // Best-effort cleanup of temporary uploaded audio file.
+    }
+}
+
 function normalizeCustomPrompt(raw) {
     if (raw === undefined || raw === null) {
         return { ok: true, value: '' };
@@ -316,19 +643,22 @@ async function fetchSavedGooayePrompt(authorization) {
 
 function buildAnalysisPrompt(metadata, analysisPrompt = DEFAULT_GOOAYE_PROMPT) {
     const contextLines = [];
-    if (metadata.title) contextLines.push(`影片標題：${metadata.title}`);
-    if (metadata.author) contextLines.push(`頻道名稱：${metadata.author}`);
+    if (metadata.title) contextLines.push(`節目／影片標題：${metadata.title}`);
+    if (metadata.author) contextLines.push(`節目／頻道名稱：${metadata.author}`);
     if (metadata.episode) contextLines.push(`已知集數：${metadata.episode}`);
     if (metadata.time) contextLines.push(`發布日期（台北時間）：${metadata.time.replace('T', ' ')}`);
     const contextBlock = contextLines.length > 0
-        ? `【已知影片資訊】\n${contextLines.join('\n')}\n（若主講者提到「今年」「去年」「明年」「本季」等相對時間，請以已知發布日期為基準正確判讀年份，切勿誤寫成其他年份。）\n\n`
+        ? `【已知節目資訊】\n${contextLines.join('\n')}\n（若主講者提到「今年」「去年」「明年」「本季」等相對時間，請以已知發布日期為基準正確判讀年份，切勿誤寫成其他年份。）\n\n`
         : '';
     const activePrompt = String(analysisPrompt ?? '').trim() || DEFAULT_GOOAYE_PROMPT;
 
     return `${contextBlock}${activePrompt}
 
 【輸出格式與網站結構化欄位規則】
-1. 請全程使用**正體中文**，嚴格依照上方 Prompt 要求產出完整報告本文，並放入 JSON 的 \`analysisMarkdown\` 欄位（內容詳實、條理清楚、不可省略或敷衍；提及台股個股時請盡量附上 4 碼代號，例如「聯發科 (2454)」、「台積電 (2330)」，提及美股或海外企業時請盡量附上 ticker，例如「Broadcom (AVGO)」、「Nvidia (NVDA)」；定位為研究整理與觀察指標，禁止捏造節目未提及的數據，也不得給出具體下單或買賣指令）。
+1. 請全程使用**正體中文**，嚴格依照上方 Prompt 要求產出完整報告本文，並放入 JSON 的 \`analysisMarkdown\` 欄位：
+   - 每個章節皆須充分展開、內容詳實、條理清楚（目標總篇幅約 2,500～4,500 字，媲美專業研究員讀取完整音訊後的深度報告，不可省略或敷衍）；完整保留主講者的產業邏輯、數據、比喻、風險提示與所有重要聽眾 Q&A。
+   - **排版規定**：\`analysisMarkdown\` 必須使用標準 Markdown 換行（以 \`\\n\\n\` 分隔章節與段落、以 \`- \` 條列重點），禁止將多個章節壓縮成單行文字。
+   - 提及台股個股時請盡量附上 4 碼代號（例如「聯發科 (2454)」、「台積電 (2330)」），提及美股或海外企業時請盡量附上 ticker（例如「Broadcom (AVGO)」、「Nvidia (NVDA)」）；定位為研究整理與觀察指標，禁止捏造節目未提及的數據，也不得給出具體下單或買賣指令。
 2. \`generated\` 物件必須嚴格對齊以下欄位供網站總覽卡片使用：
    - \`coreTheme\`：一句話精煉本集核心主題（不超過 60 字）。
    - \`groups\`：最多 8 個關聯產業／族群標籤（精簡名詞，如「AI 伺服器」「ASIC」「先進封裝」）。
@@ -337,7 +667,7 @@ function buildAnalysisPrompt(metadata, analysisPrompt = DEFAULT_GOOAYE_PROMPT) {
    - \`market\`：1~2 句市場背景與景氣情境摘要。
    - \`followUps\`：2~6 條後續需觀察、待驗證的指標、財報、法說或風險事項。
    - \`stance\`：只能是 \`偏多\`、\`偏空\`、\`待驗證\`、\`中性\` 四選一，代表本集主講者對主要討論題材或市場的整體基調。
-3. \`episode\`：若影片或標題有集數（如 EP724），填正規化集數字串，否則留空字串。`;
+3. \`episode\`：若節目或標題有集數（如 EP724），填正規化集數字串，否則留空字串。`;
 }
 
 const GEMINI_RESPONSE_SCHEMA = {
@@ -362,22 +692,22 @@ const GEMINI_RESPONSE_SCHEMA = {
     }
 };
 
-function buildGeminiPayload(canonicalUrl, prompt, mediaMode) {
-    const filePart = { fileData: { fileUri: canonicalUrl } };
-    if (mediaMode === 'transcript') {
-        filePart.mediaProcessing = 'STATIC';
-        filePart.videoMetadata = { contentLayers: ['TRANSCRIPT'] };
-    } else if (mediaMode === 'sampled') {
-        filePart.videoMetadata = { fps: 0.05 };
-    }
+function buildGeminiPayload(mediaInput, prompt, thinkingLevel, mediaMode) {
+    const filePart = mediaInput.kind === 'audio_file'
+        ? { fileData: { fileUri: mediaInput.fileUri, mimeType: mediaInput.mimeType } }
+        : { fileData: { fileUri: mediaInput.fileUri } };
+
     const generationConfig = {
         responseMimeType: 'application/json',
         responseSchema: GEMINI_RESPONSE_SCHEMA,
-        thinkingConfig: { thinkingLevel: GEMINI_PODCAST_THINKING_LEVEL }
+        thinkingConfig: { thinkingLevel }
     };
-    if (mediaMode === 'sampled') {
+
+    if (mediaInput.kind === 'youtube' && mediaMode === 'sampled') {
+        filePart.videoMetadata = { fps: 0.05 };
         generationConfig.mediaResolution = 'MEDIA_RESOLUTION_LOW';
     }
+
     return {
         contents: [
             {
@@ -401,6 +731,27 @@ function cleanStringList(items, limit) {
         if (out.length >= limit) break;
     }
     return out;
+}
+
+function normalizeAnalysisMarkdown(raw) {
+    const text = String(raw ?? '').replace(/\r\n/g, '\n').trim();
+    if (!text) return '';
+    // 若模型已正常使用換行分段，保留原始排版。
+    const newlineCount = (text.match(/\n/g) ?? []).length;
+    if (newlineCount >= 3 || text.length < 300) {
+        return text;
+    }
+    // 防呆：少數 JSON 結構化輸出可能把段落換行壓縮成空白，自動依章節與小標還原可讀分段。
+    return text
+        .replace(/[ \t]+---[ \t]+/g, '\n\n---\n\n')
+        .replace(/[ \t]+(#{2,4}\s+\d+\.?\s*【)/g, '\n\n$1')
+        .replace(/[ \t]+(#{2,4}\s+)/g, '\n\n$1')
+        .replace(/[ \t]+(\*\*\d+\.\s*【)/g, '\n\n$1')
+        .replace(/[ \t]+(\*\*Q\d+[^\n*]{0,40}\*\*)/g, '\n\n- $1')
+        .replace(/[ \t]+(\*\*\d+\.\s+[^*\n]{2,40}\*\*)/g, '\n\n$1')
+        .replace(/[ \t]+(-\s+\*\*)/g, '\n$1')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
 }
 
 function parseGeminiStructuredOutput(responseBody) {
@@ -428,12 +779,12 @@ function parseGeminiStructuredOutput(responseBody) {
         // Fallback if model returned plain markdown despite responseMimeType
         return {
             episode: '',
-            analysis: rawText,
+            analysis: normalizeAnalysisMarkdown(rawText),
             generated: null
         };
     }
 
-    const analysis = String(parsed?.analysisMarkdown ?? parsed?.analysis ?? '').trim();
+    const analysis = normalizeAnalysisMarkdown(parsed?.analysisMarkdown ?? parsed?.analysis ?? '');
     if (!analysis) {
         throw new Error('Gemini 回傳內容缺少分析報告本文。');
     }
@@ -463,101 +814,149 @@ function geminiRetryAfterMs(value, now) {
     return Number.isFinite(retryAt) ? Math.max(0, retryAt - now) : 0;
 }
 
-async function invokeGemini(canonicalUrl, metadata, startedAt, analysisPrompt = DEFAULT_GOOAYE_PROMPT) {
-    const model = GEMINI_PODCAST_MODEL;
+async function invokeGemini(mediaInput, metadata, startedAt, analysisPrompt = DEFAULT_GOOAYE_PROMPT) {
     const prompt = buildAnalysisPrompt(metadata, analysisPrompt);
     const attempts = [];
     const failure = (status, error, message) => ({ ok: false, status, error, message, attempts });
     const timeout = () => failure(504, 'gemini_timeout',
-        '分析耗時超過伺服器上限（約 130 秒），請稍後重試或改以手動匯入。');
+        '分析耗時超過 2 分鐘上限，請稍後重試或改以手動匯入。');
 
-    let mediaMode = 'transcript';
-    let overloadRetries = 0;
-    while (true) {
+    let sawOverloaded = false;
+    let sawRateLimited = false;
+    let sawTimeout = false;
+    let lastErrorStatus = 502;
+    let lastErrorDetail = '';
+
+    for (let stepIndex = 0; stepIndex < GEMINI_ANALYSIS_LADDER.length; stepIndex += 1) {
+        const step = GEMINI_ANALYSIS_LADDER[stepIndex];
         const remainingMs = TOTAL_GEMINI_BUDGET_MS - (Date.now() - startedAt);
-        if (remainingMs <= 0) return timeout();
-
-        const attemptStartedAt = Date.now();
-        const recordAttempt = status => attempts.push({
-            model, mediaMode, optimized: mediaMode !== 'default', status,
-            elapsedMs: Date.now() - attemptStartedAt
-        });
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), remainingMs);
-        let resp;
-        let body;
-        try {
-            resp = await fetch(`${GEMINI_API_BASE}/models/${model}:generateContent`, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'x-goog-api-key': GEMINI_API_KEY
-                },
-                body: JSON.stringify(buildGeminiPayload(canonicalUrl, prompt, mediaMode)),
-                signal: controller.signal
-            });
-            body = await resp.json().catch(error => {
-                if (controller.signal.aborted) throw error;
-                return null;
-            });
-        } catch (error) {
-            if (controller.signal.aborted || error?.name === 'AbortError') {
-                recordAttempt('timeout');
-                return timeout();
-            }
-            recordAttempt('network_error');
-            return failure(502, 'gemini_unavailable', '無法連線至 Gemini API，請稍後重試。');
-        } finally {
-            clearTimeout(timer);
+        if (remainingMs < MIN_GEMINI_RETRY_BUDGET_MS) {
+            break;
+        }
+        // 若剩餘時間不足以安全跑完較慢的 Medium 階梯（且後面還有較快的 LOW 階梯），直接跳往下一階。
+        if (remainingMs < step.minRemainingMs && stepIndex < GEMINI_ANALYSIS_LADDER.length - 1) {
+            continue;
         }
 
-        if (resp.ok) {
+        let mediaMode = mediaInput.kind === 'audio_file' ? 'audio_file' : 'sampled';
+
+        while (true) {
+            const leftMs = TOTAL_GEMINI_BUDGET_MS - (Date.now() - startedAt);
+            if (leftMs <= 0) {
+                sawTimeout = true;
+                break;
+            }
+            const isLastStep = stepIndex === GEMINI_ANALYSIS_LADDER.length - 1;
+            const attemptTimeoutMs = isLastStep ? leftMs : Math.min(leftMs, step.maxAttemptMs);
+
+            const attemptStartedAt = Date.now();
+            const recordAttempt = status => attempts.push({
+                model: step.model,
+                thinkingLevel: step.thinkingLevel,
+                mediaMode,
+                optimized: mediaMode === 'sampled',
+                status,
+                elapsedMs: Date.now() - attemptStartedAt
+            });
+
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), attemptTimeoutMs);
+            let resp;
+            let body;
             try {
-                const parsed = parseGeminiStructuredOutput(body);
-                recordAttempt(200);
-                return { ok: true, model, parsed, usage: body?.usageMetadata ?? null, attempts };
+                resp = await fetch(`${GEMINI_API_BASE}/models/${step.model}:generateContent`, {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'x-goog-api-key': GEMINI_API_KEY
+                    },
+                    body: JSON.stringify(buildGeminiPayload(mediaInput, prompt, step.thinkingLevel, mediaMode)),
+                    signal: controller.signal
+                });
+                body = await resp.json().catch(error => {
+                    if (controller.signal.aborted) throw error;
+                    return null;
+                });
             } catch (error) {
-                recordAttempt('parse_error');
-                return failure(502, 'gemini_unavailable', error.message);
+                if (controller.signal.aborted || error?.name === 'AbortError') {
+                    recordAttempt('timeout');
+                    sawTimeout = true;
+                    break;
+                }
+                recordAttempt('network_error');
+                return failure(502, 'gemini_unavailable', '無法連線至 Gemini API，請稍後重試。');
+            } finally {
+                clearTimeout(timer);
             }
-        }
 
-        const detail = String(body?.error?.message ?? '').trim().slice(0, 200);
-        recordAttempt(resp.status);
-        if (resp.status === 400 && mediaMode === 'transcript'
-            && /(transcript|caption|content.?layers|media.?processing|video.?metadata)/i.test(detail)) {
-            mediaMode = 'sampled';
-            continue;
-        }
-        if (resp.status === 400 && mediaMode === 'sampled'
-            && /(video.?metadata|media.?resolution|\bfps\b)/i.test(detail)) {
-            mediaMode = 'default';
-            continue;
-        }
-        if (resp.status === 503) {
-            const now = Date.now();
-            const retryAfterMs = geminiRetryAfterMs(resp.headers.get('Retry-After'), now);
-            const backoffMs = GEMINI_OVERLOAD_BACKOFF_MS * (2 ** overloadRetries);
-            const delayMs = Math.max(retryAfterMs, backoffMs) + Math.floor(Math.random() * 500);
-            if (overloadRetries < MAX_GEMINI_OVERLOAD_RETRIES
-                && now - startedAt + delayMs + MIN_GEMINI_RETRY_BUDGET_MS <= TOTAL_GEMINI_BUDGET_MS) {
-                overloadRetries += 1;
-                await new Promise(resolve => setTimeout(resolve, delayMs));
+            if (resp.ok) {
+                try {
+                    const parsed = parseGeminiStructuredOutput(body);
+                    recordAttempt(200);
+                    return {
+                        ok: true,
+                        model: step.model,
+                        thinkingLevel: step.thinkingLevel,
+                        mediaMode,
+                        parsed,
+                        usage: body?.usageMetadata ?? null,
+                        attempts
+                    };
+                } catch (error) {
+                    recordAttempt('parse_error');
+                    return failure(502, 'gemini_unavailable', error.message);
+                }
+            }
+
+            const detail = String(body?.error?.message ?? '').trim().slice(0, 200);
+            recordAttempt(resp.status);
+
+            if (resp.status === 400 && mediaMode === 'sampled'
+                && /(video.?metadata|media.?resolution|\bfps\b)/i.test(detail)) {
+                mediaMode = 'default';
                 continue;
             }
-            return failure(503, 'gemini_overloaded',
-                'Gemini 4 Hydrogen 目前過載（HTTP 503），請稍後重試或改以手動匯入。');
+            if (resp.status === 401 || resp.status === 403) {
+                return failure(502, 'gemini_auth_failed',
+                    'Gemini API 拒絕存取，請檢查 Google AI Studio 金鑰與模型使用權限。');
+            }
+            if (resp.status === 503) {
+                sawOverloaded = true;
+                const now = Date.now();
+                const retryAfterMs = geminiRetryAfterMs(resp.headers.get('Retry-After'), now);
+                const delayMs = Math.min(2_500, Math.max(retryAfterMs > 0 && retryAfterMs <= 4_000 ? retryAfterMs : 0, GEMINI_OVERLOAD_BACKOFF_MS));
+                const nextLeftMs = TOTAL_GEMINI_BUDGET_MS - (now - startedAt) - delayMs;
+                if (stepIndex < GEMINI_ANALYSIS_LADDER.length - 1 && nextLeftMs >= MIN_GEMINI_RETRY_BUDGET_MS) {
+                    await new Promise(resolve => setTimeout(resolve, delayMs));
+                }
+                break;
+            }
+            if (resp.status === 429) {
+                sawRateLimited = true;
+                break;
+            }
+            if (resp.status === 404) {
+                lastErrorStatus = 404;
+                lastErrorDetail = detail;
+                break;
+            }
+            return failure(resp.status === 400 ? 422 : 502, 'gemini_request_failed',
+                `Gemini 無法分析這集節目（HTTP ${resp.status}${detail ? `：${detail}` : ''}）。`);
         }
-        if (resp.status === 429) {
-            return failure(429, 'gemini_rate_limited', 'Gemini 用量暫時達上限（HTTP 429），請稍候再試。');
-        }
-        if (resp.status === 401 || resp.status === 403) {
-            return failure(502, 'gemini_auth_failed',
-                'Gemini API 拒絕存取，請檢查 Google AI Studio 金鑰與模型使用權限。');
-        }
-        return failure(resp.status === 400 ? 422 : 502, 'gemini_request_failed',
-            `Gemini 無法分析這支影片（HTTP ${resp.status}${detail ? `：${detail}` : ''}）。`);
     }
+
+    if (sawOverloaded) {
+        return failure(503, 'gemini_overloaded',
+            'Gemini 目前全線高負載過載（HTTP 503），請稍後重試或改以手動匯入。');
+    }
+    if (sawRateLimited) {
+        return failure(429, 'gemini_rate_limited', 'Gemini 用量暫時達上限（HTTP 429），請稍候再試。');
+    }
+    if (sawTimeout) {
+        return timeout();
+    }
+    return failure(lastErrorStatus === 400 ? 422 : 502, 'gemini_request_failed',
+        `Gemini 無法分析這集節目（HTTP ${lastErrorStatus}${lastErrorDetail ? `：${lastErrorDetail}` : ''}）。`);
 }
 
 Deno.serve(async request => {
@@ -577,6 +976,7 @@ Deno.serve(async request => {
     }
 
     const startedAt = Date.now();
+    let uploadedAudioFile = null;
 
     try {
         const userResponse = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
@@ -587,7 +987,7 @@ Deno.serve(async request => {
         }
         const user = await userResponse.json();
         if (user?.app_metadata?.access_role !== 'admin') {
-            return json(request, 403, { error: 'forbidden', message: '只有最高權限帳號可以使用 YouTube AI 分析。' });
+            return json(request, 403, { error: 'forbidden', message: '只有最高權限帳號可以使用 Podcast／YouTube AI 分析。' });
         }
 
         if (!await siteSessionIsCurrent(SUPABASE_URL, SERVICE_KEY, authorization)) {
@@ -604,11 +1004,17 @@ Deno.serve(async request => {
             return json(request, 400, { error: 'invalid_json', message: '請求格式錯誤。' });
         }
 
-        const normalized = normalizeYouTubeUrl(body?.url);
+        const normalized = normalizeMediaUrl(body?.url);
         if (!normalized) {
             return json(request, 400, {
                 error: 'invalid_youtube_url',
-                message: '請貼上公開的 YouTube 影片連結（支援 youtube.com 與 youtu.be）。'
+                message: '請貼上公開的 YouTube 影片連結或 Apple Podcast 單集連結（支援 youtube.com、youtu.be、podcasts.apple.com）。'
+            });
+        }
+        if (normalized.sourceType === 'apple_podcast_missing_episode') {
+            return json(request, 400, {
+                error: 'invalid_apple_podcast_url',
+                message: '請貼上 Apple Podcast「單集」連結（網址需包含 ?i= 單集編號，而非節目首頁）。'
             });
         }
 
@@ -622,27 +1028,69 @@ Deno.serve(async request => {
 
         const metadataStartedAt = Date.now();
         const [metadata, dbPrompt] = await Promise.all([
-            fetchYouTubeMetadata(normalized.canonicalUrl, normalized.videoId),
+            normalized.sourceType === 'apple_podcast'
+                ? fetchApplePodcastMetadata(normalized.podcastId, normalized.episodeId, normalized.country)
+                : fetchYouTubeMetadata(normalized.canonicalUrl, normalized.videoId),
             fetchSavedGooayePrompt(authorization)
         ]);
         const metadataMs = Date.now() - metadataStartedAt;
+
         if (metadata.unavailable) {
+            const isPodcast = normalized.sourceType === 'apple_podcast';
             return json(request, 422, {
-                error: 'youtube_unavailable',
-                message: '無法讀取這支 YouTube 影片，請確認連結正確且影片為公開狀態。'
+                error: isPodcast ? 'podcast_unavailable' : 'youtube_unavailable',
+                message: isPodcast
+                    ? (metadata.unavailableReason || '無法讀取這集 Apple Podcast 單集，請確認連結正確。')
+                    : '無法讀取這支 YouTube 影片，請確認連結正確且影片為公開狀態。'
             });
+        }
+
+        let mediaInput;
+        let uploadMs = null;
+        if (normalized.sourceType === 'apple_podcast') {
+            try {
+                const displayName = `${metadata.episode || normalized.episodeId}.mp3`;
+                uploadedAudioFile = await uploadAudioToGeminiFileApi(
+                    metadata.audioUrl,
+                    metadata.audioMimeType,
+                    displayName,
+                    AUDIO_UPLOAD_TIMEOUT_MS
+                );
+                uploadMs = uploadedAudioFile.uploadMs;
+                mediaInput = {
+                    kind: 'audio_file',
+                    fileUri: uploadedAudioFile.uri,
+                    mimeType: uploadedAudioFile.mimeType
+                };
+            } catch (error) {
+                return json(request, 502, {
+                    error: 'podcast_audio_upload_failed',
+                    message: error instanceof Error ? error.message : '無法下載或上傳 Podcast 音檔，請稍後重試或改貼 YouTube 連結。',
+                    diagnostics: {
+                        sourceType: normalized.sourceType,
+                        metadataMs
+                    }
+                });
+            }
+        } else {
+            mediaInput = {
+                kind: 'youtube',
+                fileUri: normalized.canonicalUrl
+            };
         }
 
         const effectivePrompt = dbPrompt || customPrompt.value || DEFAULT_GOOAYE_PROMPT;
         const promptSource = dbPrompt ? 'database' : (customPrompt.value ? 'request' : 'default');
 
-        const gemini = await invokeGemini(normalized.canonicalUrl, metadata, startedAt, effectivePrompt);
+        const gemini = await invokeGemini(mediaInput, metadata, startedAt, effectivePrompt);
         if (!gemini.ok) {
             return json(request, gemini.status, {
                 error: gemini.error,
                 message: gemini.message,
                 diagnostics: {
+                    sourceType: normalized.sourceType,
                     metadataMs,
+                    uploadMs,
                     timeDetected: Boolean(metadata.time),
                     timeSource: metadata.timeSource ?? 'none',
                     attempts: gemini.attempts ?? []
@@ -657,15 +1105,20 @@ Deno.serve(async request => {
             time: metadata.time,
             episode,
             meta: {
-                videoId: normalized.videoId,
+                sourceType: normalized.sourceType,
+                videoId: normalized.videoId ?? null,
+                podcastId: normalized.podcastId ?? null,
+                episodeId: normalized.episodeId ?? null,
                 canonicalUrl: normalized.canonicalUrl,
                 title: metadata.title,
                 author: metadata.author,
                 durationSeconds: metadata.durationSeconds,
                 model: gemini.model,
-                thinkingLevel: GEMINI_PODCAST_THINKING_LEVEL,
+                thinkingLevel: gemini.thinkingLevel,
+                mediaMode: gemini.mediaMode,
                 elapsedMs,
                 metadataMs,
+                uploadMs,
                 timeDetected: Boolean(metadata.time),
                 timeSource: metadata.timeSource ?? 'none',
                 promptSource,
@@ -681,7 +1134,11 @@ Deno.serve(async request => {
         console.error('podcast-youtube-analyze failed', error?.name ?? 'Error');
         return json(request, 503, {
             error: 'analyze_temporarily_unavailable',
-            message: 'YouTube AI 分析暫時無法使用，請稍後重試。'
+            message: 'Podcast／YouTube AI 分析暫時無法使用，請稍後重試。'
         });
+    } finally {
+        if (uploadedAudioFile?.name) {
+            await deleteGeminiFile(uploadedAudioFile.name);
+        }
     }
 });

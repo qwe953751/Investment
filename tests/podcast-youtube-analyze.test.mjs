@@ -63,6 +63,29 @@ const SAMPLE_GEMINI_RESULT = {
     }
 };
 
+const SAMPLE_ITUNES_BODY = {
+    resultCount: 2,
+    results: [
+        {
+            wrapperType: 'track',
+            kind: 'podcast',
+            collectionName: 'Gooaye 股癌',
+            trackId: 1500839292
+        },
+        {
+            wrapperType: 'podcastEpisode',
+            kind: 'podcast-episode',
+            collectionName: 'Gooaye 股癌',
+            trackId: 1000808359453,
+            trackName: 'EP724 | 🌧️',
+            releaseDate: '2026-12-19T06:43:36Z',
+            trackTimeMillis: 3203000,
+            episodeUrl: 'https://rss.soundon.fm/rssf/gooaye/ep724.mp3',
+            episodeFileExtension: 'mp3'
+        }
+    ]
+};
+
 function createEdgeHarness({
     role = 'admin',
     sessionStatus = 200,
@@ -70,10 +93,15 @@ function createEdgeHarness({
     oembedBody = { title: 'EP724 | 🌧', author_name: 'Gooaye 股癌', author_url: 'https://www.youtube.com/@Gooaye' },
     watchHtml = '<html><head><meta itemprop="uploadDate" content="2026-12-18T23:30:22-08:00"></head><body>"publishDate":"2026-12-18T23:30:22-08:00","lengthSeconds":"3203"</body></html>',
     rssXml = '<feed><entry><yt:videoId>okDII8G-uvo</yt:videoId><published>2026-12-19T07:30:22+00:00</published></entry></feed>',
+    itunesBody = SAMPLE_ITUNES_BODY,
+    audioFinalUrl = 'https://filesb.soundon.fm/file/filesb/ep724.mp3',
+    audioContentLength = 1024,
+    audioBytes = new Uint8Array(1024),
     geminiHandler = null,
     savedPrompt = null,
     timers = { setTimeout, clearTimeout },
-    envOverrides = {}
+    envOverrides = {},
+    dateImpl = Date
 } = {}) {
     const calls = [];
     let handler;
@@ -89,10 +117,11 @@ function createEdgeHarness({
             serve: value => { handler = value; }
         },
         AbortController,
-        Date,
+        Date: dateImpl,
         Headers,
         Request,
         Response,
+        Uint8Array,
         URL,
         clearTimeout: timers.clearTimeout,
         setTimeout: timers.setTimeout,
@@ -122,6 +151,41 @@ function createEdgeHarness({
             }
             if (target.startsWith('https://www.youtube.com/feeds/videos.xml?channel_id=')) {
                 return new Response(rssXml, { status: 200, headers: { 'Content-Type': 'application/atom+xml' } });
+            }
+            if (target.startsWith('https://itunes.apple.com/lookup?')) {
+                return Response.json(itunesBody, { status: 200 });
+            }
+            if (target.startsWith('https://rss.soundon.fm/') || target.startsWith('https://filesb.soundon.fm/')) {
+                const resp = options.method === 'HEAD'
+                    ? new Response(null, {
+                        status: 200,
+                        headers: { 'Content-Type': 'audio/mpeg', 'Content-Length': String(audioContentLength) }
+                    })
+                    : new Response(audioBytes, {
+                        status: 200,
+                        headers: { 'Content-Type': 'audio/mpeg', 'Content-Length': String(audioContentLength) }
+                    });
+                Object.defineProperty(resp, 'url', { value: audioFinalUrl });
+                return resp;
+            }
+            if (target === 'https://generativelanguage.googleapis.com/upload/v1beta/files') {
+                return new Response('{}', {
+                    status: 200,
+                    headers: { 'x-goog-upload-url': 'https://generativelanguage.googleapis.com/upload/v1beta/files?upload_id=mock-1' }
+                });
+            }
+            if (target.startsWith('https://generativelanguage.googleapis.com/upload/v1beta/files?upload_id=')) {
+                return Response.json({
+                    file: {
+                        name: 'files/mock-ep724',
+                        uri: 'https://generativelanguage.googleapis.com/v1beta/files/mock-ep724',
+                        mimeType: 'audio/mpeg',
+                        state: 'ACTIVE'
+                    }
+                });
+            }
+            if (target === 'https://generativelanguage.googleapis.com/v1beta/files/mock-ep724' && options.method === 'DELETE') {
+                return new Response('{}', { status: 200 });
             }
             if (target.includes(':generateContent')) {
                 if (typeof geminiHandler === 'function') {
@@ -159,7 +223,7 @@ test('supabase/config.toml registers podcast-youtube-analyze with verify_jwt = t
     assert.match(configToml, /\[functions\.podcast-youtube-analyze\][\s\S]*?entrypoint\s*=\s*'\.\/functions\/podcast-youtube-analyze\/index\.js'[\s\S]*?verify_jwt\s*=\s*true/);
 });
 
-test('Edge Function enforces admin auth, session version, and YouTube URL whitelist', async () => {
+test('Edge Function enforces admin auth, session version, and YouTube / Apple Podcast URL whitelist', async () => {
     const viewer = createEdgeHarness({ role: 'holdings' });
     const forbidden = await viewer.handler(makeRequest());
     assert.equal(forbidden.status, 403);
@@ -177,20 +241,34 @@ test('Edge Function enforces admin auth, session version, and YouTube URL whitel
 
     const httpUrl = await badUrl.handler(makeRequest({ url: 'http://youtu.be/okDII8G-uvo' }));
     assert.equal(httpUrl.status, 400);
+
+    const podcastShowOnly = await badUrl.handler(makeRequest({
+        url: 'https://podcasts.apple.com/tw/podcast/gooaye/id1500839292'
+    }));
+    assert.equal(podcastShowOnly.status, 400);
+    assert.equal((await podcastShowOnly.json()).error, 'invalid_apple_podcast_url');
 });
 
-test('Edge Function rejects private or unavailable YouTube videos before calling Gemini', async () => {
+test('Edge Function rejects private/unavailable YouTube videos and unsafe Apple Podcast audio URLs before calling Gemini', async () => {
     const harness = createEdgeHarness({ oembedStatus: 404 });
     const response = await harness.handler(makeRequest());
     assert.equal(response.status, 422);
     assert.equal((await response.json()).error, 'youtube_unavailable');
     assert.equal(harness.calls.some(call => call.url.includes(':generateContent')), false);
+
+    const privateAudioHarness = createEdgeHarness({
+        audioFinalUrl: 'https://169.254.169.254/latest/meta-data'
+    });
+    const ssrfResp = await privateAudioHarness.handler(makeRequest({
+        url: 'https://podcasts.apple.com/tw/podcast/ep724/id1500839292?i=1000808359453'
+    }));
+    assert.equal(ssrfResp.status, 422);
+    assert.equal((await ssrfResp.json()).error, 'podcast_unavailable');
+    assert.equal(privateAudioHarness.calls.some(call => call.url.includes(':generateContent')), false);
 });
 
-test('Edge Function parses EP724 metadata, converts to Taipei time, and calls Gemini via header key', async () => {
-    const harness = createEdgeHarness({
-        envOverrides: { GEMINI_PODCAST_MODEL: 'gemini-3.5-flash-lite' }
-    });
+test('Edge Function parses YouTube EP724 metadata, uses sampled fps=0.05 without broken transcript mode, and calls Hydrogen Medium first', async () => {
+    const harness = createEdgeHarness();
     const response = await harness.handler(makeRequest());
     assert.equal(response.status, 200);
     const data = await response.json();
@@ -200,28 +278,135 @@ test('Edge Function parses EP724 metadata, converts to Taipei time, and calls Ge
     assert.match(data.analysis, /【核心主題與市場背景】/);
     assert.deepEqual(data.generated.targets, ['聯發科 (2454)', 'Broadcom (AVGO)']);
     assert.equal(data.generated.stance, '偏多');
+    assert.equal(data.meta.sourceType, 'youtube');
     assert.equal(data.meta.videoId, 'okDII8G-uvo');
     assert.equal(data.meta.canonicalUrl, 'https://www.youtube.com/watch?v=okDII8G-uvo');
     assert.equal(data.meta.model, 'gemini-4-hydrogen');
     assert.equal(data.meta.thinkingLevel, 'MEDIUM');
+    assert.equal(data.meta.mediaMode, 'sampled');
     assert.equal(data.meta.durationSeconds, 3203);
 
     const geminiCall = harness.calls.find(call => call.url.includes(':generateContent'));
     assert.ok(geminiCall);
     assert.match(geminiCall.url, /\/models\/gemini-4-hydrogen:generateContent$/);
-    assert.equal(harness.calls.some(call => call.url.includes('/v1beta/models?')), false);
     assert.equal(geminiCall.url.includes('key='), false, 'API key must not be placed in query string');
     assert.equal(geminiCall.options.headers['x-goog-api-key'], 'fake-gemini-key');
     const payload = JSON.parse(geminiCall.options.body);
     assert.equal(payload.contents[0].parts[0].fileData.fileUri, 'https://www.youtube.com/watch?v=okDII8G-uvo');
-    assert.equal(payload.contents[0].parts[0].mediaProcessing, 'STATIC');
-    assert.deepEqual(payload.contents[0].parts[0].videoMetadata, { contentLayers: ['TRANSCRIPT'] });
-    assert.equal(payload.generationConfig.mediaResolution, undefined);
+    assert.equal(payload.contents[0].parts[0].mediaProcessing, undefined);
+    assert.deepEqual(payload.contents[0].parts[0].videoMetadata, { fps: 0.05 });
+    assert.equal(payload.generationConfig.mediaResolution, 'MEDIA_RESOLUTION_LOW');
     assert.deepEqual(payload.generationConfig.thinkingConfig, { thinkingLevel: 'MEDIUM' });
     assert.equal(payload.generationConfig.responseMimeType, 'application/json');
 });
 
-test('Edge Function retries unsupported video options with the same Hydrogen Medium settings', async () => {
+test('Edge Function parses Apple Podcast EP724, streams MP3 to Gemini File API, and always deletes temporary file', async () => {
+    const harness = createEdgeHarness();
+    const response = await harness.handler(makeRequest({
+        url: 'https://podcasts.apple.com/tw/podcast/ep724/id1500839292?i=1000808359453'
+    }));
+    assert.equal(response.status, 200);
+    const data = await response.json();
+
+    assert.equal(data.time, '2026-12-19T14:43');
+    assert.equal(data.episode, 'EP724');
+    assert.equal(data.meta.sourceType, 'apple_podcast');
+    assert.equal(data.meta.podcastId, '1500839292');
+    assert.equal(data.meta.episodeId, '1000808359453');
+    assert.equal(data.meta.timeSource, 'itunes');
+    assert.equal(data.meta.mediaMode, 'audio_file');
+    assert.equal(data.meta.durationSeconds, 3203);
+    assert.equal(typeof data.meta.uploadMs, 'number');
+
+    const geminiCall = harness.calls.find(call => call.url.includes(':generateContent'));
+    assert.ok(geminiCall);
+    const payload = JSON.parse(geminiCall.options.body);
+    assert.equal(payload.contents[0].parts[0].fileData.fileUri, 'https://generativelanguage.googleapis.com/v1beta/files/mock-ep724');
+    assert.equal(payload.contents[0].parts[0].fileData.mimeType, 'audio/mpeg');
+    assert.equal(payload.contents[0].parts[0].videoMetadata, undefined);
+    assert.equal(payload.generationConfig.mediaResolution, undefined);
+
+    const deleteCall = harness.calls.find(call =>
+        call.url === 'https://generativelanguage.googleapis.com/v1beta/files/mock-ep724' && call.options.method === 'DELETE');
+    assert.ok(deleteCall, 'temporary Gemini audio file must be deleted in finally');
+
+    // Verify cleanup also runs when Gemini fails
+    const failHarness = createEdgeHarness({
+        geminiHandler: () => Response.json({ error: { message: 'Forbidden' } }, { status: 403 })
+    });
+    const failResp = await failHarness.handler(makeRequest({
+        url: 'https://podcasts.apple.com/tw/podcast/ep724/id1500839292?i=1000808359453'
+    }));
+    assert.equal(failResp.status, 502);
+    assert.ok(failHarness.calls.some(call =>
+        call.url === 'https://generativelanguage.googleapis.com/v1beta/files/mock-ep724' && call.options.method === 'DELETE'));
+});
+
+test('Edge Function falls back from overloaded Hydrogen Medium to Helium Medium / Low within 2-minute budget', async () => {
+    const fastTimers = {
+        setTimeout(callback, delay) {
+            return setTimeout(callback, delay < 5000 ? 0 : delay);
+        },
+        clearTimeout
+    };
+
+    // Case 1: Hydrogen 503 -> Helium Medium succeeds
+    const case1 = createEdgeHarness({
+        timers: fastTimers,
+        geminiHandler: url => {
+            if (url.includes('/models/gemini-4-hydrogen:')) {
+                return Response.json({ error: { message: 'High demand' } }, { status: 503 });
+            }
+            return Response.json({
+                candidates: [{ content: { parts: [{ text: JSON.stringify(SAMPLE_GEMINI_RESULT) }] } }]
+            });
+        }
+    });
+    const resp1 = await case1.handler(makeRequest());
+    assert.equal(resp1.status, 200);
+    const data1 = await resp1.json();
+    assert.equal(data1.meta.model, 'gemini-4-helium');
+    assert.equal(data1.meta.thinkingLevel, 'MEDIUM');
+    assert.deepEqual(
+        data1.meta.attempts.map(a => [a.model, a.thinkingLevel, a.status]),
+        [
+            ['gemini-4-hydrogen', 'MEDIUM', 503],
+            ['gemini-4-helium', 'MEDIUM', 200]
+        ]
+    );
+
+    // Case 2: Hydrogen 503 -> Helium Medium 503 -> Helium Low succeeds
+    let callCount = 0;
+    const case2 = createEdgeHarness({
+        timers: fastTimers,
+        geminiHandler: (_url, options) => {
+            callCount += 1;
+            const payload = JSON.parse(options.body);
+            if (callCount <= 2) {
+                return Response.json({ error: { message: 'High demand' } }, { status: 503 });
+            }
+            assert.equal(payload.generationConfig.thinkingConfig.thinkingLevel, 'LOW');
+            return Response.json({
+                candidates: [{ content: { parts: [{ text: JSON.stringify(SAMPLE_GEMINI_RESULT) }] } }]
+            });
+        }
+    });
+    const resp2 = await case2.handler(makeRequest());
+    assert.equal(resp2.status, 200);
+    const data2 = await resp2.json();
+    assert.equal(data2.meta.model, 'gemini-4-helium');
+    assert.equal(data2.meta.thinkingLevel, 'LOW');
+    assert.deepEqual(
+        data2.meta.attempts.map(a => [a.model, a.thinkingLevel, a.status]),
+        [
+            ['gemini-4-hydrogen', 'MEDIUM', 503],
+            ['gemini-4-helium', 'MEDIUM', 503],
+            ['gemini-4-helium', 'LOW', 200]
+        ]
+    );
+});
+
+test('Edge Function retries incompatible sampled video options with default mode and fails fast on 401/403', async () => {
     const harness = createEdgeHarness({
         geminiHandler: (_url, options) => {
             const payload = JSON.parse(options.body);
@@ -240,112 +425,95 @@ test('Edge Function retries unsupported video options with the same Hydrogen Med
     const response = await harness.handler(makeRequest());
     assert.equal(response.status, 200);
     const data = await response.json();
-    assert.deepEqual(data.meta.attempts.map(attempt => [attempt.status, attempt.mediaMode]),
-        [[400, 'transcript'], [400, 'sampled'], [200, 'default']]);
-    const calls = harness.calls.filter(call => call.url.includes(':generateContent'));
-    assert.equal(calls.length, 3);
-    assert.equal(new Set(calls.map(call => call.url)).size, 1);
-    const sampled = JSON.parse(calls[1].options.body);
-    assert.equal(sampled.contents[0].parts[0].videoMetadata.fps, 0.05);
-    assert.equal(sampled.generationConfig.mediaResolution, 'MEDIA_RESOLUTION_LOW');
-    assert.deepEqual(sampled.generationConfig.thinkingConfig, { thinkingLevel: 'MEDIUM' });
-    const retry = JSON.parse(calls[2].options.body);
-    assert.equal(retry.contents[0].parts[0].videoMetadata, undefined);
-    assert.equal(retry.generationConfig.mediaResolution, undefined);
-    assert.deepEqual(retry.generationConfig.thinkingConfig, { thinkingLevel: 'MEDIUM' });
+    assert.deepEqual(
+        data.meta.attempts.map(attempt => [attempt.status, attempt.mediaMode]),
+        [[400, 'sampled'], [200, 'default']]
+    );
+
+    const authHarness = createEdgeHarness({
+        geminiHandler: () => Response.json({ error: { message: 'API key invalid' } }, { status: 403 })
+    });
+    const authResp = await authHarness.handler(makeRequest());
+    assert.equal(authResp.status, 502);
+    const authData = await authResp.json();
+    assert.equal(authData.error, 'gemini_auth_failed');
+    assert.equal(authData.diagnostics.attempts.length, 1);
 });
 
-test('Edge Function returns Hydrogen errors without switching models or lowering effort', async () => {
-    for (const [upstreamStatus, message, status, error] of [
-        [400, 'Unsupported thinking level', 422, 'gemini_request_failed'],
-        [429, 'Quota exceeded', 429, 'gemini_rate_limited']
-    ]) {
-        const harness = createEdgeHarness({
-            geminiHandler: () => Response.json({ error: { message } }, { status: upstreamStatus })
-        });
-        const response = await harness.handler(makeRequest());
-        assert.equal(response.status, status);
-        const data = await response.json();
-        assert.equal(data.error, error);
-        assert.equal(data.diagnostics.attempts.length, 1);
-        assert.equal(data.diagnostics.attempts[0].model, 'gemini-4-hydrogen');
-    }
-});
-
-test('EP724 recovers from temporary 503s with delayed retries using Hydrogen Medium', async () => {
-    const pendingTimers = new Map();
-    const timers = {
+test('Edge Function reports 503 when every ladder step is overloaded and restores newlines for flattened Markdown', async () => {
+    const fastTimers = {
         setTimeout(callback, delay) {
-            const handle = Symbol();
-            pendingTimers.set(handle, { callback, delay });
-            return handle;
+            return setTimeout(callback, delay < 5000 ? 0 : delay);
         },
-        clearTimeout(handle) {
-            pendingTimers.delete(handle);
-        }
+        clearTimeout
     };
-    let attempts = 0;
-    const { handler, calls } = createEdgeHarness({
-        timers,
-        geminiHandler: () => {
-            attempts += 1;
-            if (attempts <= 2) {
-                return Response.json({ error: { message: 'Unavailable' } }, {
-                    status: 503,
-                    headers: attempts === 1 ? { 'Retry-After': '2' } : {}
-                });
+
+    const overloaded = createEdgeHarness({
+        timers: fastTimers,
+        geminiHandler: () => Response.json({ error: { message: 'Unavailable' } }, { status: 503 })
+    });
+    const overResp = await overloaded.handler(makeRequest());
+    assert.equal(overResp.status, 503);
+    const overData = await overResp.json();
+    assert.equal(overData.error, 'gemini_overloaded');
+    assert.equal(overData.diagnostics.attempts.length, 5);
+
+    const flattened = '### 1. 【核心主題與市場背景】 ' + '背景內容詳述。'.repeat(25)
+        + ' ### 2. 【主要論點與邏輯推演】 ' + '論點推演詳述。'.repeat(25)
+        + ' ### 4. 【Q&A 精華整理】 **Q1（聽眾甲）：問題** 回覆細節。 --- ### 5. 【總結與行動啟示】 **1. 紀律** 內容。';
+    const flatHarness = createEdgeHarness({
+        geminiHandler: () => Response.json({
+            candidates: [{
+                content: {
+                    parts: [{
+                        text: JSON.stringify({ ...SAMPLE_GEMINI_RESULT, analysisMarkdown: flattened })
+                    }]
+                }
+            }]
+        })
+    });
+    const flatResp = await flatHarness.handler(makeRequest());
+    assert.equal(flatResp.status, 200);
+    const flatData = await flatResp.json();
+    assert.ok(flatData.analysis.includes('\n\n### 2. 【主要論點與邏輯推演】'));
+    assert.ok(flatData.analysis.includes('\n\n- **Q1（聽眾甲）：問題**'));
+
+    // Verify slow first step skips Helium Medium when remaining budget < 68s and jumps straight to Helium Low
+    let fakeNow = 1_700_000_000_000;
+    const FakeDate = class extends Date {
+        static now() { return fakeNow; }
+    };
+    let stepCalls = 0;
+    const budgetHarness = createEdgeHarness({
+        dateImpl: FakeDate,
+        timers: fastTimers,
+        geminiHandler: url => {
+            stepCalls += 1;
+            if (stepCalls === 1) {
+                // Simulate Hydrogen taking 50s before failing 503 (remaining = 65s < 68s minRemainingMs for Helium Medium)
+                fakeNow += 50_000;
+                return Response.json({ error: { message: 'High demand' } }, { status: 503 });
             }
             return Response.json({
                 candidates: [{ content: { parts: [{ text: JSON.stringify(SAMPLE_GEMINI_RESULT) }] } }]
             });
         }
     });
-    const responsePromise = handler(makeRequest());
-    for (const minimumDelay of [2000, 3000]) {
-        await new Promise(resolve => setImmediate(resolve));
-        assert.equal(pendingTimers.size, 1, 'a 503 should schedule one backoff timer');
-        const [[handle, { callback, delay }]] = pendingTimers;
-        assert.ok(delay >= minimumDelay);
-        pendingTimers.delete(handle);
-        callback();
-    }
-
-    const response = await responsePromise;
-    assert.equal(response.status, 200);
-    const data = await response.json();
-    assert.equal(data.episode, 'EP724');
-    assert.deepEqual(data.meta.attempts.map(attempt => [attempt.status, attempt.mediaMode]),
-        [[503, 'transcript'], [503, 'transcript'], [200, 'transcript']]);
-    const requests = calls.filter(call => call.url.includes(':generateContent'));
-    assert.equal(requests.length, 3);
-    for (const request of requests) {
-        assert.match(request.url, /gemini-4-hydrogen:generateContent$/);
-        assert.equal(JSON.parse(request.options.body).generationConfig.thinkingConfig.thinkingLevel, 'MEDIUM');
-        assert.equal(request.options.body, requests[0].options.body);
-    }
-    assert.equal(pendingTimers.size, 0);
+    const budgetResp = await budgetHarness.handler(makeRequest());
+    assert.equal(budgetResp.status, 200);
+    const budgetData = await budgetResp.json();
+    assert.equal(budgetData.meta.model, 'gemini-4-helium');
+    assert.equal(budgetData.meta.thinkingLevel, 'LOW');
+    assert.deepEqual(
+        budgetData.meta.attempts.map(a => [a.model, a.thinkingLevel, a.status]),
+        [
+            ['gemini-4-hydrogen', 'MEDIUM', 503],
+            ['gemini-4-helium', 'LOW', 200]
+        ]
+    );
 });
 
-test('Edge Function reports persistent overload after its retry limit or an excessive Retry-After', async () => {
-    for (const [headers, expectedAttempts] of [[{}, 3], [{ 'Retry-After': '180' }, 1]]) {
-        const { handler } = createEdgeHarness({
-            timers: {
-                setTimeout(callback, delay) {
-                    return setTimeout(callback, delay < 5000 ? 0 : delay);
-                },
-                clearTimeout
-            },
-            geminiHandler: () => Response.json({ error: { message: 'Unavailable' } }, { status: 503, headers })
-        });
-        const response = await handler(makeRequest());
-        assert.equal(response.status, 503);
-        const data = await response.json();
-        assert.equal(data.error, 'gemini_overloaded');
-        assert.equal(data.diagnostics.attempts.length, expectedAttempts);
-    }
-});
-
-test('frontend podcast YouTube URL normalizer, Taiwan ticker parser, and form wiring contract', () => {
+test('frontend podcast YouTube / Apple Podcast URL normalizer, Taiwan ticker parser, and form wiring contract', () => {
     // Syntax validation for site.js
     new vm.Script(siteSource, { filename: 'site.js' });
 
@@ -376,7 +544,9 @@ test('frontend podcast YouTube URL normalizer, Taiwan ticker parser, and form wi
         'podcastPreviewSplitGeneratedList',
         'podcastPreviewGenerateAnalysis',
         'podcastPreviewNormalizeGenerated',
-        'podcastPreviewNormalizeYouTubeUrl'
+        'podcastPreviewNormalizeYouTubeUrl',
+        'podcastPreviewNormalizeApplePodcastUrl',
+        'podcastPreviewNormalizeMediaUrl'
     ].map(extractFn).join('\n');
     vm.runInNewContext(helpers, helperContext);
 
@@ -391,6 +561,23 @@ test('frontend podcast YouTube URL normalizer, Taiwan ticker parser, and form wi
     assert.equal(helperContext.podcastPreviewNormalizeYouTubeUrl('http://youtu.be/okDII8G-uvo'), null);
     assert.equal(helperContext.podcastPreviewNormalizeYouTubeUrl('https://example.com/watch?v=okDII8G-uvo'), null);
 
+    assert.equal(
+        helperContext.podcastPreviewNormalizeApplePodcastUrl('https://podcasts.apple.com/tw/podcast/ep724/id1500839292?i=1000808359453'),
+        'https://podcasts.apple.com/tw/podcast/id1500839292?i=1000808359453'
+    );
+    assert.equal(
+        helperContext.podcastPreviewNormalizeApplePodcastUrl('https://podcasts.apple.com/tw/podcast/gooaye/id1500839292'),
+        null
+    );
+    assert.equal(
+        helperContext.podcastPreviewNormalizeMediaUrl('https://podcasts.apple.com/tw/podcast/ep724/id1500839292?i=1000808359453'),
+        'https://podcasts.apple.com/tw/podcast/id1500839292?i=1000808359453'
+    );
+    assert.equal(
+        helperContext.podcastPreviewNormalizeMediaUrl('https://youtu.be/okDII8G-uvo?si=whZoLrYmqxMU7wfC'),
+        'https://www.youtube.com/watch?v=okDII8G-uvo'
+    );
+
     const parsed = helperContext.podcastPreviewGenerateAnalysis(SAMPLE_GEMINI_RESULT.analysisMarkdown);
     assert.ok(parsed.targets.includes('聯發科 (2454)'));
     assert.ok(parsed.targets.includes('Broadcom (AVGO)'));
@@ -402,6 +589,7 @@ test('frontend podcast YouTube URL normalizer, Taiwan ticker parser, and form wi
     assert.match(siteSource, /dataset\.podcastField = 'analysis'/);
     assert.match(siteSource, /\/functions\/v1\/podcast-youtube-analyze/);
     assert.match(siteSource, /canUsePodcastYouTubeAi\(\)/);
+    assert.match(siteSource, /rawThinking === 'LOW' \? ' · Low'/);
     assert.match(cssSource, /\.podcast-preview-youtube-controls/);
 });
 
@@ -421,7 +609,6 @@ test('Edge Function falls back to public YouTube channel RSS when watch page lac
 });
 
 test('60s notes background refresh and passive renderNotes must not wipe an open podcast import panel', () => {
-    // 60s refreshNotes must skip gooaye tab and guard against open/analyzing import panel
     assert.match(
         siteSource,
         /podcastPreviewTabKey\(\) !== 'gooaye'\s*&& notesIsStale\(\)/
@@ -430,7 +617,6 @@ test('60s notes background refresh and passive renderNotes must not wipe an open
         siteSource,
         /podcastPreviewTabKey\(\) === 'gooaye'\s*&& !isPodcastPromptSection\(\)\s*&& podcastSourcesIsStale\(\)\s*&& !isPodcastImportPanelBusyOrOpen\(\)/
     );
-    // Passive renderNotes must keep an already-mounted open import panel intact
     assert.match(
         siteSource,
         /const keepOpenImportPanel = isPodcastImportPanelBusyOrOpen\(\)\s*&& podcastPreview\.querySelector\('\.podcast-preview-import-panel:not\(\[hidden\]\)'\) !== null;/

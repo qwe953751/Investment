@@ -8680,6 +8680,40 @@ function podcastPreviewNormalizeYouTubeUrl(raw) {
     return `https://www.youtube.com/watch?v=${videoId}`;
 }
 
+function podcastPreviewNormalizeApplePodcastUrl(raw) {
+    const trimmed = String(raw ?? '').trim();
+    if (!trimmed || trimmed.length > 2048) {
+        return null;
+    }
+
+    let parsed;
+    try {
+        parsed = new URL(trimmed);
+    } catch {
+        return null;
+    }
+
+    const host = parsed.hostname.toLowerCase();
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port
+        || (host !== 'podcasts.apple.com' && host !== 'itunes.apple.com')) {
+        return null;
+    }
+
+    const idMatch = parsed.pathname.match(/\/id(\d{5,15})(?:\/|$)/);
+    const episodeId = (parsed.searchParams.get('i') ?? '').trim();
+    if (!idMatch || !/^\d{5,20}$/.test(episodeId)) {
+        return null;
+    }
+
+    const countryMatch = parsed.pathname.match(/^\/([a-z]{2})\/podcast\//i);
+    const country = countryMatch ? countryMatch[1].toLowerCase() : 'tw';
+    return `https://podcasts.apple.com/${country}/podcast/id${idMatch[1]}?i=${episodeId}`;
+}
+
+function podcastPreviewNormalizeMediaUrl(raw) {
+    return podcastPreviewNormalizeYouTubeUrl(raw) || podcastPreviewNormalizeApplePodcastUrl(raw);
+}
+
 function getSavedPodcastPrompt() {
     const saved = String(podcastPromptSaved ?? '').trim();
     return saved || PODCAST_PROMPT_DEFAULT_GOOAYE;
@@ -8952,7 +8986,7 @@ function renderPodcastPrompt() {
 
 async function analyzePodcastYouTubeRemote(youtubeUrl, retryAuthentication = true) {
     if (!canUsePodcastYouTubeAi()) {
-        throw new Error('只有已登入的最高權限帳號可以使用 YouTube AI 自動填寫。');
+        throw new Error('只有已登入的最高權限帳號可以使用 Podcast／YouTube AI 自動填寫。');
     }
     if (supabase === null) {
         throw new Error('目前沒有 Supabase 連線設定。');
@@ -9831,14 +9865,14 @@ function podcastPreviewMakeImportRow(number, onRemove, options = {}) {
     const fields = podcastPreviewElement('div', 'podcast-preview-import-fields');
 
     const youtubeField = podcastPreviewElement('div', 'podcast-preview-import-field is-youtube');
-    youtubeField.append(podcastPreviewElement('span', '', 'YouTube 連結（AI 自動填寫）'));
+    youtubeField.append(podcastPreviewElement('span', '', 'Podcast / YouTube 連結（AI 自動填寫）'));
     const youtubeControls = podcastPreviewElement('div', 'podcast-preview-youtube-controls');
     const youtubeInput = podcastPreviewElement('input', '');
     youtubeInput.type = 'url';
-    youtubeInput.placeholder = '貼上公開 YouTube 連結（如 https://youtu.be/...），自動填入時間、集數與分析';
+    youtubeInput.placeholder = '貼上 Apple Podcast 單集連結或公開 YouTube 連結，自動填入時間、集數與分析';
     youtubeInput.autocomplete = 'off';
     youtubeInput.dataset.podcastField = 'youtube-url';
-    youtubeInput.setAttribute('aria-label', 'YouTube 連結');
+    youtubeInput.setAttribute('aria-label', 'Podcast 或 YouTube 連結');
 
     const aiAllowed = canUsePodcastYouTubeAi();
     const youtubeButton = podcastPreviewButton('AI 自動填寫', 'podcast-preview-secondary-button podcast-preview-youtube-button');
@@ -9848,7 +9882,7 @@ function podcastPreviewMakeImportRow(number, onRemove, options = {}) {
     const youtubeStatus = podcastPreviewElement('p', 'podcast-preview-youtube-status');
     youtubeStatus.dataset.podcastYoutubeStatus = 'true';
     if (!aiAllowed) {
-        youtubeStatus.textContent = '需登入最高權限帳號才能使用 YouTube AI 自動填寫；仍可手動填寫下方欄位。';
+        youtubeStatus.textContent = '需登入最高權限帳號才能使用 Podcast／YouTube AI 自動填寫；仍可手動填寫下方欄位。';
         youtubeStatus.classList.add('is-muted');
         youtubeStatus.hidden = false;
     } else {
@@ -9894,7 +9928,7 @@ function podcastPreviewMakeImportRow(number, onRemove, options = {}) {
     analysisField.append(podcastPreviewElement('span', '', 'Gemini Notebook 逐字稿分析'));
     const analysisInput = podcastPreviewElement('textarea', '');
     analysisInput.rows = 7;
-    analysisInput.placeholder = '貼上 Gemini Notebook 的逐字稿分析（可含 Markdown），或使用上方 YouTube 連結自動產生';
+    analysisInput.placeholder = '貼上 Gemini Notebook 的逐字稿分析（可含 Markdown），或使用上方 Podcast／YouTube 連結自動產生';
     analysisInput.required = true;
     analysisInput.dataset.podcastField = 'analysis';
     analysisInput.setAttribute('aria-label', 'Gemini Notebook 逐字稿分析');
@@ -9917,7 +9951,7 @@ function podcastPreviewMakeGeneratedPreview(generated, source = '') {
         podcastPreviewElement('p', 'podcast-preview-generated-description',
             generated
                 ? source === 'gemini'
-                    ? '已由 Gemini API 依 YouTube 影片建立可編輯草稿；確認或微調後按「儲存分析結果」入庫。'
+                    ? '已由 Gemini API 依節目來源建立可編輯草稿；確認或微調後按「儲存分析結果」入庫。'
                     : '已依目前分析內容建立預覽草稿；確認或微調後按「儲存分析結果」入庫。'
                 : '貼上 YouTube 連結按「AI 自動填寫」，或手動填寫後按「預覽產出」，這裡會顯示整理好的欄位。'));
 
@@ -10022,7 +10056,7 @@ function podcastPreviewMakeSourcePanel(options = {}) {
     importHeading.firstChild.append(
         podcastPreviewElement('h2', '', isEditing ? '編輯 Podcast 來源' : '多筆匯入'),
         podcastPreviewElement('p', '',
-            '可貼上公開 YouTube 連結由 Gemini AI 依「股癌 Prompt」設定自動填寫，或手動輸入時間、集數與逐字稿分析；確認後儲存至資料庫，任何裝置打開網站都看得到。'));
+            '可貼上 Apple Podcast 單集連結或公開 YouTube 連結由 Gemini AI 依「股癌 Prompt」設定自動填寫，或手動輸入時間、集數與逐字稿分析；確認後儲存至資料庫，任何裝置打開網站都看得到。'));
     if (compact) {
         const close = podcastPreviewButton('×', 'podcast-preview-popover-close', () => {
             podcastYouTubeAnalyzeSession += 1;
@@ -10080,7 +10114,7 @@ function podcastPreviewMakeSourcePanel(options = {}) {
 
     const analyzeRowYouTube = async row => {
         if (!canUsePodcastYouTubeAi()) {
-            setRowYouTubeStatus(row, '需登入最高權限帳號才能使用 YouTube AI 自動填寫。', 'error');
+            setRowYouTubeStatus(row, '需登入最高權限帳號才能使用 Podcast／YouTube AI 自動填寫。', 'error');
             return;
         }
         if (podcastYouTubeAnalyzeBusy) {
@@ -10089,15 +10123,15 @@ function podcastPreviewMakeSourcePanel(options = {}) {
         }
 
         const fields = rowInputs(row);
-        const normalizedUrl = podcastPreviewNormalizeYouTubeUrl(fields.youtubeUrl?.value);
+        const normalizedUrl = podcastPreviewNormalizeMediaUrl(fields.youtubeUrl?.value);
         if (!normalizedUrl) {
-            setRowYouTubeStatus(row, '請貼上公開的 YouTube 影片連結（支援 youtube.com 與 youtu.be）。', 'error');
+            setRowYouTubeStatus(row, '請貼上 Apple Podcast 單集連結（含 ?i=）或公開 YouTube 連結（支援 podcasts.apple.com、youtube.com、youtu.be）。', 'error');
             fields.youtubeUrl?.focus();
             return;
         }
 
         const existingAnalysis = fields.analysis?.value.trim() ?? '';
-        if (existingAnalysis && !window.confirm('這一列已有分析內容，確定要用 YouTube AI 分析結果覆蓋嗎？')) {
+        if (existingAnalysis && !window.confirm('這一列已有分析內容，確定要用 AI 分析結果覆蓋嗎？')) {
             return;
         }
 
@@ -10106,7 +10140,11 @@ function podcastPreviewMakeSourcePanel(options = {}) {
         if (fields.trigger) fields.trigger.textContent = '分析中…';
 
         const startedAt = Date.now();
-        setRowYouTubeStatus(row, 'Gemini 正在讀取影片並整理深度解析報告…', 'loading');
+        const isPodcastLink = normalizedUrl.startsWith('https://podcasts.apple.com/');
+        const progressLabel = isPodcastLink
+            ? 'Gemini 正在讀取 Podcast 音檔並整理深度解析報告'
+            : 'Gemini 正在讀取影片並整理深度解析報告';
+        setRowYouTubeStatus(row, `${progressLabel}…`, 'loading');
         let elapsedTimer = null;
         let analyzing = true;
         const scheduleElapsedTick = () => {
@@ -10119,7 +10157,7 @@ function podcastPreviewMakeSourcePanel(options = {}) {
                     return;
                 }
                 const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
-                setRowYouTubeStatus(row, `Gemini 正在讀取影片並整理深度解析報告（已等待 ${elapsedSec} 秒）…`, 'loading');
+                setRowYouTubeStatus(row, `${progressLabel}（已等待 ${elapsedSec} 秒）…`, 'loading');
                 scheduleElapsedTick();
             }, 1000);
         };
@@ -10149,7 +10187,11 @@ function podcastPreviewMakeSourcePanel(options = {}) {
             updateGeneratedPreview(normalizedGenerated, 'gemini');
 
             const elapsedSec = Math.max(1, Math.round((Number(result?.meta?.elapsedMs) || (Date.now() - startedAt)) / 1000));
-            const thinkingText = result?.meta?.thinkingLevel === 'MEDIUM' ? ' · Medium' : '';
+            const rawThinking = String(result?.meta?.thinkingLevel ?? '').trim().toUpperCase();
+            const thinkingText = rawThinking === 'HIGH' ? ' · High'
+                : rawThinking === 'MEDIUM' ? ' · Medium'
+                : rawThinking === 'LOW' ? ' · Low'
+                : '';
             const modelText = result?.meta?.model ? ` · ${result.meta.model}${thinkingText}` : '';
             const epText = result?.episode || result?.meta?.title || '本集';
             const warnings = [];
@@ -34471,7 +34513,7 @@ function renderSnapshotNote() {
         }
 
         if (isPodcastPromptSection()) {
-            el('snapshot-note').textContent = '股癌 Prompt 存在資料庫，跨裝置共用；「股癌」頁籤的 YouTube AI 自動填寫每次執行時會讀取已儲存的內容。';
+            el('snapshot-note').textContent = '股癌 Prompt 存在資料庫，跨裝置共用；「股癌」頁籤的 Podcast／YouTube AI 自動填寫每次執行時會讀取已儲存的內容。';
             return;
         }
 
