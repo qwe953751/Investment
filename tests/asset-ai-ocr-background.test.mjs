@@ -10,7 +10,7 @@ import vm from 'node:vm';
 const repositoryRoot = path.resolve(import.meta.dirname, '..');
 const siteScript = fs.readFileSync(
     path.join(repositoryRoot, 'src', 'Invest.Web', 'Infrastructure', 'StaticSite', 'Assets', 'site.js'),
-    'utf8');
+    'utf8').replace(/\r\n/g, '\n');
 
 function sourceOf(name) {
     const match = new RegExp(`^(?:async )?function ${name}\\(`, 'm').exec(siteScript);
@@ -816,6 +816,9 @@ test('辨識進行中或校對草稿還開著時，版本檢查不整頁重載�
         document: { hidden: false },
         assetScreenshotDraft: null,
         assetAiResumePromise: null,
+        podcastPreviewImportOpen: false,
+        podcastPreviewEditingId: '',
+        podcastYouTubeAnalyzeBusy: false,
         authRetryPending: false,
         authAccessToken: null,
         reloadIfStale: async () => { reloads += 1; return true; },
@@ -825,6 +828,7 @@ test('辨識進行中或校對草稿還開著時，版本檢查不整頁重載�
     vm.runInContext([
         lineOf('const SITE_VERSION_CHECK_MS'),
         sourceOf('assetOcrBlocksSiteReload'),
+        sourceOf('isPodcastImportPanelBusyOrOpen'),
         sourceOf('startSiteVersionChecker')
     ].join('\n'), context);
     context.startSiteVersionChecker();
@@ -851,6 +855,65 @@ test('辨識進行中或校對草稿還開著時，版本檢查不整頁重載�
     await tick();
     assert.equal(reloads, 1, '沒有草稿才重載');
     assert.equal(timeouts.length, 1, '每次檢查之後都要排下一次');
+});
+
+test('股癌匯入開著或等待中會延後版本重載，也保護查 manifest 途中才打開的表單', async () => {
+    const timers = [];
+    const reloads = [];
+    let pendingManifest;
+    const context = vm.createContext({
+        document: { hidden: false },
+        assetScreenshotDraft: null,
+        assetAiResumePromise: null,
+        authRetryPending: false,
+        authAccessToken: null,
+        podcastPreviewImportOpen: false,
+        podcastPreviewEditingId: '',
+        podcastYouTubeAnalyzeBusy: false,
+        version: 'old',
+        URL,
+        location: {
+            href: 'https://example.com/?notesTab=gooaye',
+            replace: url => reloads.push(url)
+        },
+        fetchJsonWithRetry: async () => new Promise(resolve => { pendingManifest = resolve; }),
+        setTimeout: callback => timers.push(callback)
+    });
+    vm.runInContext([
+        lineOf('const SITE_VERSION_CHECK_MS'),
+        sourceOf('assetOcrBlocksSiteReload'),
+        sourceOf('isPodcastImportPanelBusyOrOpen'),
+        sourceOf('reloadIfStale'),
+        sourceOf('startSiteVersionChecker')
+    ].join('\n'), context);
+    context.startSiteVersionChecker();
+
+    for (const [key, value, idle] of [
+        ['podcastPreviewImportOpen', true, false],
+        ['podcastPreviewEditingId', 'episode-724', ''],
+        ['podcastYouTubeAnalyzeBusy', true, false]
+    ]) {
+        context[key] = value;
+        const tick = timers.shift()();
+        assert.equal(pendingManifest, undefined, '有匯入或分析進行時略過版本查詢');
+        await tick;
+        assert.deepEqual(reloads, []);
+        context[key] = idle;
+    }
+
+    const inFlightCheck = timers.shift()();
+    assert.equal(typeof pendingManifest, 'function');
+    context.podcastPreviewImportOpen = true;
+    pendingManifest({ version: 'new' });
+    await inFlightCheck;
+    assert.deepEqual(reloads, []);
+
+    context.podcastPreviewImportOpen = false;
+    const idleCheck = timers.shift()();
+    pendingManifest({ version: 'new' });
+    await idleCheck;
+    assert.deepEqual(reloads, ['https://example.com/?notesTab=gooaye&v=new']);
+    assert.equal(timers.length, 1);
 });
 
 // ---------------------------------------------------------------- 接線（不容易在測試裡完整執行的畫面流程）

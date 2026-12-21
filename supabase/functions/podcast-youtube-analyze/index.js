@@ -6,7 +6,7 @@ const SUPABASE_URL = Deno.env.get('SUPABASE_URL') ?? '';
 const SERVICE_KEY = Deno.env.get('INVEST_SERVICE_ROLE_KEY') ?? Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
 const GEMINI_API_KEY = Deno.env.get('GEMINI_API_KEY') ?? '';
 const GEMINI_PODCAST_MODEL = 'gemini-4-hydrogen';
-const GEMINI_PODCAST_THINKING_LEVEL = 'HIGH';
+const GEMINI_PODCAST_THINKING_LEVEL = 'MEDIUM';
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 const ALLOWED_ORIGINS = new Set([
@@ -28,6 +28,9 @@ const YOUTUBE_BROWSER_HEADERS = {
 };
 const VALID_STANCES = new Set(['偏多', '偏空', '待驗證', '中性']);
 const TOTAL_GEMINI_BUDGET_MS = 130_000;
+const MAX_GEMINI_OVERLOAD_RETRIES = 2;
+const GEMINI_OVERLOAD_BACKOFF_MS = 1_500;
+const MIN_GEMINI_RETRY_BUDGET_MS = 15_000;
 const PODCAST_PROMPT_KEY = 'gooaye';
 const PODCAST_PROMPT_MAX_LENGTH = 4000;
 const DEFAULT_GOOAYE_PROMPT = [
@@ -448,6 +451,14 @@ function parseGeminiStructuredOutput(responseBody) {
     };
 }
 
+function geminiRetryAfterMs(value, now) {
+    if (!value) return 0;
+    const seconds = Number(value);
+    if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
+    const retryAt = Date.parse(value);
+    return Number.isFinite(retryAt) ? Math.max(0, retryAt - now) : 0;
+}
+
 async function invokeGemini(canonicalUrl, metadata, startedAt, analysisPrompt = DEFAULT_GOOAYE_PROMPT) {
     const model = GEMINI_PODCAST_MODEL;
     const prompt = buildAnalysisPrompt(metadata, analysisPrompt);
@@ -456,7 +467,9 @@ async function invokeGemini(canonicalUrl, metadata, startedAt, analysisPrompt = 
     const timeout = () => failure(504, 'gemini_timeout',
         '分析耗時超過伺服器上限（約 130 秒），請稍後重試或改以手動匯入。');
 
-    for (const optimized of [true, false]) {
+    let optimized = true;
+    let overloadRetries = 0;
+    while (true) {
         const remainingMs = TOTAL_GEMINI_BUDGET_MS - (Date.now() - startedAt);
         if (remainingMs <= 0) return timeout();
 
@@ -507,7 +520,22 @@ async function invokeGemini(canonicalUrl, metadata, startedAt, analysisPrompt = 
         const detail = String(body?.error?.message ?? '').trim().slice(0, 200);
         recordAttempt(resp.status);
         if (resp.status === 400 && optimized && /(videoMetadata|mediaResolution|video.metadata|media.resolution|fps)/i.test(detail)) {
+            optimized = false;
             continue;
+        }
+        if (resp.status === 503) {
+            const now = Date.now();
+            const retryAfterMs = geminiRetryAfterMs(resp.headers.get('Retry-After'), now);
+            const backoffMs = GEMINI_OVERLOAD_BACKOFF_MS * (2 ** overloadRetries);
+            const delayMs = Math.max(retryAfterMs, backoffMs) + Math.floor(Math.random() * 500);
+            if (overloadRetries < MAX_GEMINI_OVERLOAD_RETRIES
+                && now - startedAt + delayMs + MIN_GEMINI_RETRY_BUDGET_MS <= TOTAL_GEMINI_BUDGET_MS) {
+                overloadRetries += 1;
+                await new Promise(resolve => setTimeout(resolve, delayMs));
+                continue;
+            }
+            return failure(503, 'gemini_overloaded',
+                'Gemini 4 Hydrogen 目前過載（HTTP 503），請稍後重試或改以手動匯入。');
         }
         if (resp.status === 429) {
             return failure(429, 'gemini_rate_limited', 'Gemini 用量暫時達上限（HTTP 429），請稍候再試。');

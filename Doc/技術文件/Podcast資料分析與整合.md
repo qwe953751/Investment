@@ -39,7 +39,7 @@ NotebookLM／Podcast 音檔分析
 5. Claude Code 與 Codex 只需擇一作為開發／例外處理代理，不應同時成為核心資料管線的必要依賴。
 6. Podcast 內容第一階段只作為研究脈絡，不改變目前族群熱度排行；研究權重維持 `0`。
 7. 本次已將確認過的 UI 方案 E 接入正式「筆記／股癌」子頁籤；目前版本已移除股癌硬編碼示意資料，來源可透過 Supabase 新增、編輯、移除。2026-12-20 已新增最高權限專用的 `podcast-youtube-analyze` Supabase Edge Function，可在匯入表單貼上公開 YouTube 連結呼叫 Gemini API 自動填寫時間、集數、深度解析報告與預覽欄位，經人工確認後寫入 `podcast_sources`；同日並新增「筆記 > 股癌 Prompt」子頁籤與 `db/079_podcast_prompts.sql`（`podcast_prompts` 表），供跨裝置檢視與最高權限自訂 AI 自動填寫所使用的分析 Prompt。
-8. YouTube AI 自動填寫固定使用 `gemini-4-hydrogen`，並顯式設定 `thinkingLevel: HIGH`。影片取樣參數不相容時以同一模型和推理等級重試。模型暫時無法完成時顯示錯誤，仍可手動填寫。
+8. YouTube AI 自動填寫固定使用 `gemini-4-hydrogen`，並顯式設定 `thinkingLevel: MEDIUM`。遇到 HTTP 503 最多額外重試兩次，遵守 `Retry-After` 和約 130 秒的總時限。影片取樣參數不相容時保留相容性重試。匯入表單開啟、編輯或分析中時，每 10 分鐘的網站版本檢查會延後，直到下一次檢查時表單已關閉。
 9. 「股癌」底下包含「研究總覽」及「股癌 Prompt」。Prompt 網址使用 `?view=notes&notesTab=gooaye&podcastSection=prompt`，早期 `notesTab=gooaye-prompt` 的書籤也會開啟相同子頁。
 
 目前 UI 階段的交付邊界：使用者只需輸入時間、集數與 Gemini Notebook 逐字稿分析；其餘族群、標的、市場內容、觀點與追蹤欄位由內容解析建立可編輯預覽。來源資料寫入 `db/039_podcast_sources.sql` 對應的 Supabase 表，清除網站資料或更換裝置後仍可讀到同一份來源；分析仍是前端解析預覽，不代表 Gemini/API 已自動產出。

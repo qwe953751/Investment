@@ -72,6 +72,7 @@ function createEdgeHarness({
     rssXml = '<feed><entry><yt:videoId>okDII8G-uvo</yt:videoId><published>2026-12-19T07:30:22+00:00</published></entry></feed>',
     geminiHandler = null,
     savedPrompt = null,
+    timers = { setTimeout, clearTimeout },
     envOverrides = {}
 } = {}) {
     const calls = [];
@@ -93,8 +94,8 @@ function createEdgeHarness({
         Request,
         Response,
         URL,
-        clearTimeout,
-        setTimeout,
+        clearTimeout: timers.clearTimeout,
+        setTimeout: timers.setTimeout,
         console: { error() {} },
         fetch: async (url, options = {}) => {
             calls.push({ url: String(url), options });
@@ -141,7 +142,7 @@ function createEdgeHarness({
     return { handler, calls };
 }
 
-function makeRequest(body = { url: 'https://youtu.be/okDII8G-uvo?si=NsG8aDt7sbEzqciP' }, headers = {}) {
+function makeRequest(body = { url: 'https://youtu.be/okDII8G-uvo?si=mWJlg_24r_h0GcrU' }, headers = {}) {
     return new Request('https://example.supabase.co/functions/v1/podcast-youtube-analyze', {
         method: 'POST',
         headers: {
@@ -202,7 +203,7 @@ test('Edge Function parses EP724 metadata, converts to Taipei time, and calls Ge
     assert.equal(data.meta.videoId, 'okDII8G-uvo');
     assert.equal(data.meta.canonicalUrl, 'https://www.youtube.com/watch?v=okDII8G-uvo');
     assert.equal(data.meta.model, 'gemini-4-hydrogen');
-    assert.equal(data.meta.thinkingLevel, 'HIGH');
+    assert.equal(data.meta.thinkingLevel, 'MEDIUM');
     assert.equal(data.meta.durationSeconds, 3203);
 
     const geminiCall = harness.calls.find(call => call.url.includes(':generateContent'));
@@ -215,11 +216,11 @@ test('Edge Function parses EP724 metadata, converts to Taipei time, and calls Ge
     assert.equal(payload.contents[0].parts[0].fileData.fileUri, 'https://www.youtube.com/watch?v=okDII8G-uvo');
     assert.equal(payload.contents[0].parts[0].videoMetadata.fps, 0.05);
     assert.equal(payload.generationConfig.mediaResolution, 'MEDIA_RESOLUTION_LOW');
-    assert.deepEqual(payload.generationConfig.thinkingConfig, { thinkingLevel: 'HIGH' });
+    assert.deepEqual(payload.generationConfig.thinkingConfig, { thinkingLevel: 'MEDIUM' });
     assert.equal(payload.generationConfig.responseMimeType, 'application/json');
 });
 
-test('Edge Function retries unsupported video options with the same Hydrogen High settings', async () => {
+test('Edge Function retries unsupported video options with the same Hydrogen Medium settings', async () => {
     const harness = createEdgeHarness({
         geminiHandler: (_url, options) => {
             const payload = JSON.parse(options.body);
@@ -245,14 +246,13 @@ test('Edge Function retries unsupported video options with the same Hydrogen Hig
     const retry = JSON.parse(calls[1].options.body);
     assert.equal(retry.contents[0].parts[0].videoMetadata, undefined);
     assert.equal(retry.generationConfig.mediaResolution, undefined);
-    assert.deepEqual(retry.generationConfig.thinkingConfig, { thinkingLevel: 'HIGH' });
+    assert.deepEqual(retry.generationConfig.thinkingConfig, { thinkingLevel: 'MEDIUM' });
 });
 
 test('Edge Function returns Hydrogen errors without switching models or lowering effort', async () => {
     for (const [upstreamStatus, message, status, error] of [
         [400, 'Unsupported thinking level', 422, 'gemini_request_failed'],
-        [429, 'Quota exceeded', 429, 'gemini_rate_limited'],
-        [503, 'Unavailable', 502, 'gemini_request_failed']
+        [429, 'Quota exceeded', 429, 'gemini_rate_limited']
     ]) {
         const harness = createEdgeHarness({
             geminiHandler: () => Response.json({ error: { message } }, { status: upstreamStatus })
@@ -263,6 +263,78 @@ test('Edge Function returns Hydrogen errors without switching models or lowering
         assert.equal(data.error, error);
         assert.equal(data.diagnostics.attempts.length, 1);
         assert.equal(data.diagnostics.attempts[0].model, 'gemini-4-hydrogen');
+    }
+});
+
+test('EP724 recovers from temporary 503s with delayed retries using Hydrogen Medium', async () => {
+    const pendingTimers = new Map();
+    const timers = {
+        setTimeout(callback, delay) {
+            const handle = Symbol();
+            pendingTimers.set(handle, { callback, delay });
+            return handle;
+        },
+        clearTimeout(handle) {
+            pendingTimers.delete(handle);
+        }
+    };
+    let attempts = 0;
+    const { handler, calls } = createEdgeHarness({
+        timers,
+        geminiHandler: () => {
+            attempts += 1;
+            if (attempts <= 2) {
+                return Response.json({ error: { message: 'Unavailable' } }, {
+                    status: 503,
+                    headers: attempts === 1 ? { 'Retry-After': '2' } : {}
+                });
+            }
+            return Response.json({
+                candidates: [{ content: { parts: [{ text: JSON.stringify(SAMPLE_GEMINI_RESULT) }] } }]
+            });
+        }
+    });
+    const responsePromise = handler(makeRequest());
+    for (const minimumDelay of [2000, 3000]) {
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(pendingTimers.size, 1, 'a 503 should schedule one backoff timer');
+        const [[handle, { callback, delay }]] = pendingTimers;
+        assert.ok(delay >= minimumDelay);
+        pendingTimers.delete(handle);
+        callback();
+    }
+
+    const response = await responsePromise;
+    assert.equal(response.status, 200);
+    const data = await response.json();
+    assert.equal(data.episode, 'EP724');
+    assert.deepEqual(data.meta.attempts.map(attempt => attempt.status), [503, 503, 200]);
+    const requests = calls.filter(call => call.url.includes(':generateContent'));
+    assert.equal(requests.length, 3);
+    for (const request of requests) {
+        assert.match(request.url, /gemini-4-hydrogen:generateContent$/);
+        assert.equal(JSON.parse(request.options.body).generationConfig.thinkingConfig.thinkingLevel, 'MEDIUM');
+        assert.equal(request.options.body, requests[0].options.body);
+    }
+    assert.equal(pendingTimers.size, 0);
+});
+
+test('Edge Function reports persistent overload after its retry limit or an excessive Retry-After', async () => {
+    for (const [headers, expectedAttempts] of [[{}, 3], [{ 'Retry-After': '180' }, 1]]) {
+        const { handler } = createEdgeHarness({
+            timers: {
+                setTimeout(callback, delay) {
+                    return setTimeout(callback, delay < 5000 ? 0 : delay);
+                },
+                clearTimeout
+            },
+            geminiHandler: () => Response.json({ error: { message: 'Unavailable' } }, { status: 503, headers })
+        });
+        const response = await handler(makeRequest());
+        assert.equal(response.status, 503);
+        const data = await response.json();
+        assert.equal(data.error, 'gemini_overloaded');
+        assert.equal(data.diagnostics.attempts.length, expectedAttempts);
     }
 });
 
@@ -302,7 +374,7 @@ test('frontend podcast YouTube URL normalizer, Taiwan ticker parser, and form wi
     vm.runInNewContext(helpers, helperContext);
 
     assert.equal(
-        helperContext.podcastPreviewNormalizeYouTubeUrl('https://youtu.be/okDII8G-uvo?si=NsG8aDt7sbEzqciP'),
+        helperContext.podcastPreviewNormalizeYouTubeUrl('https://youtu.be/okDII8G-uvo?si=mWJlg_24r_h0GcrU'),
         'https://www.youtube.com/watch?v=okDII8G-uvo'
     );
     assert.equal(

@@ -10149,7 +10149,7 @@ function podcastPreviewMakeSourcePanel(options = {}) {
             updateGeneratedPreview(normalizedGenerated, 'gemini');
 
             const elapsedSec = Math.max(1, Math.round((Number(result?.meta?.elapsedMs) || (Date.now() - startedAt)) / 1000));
-            const thinkingText = result?.meta?.thinkingLevel === 'HIGH' ? ' · High' : '';
+            const thinkingText = result?.meta?.thinkingLevel === 'MEDIUM' ? ' · Medium' : '';
             const modelText = result?.meta?.model ? ` · ${result.meta.model}${thinkingText}` : '';
             const epText = result?.episode || result?.meta?.title || '本集';
             const warnings = [];
@@ -28189,11 +28189,15 @@ function assetOcrBlocksSiteReload() {
 }
 
 function startSiteVersionChecker() {
+    // 版本查詢送出後仍可能開啟匯入面板，真正重載前要再判斷一次。
+    const canReload = () => !document.hidden
+        && !assetOcrBlocksSiteReload()
+        && !isPodcastImportPanelBusyOrOpen();
     const check = async () => {
         if (!document.hidden && (authRetryPending || authAccessToken)) void recheckActiveSiteSession();
-        if (!document.hidden && !assetOcrBlocksSiteReload()) {
+        if (canReload()) {
             try {
-                await reloadIfStale();
+                await reloadIfStale(canReload);
             } catch {
                 // 網站版本檢查是附加保護；斷網時不能影響使用者正在看的內容。
             }

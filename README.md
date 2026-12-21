@@ -230,7 +230,7 @@ Frank 的最高權限登入可從「資產 → 帳戶」查看台股操作、台
 - 網站啟動失敗時可在警告區按「匯出 log（啟動診斷）」。紀錄包含發布版本、`manifest.json` 各次請求的時間、結果與可取得的 HTTP 資訊。同一瀏覽器保留最近五筆，恢復後可從頁首下載。若瀏覽器只回報通用連線失敗，可用故障電腦的 Network 錯誤碼及時間對照 IT 日誌。
 - 「私人筆記」採用雙欄工作台：左側清單、標題／內容搜尋，右側新增與編輯；只有標題和內容欄位，不設類型或狀態控制，並支援新增、編輯、刪除及最多 6 張圖片，點擊附件縮圖可在頁內查看完整圖片。
 - 私人筆記存於獨立的 Supabase `private_notes` 表。`db/065_private_notes.sql` 建立資料表與 RLS，`db/066_private_notes_access_hardening.sql` 撤除匿名、操作角色及服務角色的表級權限；資料列 policy 同時核對登入者 ID 與 Frank 的固定 Auth email。附件另存於非公開 `private-note-images` bucket，Storage policy 限定同一 Frank Auth 身分；`db/067_private_note_images.sql` 建立附件欄位與 bucket 權限。登入密碼只存在 Supabase Auth，不寫入程式或文件。
-- 進入「筆記 → 股癌」，預設開啟「研究總覽」（`?view=notes&notesTab=gooaye`），可查看跨集宏觀總覽、研究概念／市場情境／待驗證三欄與集數演進。來源透過 Supabase 儲存，多筆匯入及單筆編輯可在集數演進區域操作；最高權限可貼上公開 YouTube 連結，由 Gemini 4 Hydrogen（High）自動填寫。切換至同一區內的「股癌 Prompt」可編輯自動填寫使用的分析指令（`?view=notes&notesTab=gooaye&podcastSection=prompt`）。
+- 進入「筆記 → 股癌」，預設開啟「研究總覽」（`?view=notes&notesTab=gooaye`），可查看跨集宏觀總覽、研究概念／市場情境／待驗證三欄與集數演進。來源透過 Supabase 儲存，多筆匯入及單筆編輯可在集數演進區域操作；最高權限可貼上公開 YouTube 連結，由 Gemini 4 Hydrogen（Medium）自動填寫。切換至同一區內的「股癌 Prompt」可編輯自動填寫使用的分析指令（`?view=notes&notesTab=gooaye&podcastSection=prompt`）。
 - 股癌頁籤的手機版小控件會固定在市場導覽的最上層，切換市場時不會被後續內容誤接收點擊；管理員裝置清單以「裝置名稱＋IP＋模式」呈現，支援最高權限、監控者、持倉者與訪客，依裝置名稱、IP、模式各組只顯示最後活動紀錄；其他市場的彈出式 K 線標題也一律連到既有 MoneyDJ 財經百科查詢。
 
 `db/023_notes_images.sql` 已套用正式 Supabase；`note-images` bucket、`notes.attachments` 與三條 Storage policy 均已查證存在，匿名上傳／刪除測試皆回 HTTP 200。它沿用目前筆記的公開 anon 模型，請勿上傳含帳號、密碼或敏感金融資訊的原始截圖。
