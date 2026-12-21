@@ -55,7 +55,7 @@ public sealed class IntradayRefreshPlanner(bool enabled)
 
     /// <summary>
     /// 這個時間之前，前一交易日的成交值前段也算熱門。剛開盤時今天的成交值還是 0 或只有一部分股票問過，
-    /// 光看今天會漏掉大型股；每一檔最久 15 分鐘會問到一次，09:30 時今天的名次已經齊全。
+    /// 光看今天會漏掉大型股；每一檔最久 20 分鐘會問到一次，09:30 時今天的名次已經齊全。
     /// </summary>
     public static readonly TimeOnly PreviousDayHotUntil = new(9, 30);
 

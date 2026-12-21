@@ -1453,7 +1453,7 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
                     var hotStockMissing = snapshot.MissingTickers.Count(item => hotStockTickers.Contains(item.Ticker));
 
                     // 先嘗試沿用同日剛收到的報價，再檢查能否產生全市場排行與量能。
-                    // 分層時這一輪沒問的個股沿用最後一次的報價（15 分鐘內）。
+                    // 分層時這一輪沒問的個股沿用最後一次的報價（20 分鐘內）。
                     snapshot = snapshot with
                     {
                         Quotes = carryForward.Complete(
