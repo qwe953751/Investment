@@ -267,7 +267,7 @@ test('Edge Function rejects private/unavailable YouTube videos and unsafe Apple 
     assert.equal(privateAudioHarness.calls.some(call => call.url.includes(':generateContent')), false);
 });
 
-test('Edge Function parses YouTube EP724 metadata, uses sampled fps=0.05 without broken transcript mode, and calls Hydrogen Medium first', async () => {
+test('Edge Function parses YouTube EP724 metadata, uses sampled fps=0.05 without broken transcript mode, and calls Helium Medium first', async () => {
     const harness = createEdgeHarness();
     const response = await harness.handler(makeRequest());
     assert.equal(response.status, 200);
@@ -281,14 +281,14 @@ test('Edge Function parses YouTube EP724 metadata, uses sampled fps=0.05 without
     assert.equal(data.meta.sourceType, 'youtube');
     assert.equal(data.meta.videoId, 'okDII8G-uvo');
     assert.equal(data.meta.canonicalUrl, 'https://www.youtube.com/watch?v=okDII8G-uvo');
-    assert.equal(data.meta.model, 'gemini-4-hydrogen');
+    assert.equal(data.meta.model, 'gemini-4-helium');
     assert.equal(data.meta.thinkingLevel, 'MEDIUM');
     assert.equal(data.meta.mediaMode, 'sampled');
     assert.equal(data.meta.durationSeconds, 3203);
 
     const geminiCall = harness.calls.find(call => call.url.includes(':generateContent'));
     assert.ok(geminiCall);
-    assert.match(geminiCall.url, /\/models\/gemini-4-hydrogen:generateContent$/);
+    assert.match(geminiCall.url, /\/models\/gemini-4-helium:generateContent$/);
     assert.equal(geminiCall.url.includes('key='), false, 'API key must not be placed in query string');
     assert.equal(geminiCall.options.headers['x-goog-api-key'], 'fake-gemini-key');
     const payload = JSON.parse(geminiCall.options.body);
@@ -342,7 +342,7 @@ test('Edge Function parses Apple Podcast EP724, streams MP3 to Gemini File API, 
         call.url === 'https://generativelanguage.googleapis.com/v1beta/files/mock-ep724' && call.options.method === 'DELETE'));
 });
 
-test('Edge Function falls back from overloaded Hydrogen Medium to Helium Medium / Low within 2-minute budget', async () => {
+test('Edge Function falls back from overloaded Helium Medium to Helium Low / Alias within 2-minute budget', async () => {
     const fastTimers = {
         setTimeout(callback, delay) {
             return setTimeout(callback, delay < 5000 ? 0 : delay);
@@ -350,11 +350,13 @@ test('Edge Function falls back from overloaded Hydrogen Medium to Helium Medium 
         clearTimeout
     };
 
-    // Case 1: Hydrogen 503 -> Helium Medium succeeds
+    // Case 1: Helium Medium 503 -> Helium Low succeeds
+    let call1 = 0;
     const case1 = createEdgeHarness({
         timers: fastTimers,
-        geminiHandler: url => {
-            if (url.includes('/models/gemini-4-hydrogen:')) {
+        geminiHandler: () => {
+            call1 += 1;
+            if (call1 === 1) {
                 return Response.json({ error: { message: 'High demand' } }, { status: 503 });
             }
             return Response.json({
@@ -366,16 +368,16 @@ test('Edge Function falls back from overloaded Hydrogen Medium to Helium Medium 
     assert.equal(resp1.status, 200);
     const data1 = await resp1.json();
     assert.equal(data1.meta.model, 'gemini-4-helium');
-    assert.equal(data1.meta.thinkingLevel, 'MEDIUM');
+    assert.equal(data1.meta.thinkingLevel, 'LOW');
     assert.deepEqual(
         data1.meta.attempts.map(a => [a.model, a.thinkingLevel, a.status]),
         [
-            ['gemini-4-hydrogen', 'MEDIUM', 503],
-            ['gemini-4-helium', 'MEDIUM', 200]
+            ['gemini-4-helium', 'MEDIUM', 503],
+            ['gemini-4-helium', 'LOW', 200]
         ]
     );
 
-    // Case 2: Hydrogen 503 -> Helium Medium 503 -> Helium Low succeeds
+    // Case 2: Helium Medium 503 -> Helium Low 503 -> gemini-helium Low succeeds
     let callCount = 0;
     const case2 = createEdgeHarness({
         timers: fastTimers,
@@ -394,14 +396,14 @@ test('Edge Function falls back from overloaded Hydrogen Medium to Helium Medium 
     const resp2 = await case2.handler(makeRequest());
     assert.equal(resp2.status, 200);
     const data2 = await resp2.json();
-    assert.equal(data2.meta.model, 'gemini-4-helium');
+    assert.equal(data2.meta.model, 'gemini-helium');
     assert.equal(data2.meta.thinkingLevel, 'LOW');
     assert.deepEqual(
         data2.meta.attempts.map(a => [a.model, a.thinkingLevel, a.status]),
         [
-            ['gemini-4-hydrogen', 'MEDIUM', 503],
             ['gemini-4-helium', 'MEDIUM', 503],
-            ['gemini-4-helium', 'LOW', 200]
+            ['gemini-4-helium', 'LOW', 503],
+            ['gemini-helium', 'LOW', 200]
         ]
     );
 });
@@ -478,7 +480,7 @@ test('Edge Function reports 503 when every ladder step is overloaded and restore
     assert.ok(flatData.analysis.includes('\n\n### 2. 【主要論點與邏輯推演】'));
     assert.ok(flatData.analysis.includes('\n\n- **Q1（聽眾甲）：問題**'));
 
-    // Verify slow first step skips Helium Medium when remaining budget < 68s and jumps straight to Helium Low
+    // Verify slow upload / elapsed time skips Helium Medium when remaining budget < 68s and jumps straight to Helium Low
     let fakeNow = 1_700_000_000_000;
     const FakeDate = class extends Date {
         static now() { return fakeNow; }
@@ -487,13 +489,16 @@ test('Edge Function reports 503 when every ladder step is overloaded and restore
     const budgetHarness = createEdgeHarness({
         dateImpl: FakeDate,
         timers: fastTimers,
-        geminiHandler: url => {
+        geminiHandler: (_url, options) => {
             stepCalls += 1;
+            const payload = JSON.parse(options.body);
             if (stepCalls === 1) {
-                // Simulate Hydrogen taking 50s before failing 503 (remaining = 65s < 68s minRemainingMs for Helium Medium)
+                // First attempt is Helium Medium; simulate 50s elapsed -> remaining 65s
                 fakeNow += 50_000;
+                assert.equal(payload.generationConfig.thinkingConfig.thinkingLevel, 'MEDIUM');
                 return Response.json({ error: { message: 'High demand' } }, { status: 503 });
             }
+            assert.equal(payload.generationConfig.thinkingConfig.thinkingLevel, 'LOW');
             return Response.json({
                 candidates: [{ content: { parts: [{ text: JSON.stringify(SAMPLE_GEMINI_RESULT) }] } }]
             });
@@ -507,7 +512,7 @@ test('Edge Function reports 503 when every ladder step is overloaded and restore
     assert.deepEqual(
         budgetData.meta.attempts.map(a => [a.model, a.thinkingLevel, a.status]),
         [
-            ['gemini-4-hydrogen', 'MEDIUM', 503],
+            ['gemini-4-helium', 'MEDIUM', 503],
             ['gemini-4-helium', 'LOW', 200]
         ]
     );
