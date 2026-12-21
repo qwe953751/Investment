@@ -214,8 +214,9 @@ test('Edge Function parses EP724 metadata, converts to Taipei time, and calls Ge
     assert.equal(geminiCall.options.headers['x-goog-api-key'], 'fake-gemini-key');
     const payload = JSON.parse(geminiCall.options.body);
     assert.equal(payload.contents[0].parts[0].fileData.fileUri, 'https://www.youtube.com/watch?v=okDII8G-uvo');
-    assert.equal(payload.contents[0].parts[0].videoMetadata.fps, 0.05);
-    assert.equal(payload.generationConfig.mediaResolution, 'MEDIA_RESOLUTION_LOW');
+    assert.equal(payload.contents[0].parts[0].mediaProcessing, 'STATIC');
+    assert.deepEqual(payload.contents[0].parts[0].videoMetadata, { contentLayers: ['TRANSCRIPT'] });
+    assert.equal(payload.generationConfig.mediaResolution, undefined);
     assert.deepEqual(payload.generationConfig.thinkingConfig, { thinkingLevel: 'MEDIUM' });
     assert.equal(payload.generationConfig.responseMimeType, 'application/json');
 });
@@ -239,11 +240,16 @@ test('Edge Function retries unsupported video options with the same Hydrogen Med
     const response = await harness.handler(makeRequest());
     assert.equal(response.status, 200);
     const data = await response.json();
-    assert.deepEqual(data.meta.attempts.map(attempt => attempt.status), [400, 200]);
+    assert.deepEqual(data.meta.attempts.map(attempt => [attempt.status, attempt.mediaMode]),
+        [[400, 'transcript'], [400, 'sampled'], [200, 'default']]);
     const calls = harness.calls.filter(call => call.url.includes(':generateContent'));
-    assert.equal(calls.length, 2);
-    assert.equal(calls[0].url, calls[1].url);
-    const retry = JSON.parse(calls[1].options.body);
+    assert.equal(calls.length, 3);
+    assert.equal(new Set(calls.map(call => call.url)).size, 1);
+    const sampled = JSON.parse(calls[1].options.body);
+    assert.equal(sampled.contents[0].parts[0].videoMetadata.fps, 0.05);
+    assert.equal(sampled.generationConfig.mediaResolution, 'MEDIA_RESOLUTION_LOW');
+    assert.deepEqual(sampled.generationConfig.thinkingConfig, { thinkingLevel: 'MEDIUM' });
+    const retry = JSON.parse(calls[2].options.body);
     assert.equal(retry.contents[0].parts[0].videoMetadata, undefined);
     assert.equal(retry.generationConfig.mediaResolution, undefined);
     assert.deepEqual(retry.generationConfig.thinkingConfig, { thinkingLevel: 'MEDIUM' });
@@ -308,7 +314,8 @@ test('EP724 recovers from temporary 503s with delayed retries using Hydrogen Med
     assert.equal(response.status, 200);
     const data = await response.json();
     assert.equal(data.episode, 'EP724');
-    assert.deepEqual(data.meta.attempts.map(attempt => attempt.status), [503, 503, 200]);
+    assert.deepEqual(data.meta.attempts.map(attempt => [attempt.status, attempt.mediaMode]),
+        [[503, 'transcript'], [503, 'transcript'], [200, 'transcript']]);
     const requests = calls.filter(call => call.url.includes(':generateContent'));
     assert.equal(requests.length, 3);
     for (const request of requests) {

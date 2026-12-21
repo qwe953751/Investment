@@ -362,16 +362,20 @@ const GEMINI_RESPONSE_SCHEMA = {
     }
 };
 
-function buildGeminiPayload(canonicalUrl, prompt, useOptimizedOptions) {
-    const filePart = useOptimizedOptions
-        ? { fileData: { fileUri: canonicalUrl }, videoMetadata: { fps: 0.05 } }
-        : { fileData: { fileUri: canonicalUrl } };
+function buildGeminiPayload(canonicalUrl, prompt, mediaMode) {
+    const filePart = { fileData: { fileUri: canonicalUrl } };
+    if (mediaMode === 'transcript') {
+        filePart.mediaProcessing = 'STATIC';
+        filePart.videoMetadata = { contentLayers: ['TRANSCRIPT'] };
+    } else if (mediaMode === 'sampled') {
+        filePart.videoMetadata = { fps: 0.05 };
+    }
     const generationConfig = {
         responseMimeType: 'application/json',
         responseSchema: GEMINI_RESPONSE_SCHEMA,
         thinkingConfig: { thinkingLevel: GEMINI_PODCAST_THINKING_LEVEL }
     };
-    if (useOptimizedOptions) {
+    if (mediaMode === 'sampled') {
         generationConfig.mediaResolution = 'MEDIA_RESOLUTION_LOW';
     }
     return {
@@ -467,7 +471,7 @@ async function invokeGemini(canonicalUrl, metadata, startedAt, analysisPrompt = 
     const timeout = () => failure(504, 'gemini_timeout',
         '分析耗時超過伺服器上限（約 130 秒），請稍後重試或改以手動匯入。');
 
-    let optimized = true;
+    let mediaMode = 'transcript';
     let overloadRetries = 0;
     while (true) {
         const remainingMs = TOTAL_GEMINI_BUDGET_MS - (Date.now() - startedAt);
@@ -475,7 +479,8 @@ async function invokeGemini(canonicalUrl, metadata, startedAt, analysisPrompt = 
 
         const attemptStartedAt = Date.now();
         const recordAttempt = status => attempts.push({
-            model, optimized, status, elapsedMs: Date.now() - attemptStartedAt
+            model, mediaMode, optimized: mediaMode !== 'default', status,
+            elapsedMs: Date.now() - attemptStartedAt
         });
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), remainingMs);
@@ -488,7 +493,7 @@ async function invokeGemini(canonicalUrl, metadata, startedAt, analysisPrompt = 
                     'Content-Type': 'application/json',
                     'x-goog-api-key': GEMINI_API_KEY
                 },
-                body: JSON.stringify(buildGeminiPayload(canonicalUrl, prompt, optimized)),
+                body: JSON.stringify(buildGeminiPayload(canonicalUrl, prompt, mediaMode)),
                 signal: controller.signal
             });
             body = await resp.json().catch(error => {
@@ -519,8 +524,14 @@ async function invokeGemini(canonicalUrl, metadata, startedAt, analysisPrompt = 
 
         const detail = String(body?.error?.message ?? '').trim().slice(0, 200);
         recordAttempt(resp.status);
-        if (resp.status === 400 && optimized && /(videoMetadata|mediaResolution|video.metadata|media.resolution|fps)/i.test(detail)) {
-            optimized = false;
+        if (resp.status === 400 && mediaMode === 'transcript'
+            && /(transcript|caption|content.?layers|media.?processing|video.?metadata)/i.test(detail)) {
+            mediaMode = 'sampled';
+            continue;
+        }
+        if (resp.status === 400 && mediaMode === 'sampled'
+            && /(video.?metadata|media.?resolution|\bfps\b)/i.test(detail)) {
+            mediaMode = 'default';
             continue;
         }
         if (resp.status === 503) {
