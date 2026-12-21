@@ -335,15 +335,69 @@ test('60s notes background refresh and passive renderNotes must not wipe an open
     );
     assert.match(
         siteSource,
-        /podcastPreviewTabKey\(\) === 'gooaye'\s*&& podcastSourcesIsStale\(\)\s*&& !isPodcastImportPanelBusyOrOpen\(\)/
+        /podcastPreviewTabKey\(\) === 'gooaye'\s*&& !isPodcastPromptSection\(\)\s*&& podcastSourcesIsStale\(\)\s*&& !isPodcastImportPanelBusyOrOpen\(\)/
     );
     // Passive renderNotes must keep an already-mounted open import panel intact
     assert.match(
         siteSource,
-        /const keepOpenImportPanel = !podcastPreview\.hidden\s*&& isPodcastImportPanelBusyOrOpen\(\)\s*&& podcastPreview\.querySelector\('\.podcast-preview-import-panel:not\(\[hidden\]\)'\) !== null;/
+        /const keepOpenImportPanel = isPodcastImportPanelBusyOrOpen\(\)\s*&& podcastPreview\.querySelector\('\.podcast-preview-import-panel:not\(\[hidden\]\)'\) !== null;/
     );
-    // 60s refreshNotes must also skip gooaye-prompt tab
-    assert.match(siteSource, /podcastPreviewTabKey\(\) !== 'gooaye-prompt'/);
+});
+
+test('Gooaye keeps the parent selected and opens Prompt through its child navigation or the old URL', () => {
+    const functions = [
+        'podcastPreviewTabKey', 'isPodcastPromptSection', 'podcastPreviewMakeSubtabs',
+        'podcastPreviewMakeSectionTabs'
+    ].map(name => {
+        const match = siteSource.match(new RegExp(`^function ${name}\\([^\\n]*\\) \\{[\\s\\S]*?^\\}`, 'm'));
+        assert.ok(match, name);
+        return match[0];
+    });
+    const element = (tag, className, textContent) => ({
+        tag, className, textContent, children: [], attributes: {},
+        append(child) { this.children.push(child); },
+        setAttribute(key, value) { this.attributes[key] = value; }
+    });
+    const location = { search: '?notesTab=gooaye' };
+    const changes = [];
+    const { getTab, isPrompt, makeTabs, makeSections } = vm.runInNewContext(`
+        ${functions.join('\n')}
+        ({
+            getTab: podcastPreviewTabKey, isPrompt: isPodcastPromptSection,
+            makeTabs: () => podcastPreviewMakeSubtabs(podcastPreviewTabKey()),
+            makeSections: podcastPreviewMakeSectionTabs
+        });
+    `, {
+        URLSearchParams, window: { location }, canAccessPrivateNotes: () => true,
+        PODCAST_NOTES_LOCAL_PREVIEW: false, podcastPreviewElement: element,
+        podcastPreviewButton: (label, css, click) => ({ ...element('button', css, label), click }),
+        podcastPreviewSetUrl: update => changes.push(update),
+        podcastPromptStatusText: '', podcastPromptStatusTone: '',
+        refreshPodcastPrompt: () => Promise.resolve(), state: { view: 'assets' },
+        renderNotes() {}, renderSnapshotNote() {}, el: () => null
+    });
+    const parent = makeTabs().children;
+    assert.deepEqual(parent.map(button => button.children[0].textContent),
+        ['網站維護', '異常紀錄', '股癌', '私人筆記']);
+    const sections = makeSections().children;
+    assert.equal(sections[0].attributes['aria-pressed'], 'true');
+    assert.equal(sections[1].textContent, '股癌 Prompt');
+    sections[1].click();
+    assert.equal(changes[0].notesTab, 'gooaye');
+    assert.equal(changes[0].podcastSection, 'prompt');
+    for (const search of ['?notesTab=gooaye&podcastSection=prompt', '?notesTab=gooaye-prompt']) {
+        location.search = search;
+        assert.equal(getTab(), 'gooaye');
+        assert.equal(isPrompt(), true);
+        assert.equal(makeTabs().children[2].attributes['aria-pressed'], 'true');
+        const activeSections = makeSections().children;
+        assert.equal(activeSections[1].attributes['aria-pressed'], 'true');
+        activeSections[0].click();
+        assert.equal(changes.at(-1).podcastSection, null);
+    }
+    location.search = '?notesTab=private&podcastSection=prompt';
+    assert.equal(isPrompt(), false);
+    assert.match(siteSource, /if \(podcastTab === 'gooaye'\) \{\s*podcastSubtabs\.append\(podcastPreviewMakeSectionTabs\(\)\)/);
 });
 
 test('Edge Function uses database-saved prompt, falls back to request prompt and default prompt, and rejects invalid prompts', async () => {
@@ -404,7 +458,6 @@ test('gooaye-prompt tab HTML, CSS, JS default prompt, and migration 079 contract
     assert.match(htmlSource, /id="podcast-prompt-save"/);
     assert.match(htmlSource, /id="podcast-prompt-reset"/);
 
-    assert.match(siteSource, /key:\s*'gooaye-prompt',\s*label:\s*'股癌 Prompt'/);
     assert.match(siteSource, /const PODCAST_PROMPTS_TABLE = 'podcast_prompts';/);
     assert.match(siteSource, /prompt:\s*getSavedPodcastPrompt\(\)/);
     assert.match(cssSource, /\.podcast-prompt-card\s*\{/);
@@ -424,5 +477,5 @@ test('gooaye-prompt tab HTML, CSS, JS default prompt, and migration 079 contract
     assert.match(promptMigrationSql, /enable row level security/);
     assert.match(promptMigrationSql, /grant select on public\.podcast_prompts to anon, authenticated, invest_writer/);
     assert.match(promptMigrationSql, /'079_podcast_prompts\.sql'/);
-    assert.ok(promptMigrationSql.includes(EXPECTED_DEFAULT_GOOAYE_PROMPT));
+    assert.ok(promptMigrationSql.replaceAll('\r\n', '\n').includes(EXPECTED_DEFAULT_GOOAYE_PROMPT));
 });

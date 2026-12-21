@@ -6480,7 +6480,7 @@ async function refreshNotes() {
         return;
     }
 
-    if (podcastPreviewTabKey() === 'gooaye-prompt') {
+    if (isPodcastPromptSection()) {
         await refreshPodcastPrompt();
         return;
     }
@@ -7767,6 +7767,9 @@ function renderNotes() {
     if (podcastSubtabs) {
         podcastSubtabs.hidden = false;
         podcastSubtabs.replaceChildren(podcastPreviewMakeSubtabs(podcastTab));
+        if (podcastTab === 'gooaye') {
+            podcastSubtabs.append(podcastPreviewMakeSectionTabs());
+        }
     }
 
     if (podcastTab === 'exceptions') {
@@ -7793,7 +7796,7 @@ function renderNotes() {
         exceptionLayout.hidden = true;
     }
 
-    if (podcastTab === 'gooaye-prompt') {
+    if (isPodcastPromptSection()) {
         if (legacyLayout) {
             legacyLayout.hidden = true;
         }
@@ -7822,8 +7825,7 @@ function renderNotes() {
             privateLayout.hidden = true;
         }
         if (podcastPreview) {
-            const keepOpenImportPanel = !podcastPreview.hidden
-                && isPodcastImportPanelBusyOrOpen()
+            const keepOpenImportPanel = isPodcastImportPanelBusyOrOpen()
                 && podcastPreview.querySelector('.podcast-preview-import-panel:not([hidden])') !== null;
             podcastPreview.hidden = false;
             if (!keepOpenImportPanel) {
@@ -9097,11 +9099,8 @@ function podcastPreviewTabKey() {
     if (tab === 'private') {
         return canAccessPrivateNotes() ? 'private' : 'my';
     }
-    if (tab === 'gooaye') {
+    if (tab === 'gooaye' || tab === 'gooaye-prompt') {
         return 'gooaye';
-    }
-    if (tab === 'gooaye-prompt') {
-        return 'gooaye-prompt';
     }
 
     if (tab === 'my') {
@@ -9112,8 +9111,14 @@ function podcastPreviewTabKey() {
 }
 
 function isPodcastNotesStaticView() {
-    return PODCAST_NOTES_LOCAL_PREVIEW
-        || new URLSearchParams(window.location.search).get('notesTab') === 'gooaye';
+    return PODCAST_NOTES_LOCAL_PREVIEW || podcastPreviewTabKey() === 'gooaye';
+}
+
+function isPodcastPromptSection() {
+    const search = new URLSearchParams(window.location.search);
+    const tab = search.get('notesTab');
+    return tab === 'gooaye-prompt'
+        || (tab === 'gooaye' && search.get('podcastSection') === 'prompt');
 }
 
 function podcastPreviewSectionKey() {
@@ -9208,8 +9213,7 @@ function podcastPreviewMakeSubtabs(active) {
     const items = [
         { key: 'my', label: '網站維護' },
         { key: 'exceptions', label: '異常紀錄' },
-        { key: 'gooaye', label: '股癌' },
-        { key: 'gooaye-prompt', label: '股癌 Prompt' }
+        { key: 'gooaye', label: '股癌' }
     ];
     if (canAccessPrivateNotes()) {
         items.push({ key: 'private', label: '私人筆記' });
@@ -9217,7 +9221,11 @@ function podcastPreviewMakeSubtabs(active) {
 
     for (const item of items) {
         const button = podcastPreviewButton('', 'toggle-button' + (item.key === active ? ' selected' : ''), () => {
-            podcastPreviewSetUrl({ notesTab: item.key, episode: null });
+            const changes = { notesTab: item.key, episode: null };
+            if (isPodcastPromptSection()) {
+                changes.podcastSection = null;
+            }
+            podcastPreviewSetUrl(changes);
             podcastPreviewQuery = '';
             podcastPreviewFilter = 'all';
             podcastPreviewNotice = '';
@@ -9240,16 +9248,6 @@ function podcastPreviewMakeSubtabs(active) {
                 }
             }
 
-            if (item.key === 'gooaye-prompt') {
-                podcastPromptStatusText = '';
-                podcastPromptStatusTone = '';
-                void refreshPodcastPrompt().then(() => {
-                    if (podcastPreviewTabKey() === 'gooaye-prompt') {
-                        renderNotes();
-                    }
-                });
-            }
-
             if (item.key === 'private') {
                 privateNotesLoadError = null;
                 privateNotesLoaded = false;
@@ -9270,6 +9268,44 @@ function podcastPreviewMakeSubtabs(active) {
         nav.append(button);
     }
 
+    return nav;
+}
+
+function podcastPreviewMakeSectionTabs() {
+    const nav = podcastPreviewElement('nav', 'view-switch podcast-preview-section-tabs');
+    nav.setAttribute('aria-label', '股癌子頁籤');
+    const active = isPodcastPromptSection() ? 'prompt' : 'analysis';
+    const items = [
+        { key: 'analysis', label: '研究總覽' },
+        { key: 'prompt', label: '股癌 Prompt' }
+    ];
+    for (const item of items) {
+        const selected = item.key === active;
+        const button = podcastPreviewButton(item.label, 'toggle-button' + (selected ? ' selected' : ''), () => {
+            if (selected) {
+                return;
+            }
+            podcastPreviewSetUrl({
+                notesTab: 'gooaye',
+                podcastSection: item.key === 'prompt' ? 'prompt' : null,
+                episode: null
+            });
+            if (item.key === 'prompt') {
+                podcastPromptStatusText = '';
+                podcastPromptStatusTone = '';
+                void refreshPodcastPrompt().then(() => {
+                    if (state.view === 'notes' && isPodcastPromptSection()) {
+                        renderPodcastPrompt();
+                    }
+                });
+            }
+            renderNotes();
+            renderSnapshotNote();
+            el('podcast-notes-subtabs')?.querySelector('.podcast-preview-section-tabs .selected')?.focus();
+        });
+        button.setAttribute('aria-pressed', String(selected));
+        nav.append(button);
+    }
     return nav;
 }
 
@@ -34429,7 +34465,7 @@ function renderSnapshotNote() {
             return;
         }
 
-        if (podcastPreviewTabKey() === 'gooaye-prompt') {
+        if (isPodcastPromptSection()) {
             el('snapshot-note').textContent = '股癌 Prompt 存在資料庫，跨裝置共用；「股癌」頁籤的 YouTube AI 自動填寫每次執行時會讀取已儲存的內容。';
             return;
         }
@@ -34677,12 +34713,10 @@ function startIntradayTimer() {
             // 會整塊重畫並清空正在輸入或等待回填的表單。
             if (state.view === 'notes'
                 && !document.hidden
-                && podcastPreviewTabKey() !== 'gooaye-prompt'
                 && podcastPreviewTabKey() !== 'gooaye'
                 && notesIsStale()) {
                 void refreshNotes().then(() => {
                     if (state.view === 'notes'
-                        && podcastPreviewTabKey() !== 'gooaye-prompt'
                         && podcastPreviewTabKey() !== 'gooaye'
                         && !isPodcastImportPanelBusyOrOpen()) {
                         renderNotes();
@@ -34695,11 +34729,13 @@ function startIntradayTimer() {
             if (state.view === 'notes'
                 && !document.hidden
                 && podcastPreviewTabKey() === 'gooaye'
+                && !isPodcastPromptSection()
                 && podcastSourcesIsStale()
                 && !isPodcastImportPanelBusyOrOpen()) {
                 void refreshPodcastSources().then(() => {
                     if (state.view === 'notes'
                         && podcastPreviewTabKey() === 'gooaye'
+                        && !isPodcastPromptSection()
                         && !isPodcastImportPanelBusyOrOpen()) {
                         renderNotes();
                     }

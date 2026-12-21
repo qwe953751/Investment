@@ -8107,6 +8107,14 @@ body.revenue-kline-preview-active .kline-popover {
     background: var(--surface);
 }
 
+.podcast-preview-section-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    width: fit-content;
+    max-width: calc(100% - 12px);
+    margin-inline-start: 12px;
+}
+
 .podcast-preview-list-section {
     width: 100%;
     max-width: none;
