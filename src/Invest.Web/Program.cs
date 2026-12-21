@@ -1329,6 +1329,8 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
                 IntradaySnapshot snapshot;
                 var etfDegraded = false;
                 var stockCoverageWarning = false;
+                // 全市場個股是否齊全。熱門個股夠就發布，但冷門股缺一塊時不寫量能曲線（見 IntradayStockCoverage.WholeMarketComplete）。
+                var wholeMarketComplete = true;
 
                 // 這一輪「查詢失敗」的代號，以及 ETF／TDR 這一路有沒有併進來。判斷停止交易時，
                 // 查詢失敗的代號只是這一輪沒讀到，不是停牌，必須排除；沒併進來的 ETF／TDR 整路都不判斷。
@@ -1467,9 +1469,16 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
                     };
                     ReportCarry(localTime, "個股", carryForward.LastReport);
                     roundFailed.UnionWith(snapshot.MissingTickers.Select(item => item.Ticker));
+
+                    // 發布只看熱門個股（2026-12-21 使用者定案）：冷門股輪不到、過期或整批失敗只通知，不擋整輪。
+                    var hotCoverage = IntradayHotCoverage.Measure(
+                        refreshPlanner.PublishGateStocks(plan, localTime, universe, holdingTickers),
+                        snapshot.Quotes,
+                        snapshot.MissingTickers);
                     var coverage = new IntradayStockCoverage(universe.Count,
                         snapshot.Quotes.Count(quote => quote.Kind == StockKind.CommonStock), carryForward.LastReport,
-                        plan.Stocks.Count, hotStockTickers.Count, hotStockMissing);
+                        plan.Stocks.Count, hotStockTickers.Count, hotStockMissing, hotCoverage);
+                    wholeMarketComplete = coverage.WholeMarketComplete;
                     if (snapshot.TradeDate == today && coverage.NeedsWarning)
                     {
                         stockCoverageWarning = true;
@@ -1486,10 +1495,15 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
                             loss += $" {coverage.Carry.Expired} 檔超過 {IntradayCarryForward.MaxAge.TotalMinutes:0} 分鐘沒有更新。";
                         }
 
+                        if (!coverage.WholeMarketComplete)
+                        {
+                            loss += $" 全市場只有 {coverage.Available}/{coverage.Requested} 檔有報價，本輪不寫入量能曲線。";
+                        }
+
                         var warning = $"{localTime:MM/dd HH:mm} {loss} 補回 {coverage.Carry.CarriedMissing} 檔，"
-                            + $"共取得 {coverage.Available} 檔個股報價。"
+                            + $"共取得 {coverage.Available} 檔個股報價；熱門個股 {hotCoverage.Available}/{hotCoverage.Count} 檔有報價。"
                             + (coverage.CanPublish ? "本輪繼續驗證並發布。"
-                                : "盤中繼續收集，網站沿用有效的盤中或盤後排行。");
+                                : "熱門個股報價不足，盤中繼續收集，網站沿用有效的盤中或盤後排行。");
                         Console.WriteLine(warning);
                         await UpdateCoverageAlertAsync(warning);
                         if (!coverage.CanPublish)
@@ -1599,9 +1613,13 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
                     Console.WriteLine(plan.Full
                         ? $"{localTime:HH:mm:ss} 全市場抓取（{plan.Reason}）：本輪問 MIS {plan.Total} 檔，"
                             + $"耗時 {misWatch.Elapsed.TotalSeconds:0} 秒。"
-                        : $"{localTime:HH:mm:ss} 分層抓取：本輪問 MIS {plan.Total} 檔（熱門 {plan.HotCount}、"
-                            + $"其中持倉 {plan.HoldingCount}；冷門 {plan.ColdCount}），沿用 {plan.SkippedCount} 檔"
-                            + $"（最舊 {plan.OldestSkippedAge.TotalMinutes:0.0} 分鐘），耗時 {misWatch.Elapsed.TotalSeconds:0} 秒，"
+                        : $"{localTime:HH:mm:ss} 分層抓取{(plan.Slow ? "（熱門層優先）" : "")}：本輪問 MIS {plan.Total} 檔（熱門 {plan.HotCount}、"
+                            + $"其中持倉 {plan.HoldingCount}；冷門 {plan.ColdCount}），"
+                            + (plan.Slow
+                                ? $"沒問 {plan.SkippedCount} 檔（最舊 {plan.OldestSkippedAge.TotalMinutes:0.0} 分鐘；"
+                                    + $"超過 {IntradayCarryForward.MaxAge.TotalMinutes:0} 分鐘的這輪不放進快照），"
+                                : $"沿用 {plan.SkippedCount} 檔（最舊 {plan.OldestSkippedAge.TotalMinutes:0.0} 分鐘），")
+                            + $"耗時 {misWatch.Elapsed.TotalSeconds:0} 秒，"
                             + $"估計每秒 {refreshPlanner.SymbolsPerSecond:0.0} 檔、其他工作 {refreshPlanner.Overhead.TotalSeconds:0} 秒，"
                             + $"預期 {plan.ExpectedGap.TotalMinutes:0} 分鐘後下一輪。");
                 }
@@ -1808,7 +1826,9 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
 
                     // 尾段不寫全市場成交額曲線：那條曲線是用來校準「某個時刻通常已跑掉幾成」的，
                     // 收盤後的點會把 13:35 之後的比例灌成一堆 1.0。
-                    var result = await store.SaveAsync(snapshot, capturedAt, source, recordCurve: !tail, cts.Token);
+                    // 冷門股缺一塊的輪次照樣發布，但全市場成交額偏低，不寫進校準用的量能曲線。
+                    var result = await store.SaveAsync(
+                        snapshot, capturedAt, source, recordCurve: !tail && wholeMarketComplete, cts.Token);
 
                     if (result.Written)
                     {

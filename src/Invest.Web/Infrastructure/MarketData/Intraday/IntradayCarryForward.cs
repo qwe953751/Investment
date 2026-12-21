@@ -45,11 +45,16 @@ namespace Invest.Web.Infrastructure.MarketData.Intraday;
 /// 量能曲線上 10:27→11:14 空了 47 分鐘。改成 15 分鐘後，再加一道防線：同一檔<b>連續兩次</b>
 /// 被問都整批失敗就不再補（<see cref="MaxConsecutiveFailuresToCarry"/>），持續故障仍會現形。
 /// </para>
+///
+/// <para>
+/// <b>2026-12-21 使用者定案改成 20 分鐘</b>：當天 MIS 開盤後每秒只答約 2 檔，15 分鐘內輪不完冷門股，
+/// 分層抓取只能整輪全問（一輪 21 分鐘）。放寬到 20 分鐘，讓冷門股輪流的時間多一些、熱門股更常更新。
+/// </para>
 /// </summary>
 public sealed class IntradayCarryForward
 {
     /// <summary>補洞用的報價最多可以舊到多久（以輪次開始時間計）。也是分層抓取冷門股的年齡上限。</summary>
-    public static readonly TimeSpan MaxAge = TimeSpan.FromMinutes(15);
+    public static readonly TimeSpan MaxAge = TimeSpan.FromMinutes(20);
 
     /// <summary>同一檔連續整批失敗幾次以內才補。第二次連續失敗就不補，算缺漏。</summary>
     public const int MaxConsecutiveFailuresToCarry = 1;
@@ -264,11 +269,46 @@ public sealed class IntradayCarryForward
 }
 
 /// <summary>
+/// 熱門個股的報價齊不齊——這是盤中輪次能不能發布的門檻（2026-12-21 使用者定案：發布只以熱門股當分母）。
+/// <paramref name="Count"/> 是熱門個股檔數（成交值前段與所有使用者持倉，見
+/// <see cref="IntradayRefreshPlanner.PublishGateStocks"/>）；<paramref name="Available"/> 是其中有報價（新鮮或沿用）的檔數；
+/// <paramref name="Missing"/>／<paramref name="CarriedMissing"/> 是其中整批讀取失敗、以及失敗後補回的檔數。
+/// 冷門股輪不到、過期或整批失敗都不算進來，只發通知、不擋發布。
+/// </summary>
+internal readonly record struct IntradayHotCoverage(int Count, int Available, int Missing, int CarriedMissing)
+{
+    /// <summary>熱門個股八成有報價、整批失敗的九成補得回來，才算可以發布（比例與原本全市場門檻相同）。</summary>
+    internal bool Passes => Count > 0
+        && Available >= Math.Ceiling(Count * IntradayStockCoverage.MinimumQuoteShare)
+        && CarriedMissing >= Missing * IntradayCarryForward.MinCarryShare;
+
+    /// <param name="hot">熱門個股代號。</param>
+    /// <param name="quotes">補洞之後這一輪的全部報價（新鮮＋沿用）。</param>
+    /// <param name="batchMissing">這一輪 MIS 整批讀取失敗的代號（補洞之前）。</param>
+    internal static IntradayHotCoverage Measure(
+        IReadOnlySet<string> hot,
+        IEnumerable<IntradayQuote> quotes,
+        IEnumerable<(Market Market, string Ticker)> batchMissing)
+    {
+        var quoted = quotes.Select(quote => quote.Ticker).Where(hot.Contains).ToHashSet(StringComparer.Ordinal);
+        var missing = batchMissing.Select(item => item.Ticker).Where(hot.Contains).ToHashSet(StringComparer.Ordinal);
+
+        return new IntradayHotCoverage(
+            hot.Count,
+            quoted.Count,
+            missing.Count,
+            missing.Count(quoted.Contains));
+    }
+}
+
+/// <summary>
 /// 個股盤中輪次的通知與完整行情品質條件。
-/// <paramref name="Requested"/> 是整份個股清單的檔數（80% 覆蓋門檻的分母）；
+/// <paramref name="Requested"/> 是整份個股清單的檔數（全市場 80% 覆蓋的分母）；
 /// <paramref name="Asked"/> 是這一輪實際問 MIS 的檔數（分層抓取時只是一部分，25% 整批缺漏通知的分母），
 /// 0 代表整份清單都問了。<paramref name="HotAsked"/>／<paramref name="HotMissing"/> 是熱門層問了幾檔、
 /// 其中幾檔整批失敗（2026-12-18 起：熱門層是排行與持倉的主體，缺漏門檻比全市場嚴）。
+/// <paramref name="Hot"/> 是熱門個股的發布門檻（2026-12-21 起）；有給而且不是空的時候，能不能發布只看它，
+/// 全市場是否齊全改成只決定通知與要不要寫進量能曲線（<see cref="WholeMarketComplete"/>）。
 /// </summary>
 internal readonly record struct IntradayStockCoverage(
     int Requested,
@@ -276,7 +316,8 @@ internal readonly record struct IntradayStockCoverage(
     IntradayCarryForward.CarryReport Carry,
     int Asked = 0,
     int HotAsked = 0,
-    int HotMissing = 0)
+    int HotMissing = 0,
+    IntradayHotCoverage? Hot = null)
 {
     internal const double MinimumQuoteShare = 0.8;
 
@@ -292,6 +333,15 @@ internal readonly record struct IntradayStockCoverage(
     internal bool HasExcessiveBatchLoss => Carry.Missing > AskedCount * MisIntradayClient.BatchLossWarningShare;
     internal bool HasExcessiveHotLoss => HotAsked > 0 && HotMissing > HotAsked * HotLossWarningShare;
     internal bool HasExpiredQuotes => Carry.Expired > Requested * ExpiredWarningShare;
-    internal bool CanPublish => HasMinimumQuotes && Carry.CarriedMissing >= Carry.Missing * IntradayCarryForward.MinCarryShare;
-    internal bool NeedsWarning => HasExcessiveBatchLoss || HasExcessiveHotLoss || HasExpiredQuotes || !CanPublish;
+
+    /// <summary>
+    /// 全市場齊全：整份清單八成有報價、整批失敗的九成補得回來（2026-12-21 改版前的發布門檻）。
+    /// 現在只決定這一輪要不要寫進量能曲線——冷門股缺一塊時全市場成交額會偏低，寫進去會污染校準用的曲線。
+    /// </summary>
+    internal bool WholeMarketComplete => HasMinimumQuotes && Carry.CarriedMissing >= Carry.Missing * IntradayCarryForward.MinCarryShare;
+
+    /// <summary>能不能發布：有熱門個股門檻就只看熱門個股；沒有（例如沒有前一日成交值也沒有持倉）才退回全市場。</summary>
+    internal bool CanPublish => Hot is { Count: > 0 } hot ? hot.Passes : WholeMarketComplete;
+
+    internal bool NeedsWarning => HasExcessiveBatchLoss || HasExcessiveHotLoss || HasExpiredQuotes || !CanPublish || !WholeMarketComplete;
 }

@@ -305,16 +305,17 @@ public class IntradayCarryForwardTests
     /// （量能曲線 10:27→11:14 空了 47 分鐘）。上一輪只隔 8～14 分鐘時要補得到。
     /// </summary>
     [Fact]
-    public void 上一輪隔了十四分鐘仍然補得到()
+    public void 上一輪隔了十九分鐘仍然補得到()
     {
+        // 2026-12-21 使用者定案：沿用上限 15 → 20 分鐘。
         var carry = new IntradayCarryForward();
         carry.Complete("stock", Day, T0, Quotes(1101, 1102, 1103, 1104), [], required: true);
 
         var result = carry.Complete(
-            "stock", Day, T0.AddMinutes(14), Quotes(1101, 1102), Missing(1103, 1104), required: true);
+            "stock", Day, T0.AddMinutes(19), Quotes(1101, 1102), Missing(1103, 1104), required: true);
 
         Assert.Equal(4, result.Count);
-        Assert.Equal(TimeSpan.FromMinutes(15), IntradayCarryForward.MaxAge);
+        Assert.Equal(TimeSpan.FromMinutes(20), IntradayCarryForward.MaxAge);
     }
 
     /// <summary>同一檔連續兩次被問都整批失敗就不再補：持續故障要現形，不能一直拿舊報價撐著。</summary>
@@ -356,7 +357,7 @@ public class IntradayCarryForwardTests
     }
 
     [Fact]
-    public void 沒排到又超過十五分鐘的報價不補並記為過期()
+    public void 沒排到又超過沿用上限的報價不補並記為過期()
     {
         var carry = new IntradayCarryForward();
         carry.Complete("stock", Day, T0, Quotes(1101, 1102, 1103), [], required: true);
@@ -413,7 +414,7 @@ public class IntradayCarryForwardTests
     }
 
     [Fact]
-    public void 超過十五分鐘沒更新的檔數過多就通知()
+    public void 超過沿用上限沒更新的檔數過多就通知()
     {
         var coverage = new IntradayStockCoverage(2000, 1970,
             new IntradayCarryForward.CarryReport(0, 0, 0, 0, 1500, 1479), Asked: 500);
@@ -421,6 +422,60 @@ public class IntradayCarryForwardTests
         Assert.True(coverage.HasExpiredQuotes);
         Assert.True(coverage.NeedsWarning);
         Assert.False((coverage with { Carry = new IntradayCarryForward.CarryReport(0, 0, 0, 0, 1500, 1480) }).HasExpiredQuotes);
+    }
+
+    // ───────── 2026-12-21：發布只以熱門個股當分母 ─────────
+
+    /// <summary>
+    /// 使用者定案：冷門股輪不到或過期不能讓整輪不發布。12/21 開盤後 MIS 每秒只答約 2 檔，
+    /// 冷門股過期會讓全市場掉到八成以下，舊門檻會整輪作廢。
+    /// </summary>
+    [Fact]
+    public void 冷門股缺一大塊但熱門個股齊全時照樣發布_只是不寫量能曲線()
+    {
+        var coverage = new IntradayStockCoverage(2000, 1200,
+            new IntradayCarryForward.CarryReport(0, 0, 0, 0, 1600, 800), Asked: 600,
+            Hot: new IntradayHotCoverage(400, 400, 0, 0));
+
+        Assert.True(coverage.CanPublish);
+        Assert.False(coverage.WholeMarketComplete);
+        Assert.True(coverage.NeedsWarning);
+    }
+
+    [Theory]
+    [InlineData(320, 0, 0, true)]
+    [InlineData(319, 0, 0, false)]
+    [InlineData(360, 50, 45, true)]
+    [InlineData(360, 50, 44, false)]
+    public void 熱門個股八成有報價而且整批失敗九成補得回才發布(int available, int missing, int carried, bool canPublish)
+    {
+        var coverage = new IntradayStockCoverage(2000, 2000, new IntradayCarryForward.CarryReport(missing, carried, 0, 0),
+            Hot: new IntradayHotCoverage(400, available, missing, carried));
+
+        Assert.Equal(canPublish, coverage.CanPublish);
+    }
+
+    [Fact]
+    public void 沒有熱門個股可以看時退回全市場門檻()
+    {
+        var thin = new IntradayStockCoverage(2000, 1500, new IntradayCarryForward.CarryReport(0, 0, 0, 0));
+
+        Assert.False(thin.CanPublish);
+        Assert.False((thin with { Hot = new IntradayHotCoverage(0, 0, 0, 0) }).CanPublish);
+        Assert.True((thin with { Available = 1600 }).CanPublish);
+    }
+
+    [Fact]
+    public void 熱門個股門檻只數熱門代號的報價與整批失敗()
+    {
+        var hot = new HashSet<string> { "1101", "1102", "1103", "1104" };
+
+        // 1103 整批失敗但沿用回來，1104 整批失敗沒補到；2001、2002 是冷門股，不論有沒有都不算。
+        var measured = IntradayHotCoverage.Measure(
+            hot, Quotes(1101, 1102, 1103, 2001), Missing(1103, 1104, 2002));
+
+        Assert.Equal(new IntradayHotCoverage(4, 3, 2, 1), measured);
+        Assert.False(measured.Passes);
     }
 
     private static IntradayQuote[] Quotes(params int[] tickers)

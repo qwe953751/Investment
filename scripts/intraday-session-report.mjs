@@ -131,7 +131,9 @@ const missingBatchValues = new Map();
 const emerging = { getq30: 0, openApi: 0, dateMismatch: 0, failed: 0, fallbackWarnings: 0 };
 
 // 分層抓取（2026-12-18 起）：每輪一行，記問了幾檔、熱門幾檔、沿用最舊幾分鐘、估計速度。
-const tiered = { rounds: 0, fullRounds: 0, asked: [], hot: [], oldest: [], rates: [] };
+// 2026-12-21 起 MIS 太慢時「熱門層優先」，那種輪次冷門股可能超過沿用上限，另外計數、不算違規。
+const CARRY_LIMIT_MINUTES = 20;
+const tiered = { rounds: 0, slowRounds: 0, fullRounds: 0, asked: [], hot: [], oldest: [], slowOldest: [], rates: [] };
 
 const bump = (map, key) => map.set(key, (map.get(key) ?? 0) + 1);
 
@@ -278,14 +280,19 @@ for (const hop of hops.filter(candidate => candidate.collected)) {
             continue;
         }
 
-        r = /分層抓取：本輪問 MIS (\d+) 檔（熱門 (\d+)、.*?最舊 ([\d.]+) 分鐘.*?估計每秒 ([\d.]+) 檔/.exec(message);
+        r = /分層抓取(（熱門層優先）)?：本輪問 MIS (\d+) 檔（熱門 (\d+)、.*?最舊 ([\d.]+) 分鐘.*?估計每秒 ([\d.]+) 檔/.exec(message);
 
         if (r) {
             tiered.rounds++;
-            tiered.asked.push(Number(r[1]));
-            tiered.hot.push(Number(r[2]));
-            tiered.oldest.push(Number(r[3]));
-            tiered.rates.push(Number(r[4]));
+            tiered.asked.push(Number(r[2]));
+            tiered.hot.push(Number(r[3]));
+            if (r[1]) {
+                tiered.slowRounds++;
+                tiered.slowOldest.push(Number(r[4]));
+            } else {
+                tiered.oldest.push(Number(r[4]));
+            }
+            tiered.rates.push(Number(r[5]));
             continue;
         }
 
@@ -455,15 +462,18 @@ if (etfTotal === 0) {
         + `${BASELINE.wave2.label}：中位數 ${BASELINE.wave2.medianSeconds} 秒、${BASELINE.wave2.overTwoMinutes}）。`);
 }
 
-// 4b. 分層抓取（熱門股每輪、冷門股輪流；沿用的報價不得超過 15 分鐘）
+// 4b. 分層抓取（熱門股每輪、冷門股輪流；沿用的報價不得超過 20 分鐘，熱門層優先的輪次除外）
 if (tiered.rounds + tiered.fullRounds > 0) {
     const oldest = tiered.oldest.reduce((max, value) => Math.max(max, value), 0);
+    const slowOldest = tiered.slowOldest.reduce((max, value) => Math.max(max, value), 0);
     check(
         '分層抓取',
-        oldest > 15 ? 'FAIL' : tiered.rounds === 0 ? 'WARN' : 'PASS',
-        `分層 ${tiered.rounds} 輪、全市場 ${tiered.fullRounds} 輪（含盤前與收盤）；每輪問 MIS 中位數 ${median(tiered.asked) ?? '—'} 檔`
-        + `（熱門 ${median(tiered.hot) ?? '—'}）；沿用的報價最舊 ${oldest.toFixed(1)} 分鐘（上限 15）；`
-        + `MIS 速度中位數每秒 ${median(tiered.rates)?.toFixed(1) ?? '—'} 檔。`);
+        oldest > CARRY_LIMIT_MINUTES ? 'FAIL' : tiered.rounds === 0 || tiered.slowRounds > 0 ? 'WARN' : 'PASS',
+        `分層 ${tiered.rounds} 輪（其中 MIS 太慢、熱門層優先 ${tiered.slowRounds} 輪）、全市場 ${tiered.fullRounds} 輪（含盤前與收盤）；`
+        + `每輪問 MIS 中位數 ${median(tiered.asked) ?? '—'} 檔（熱門 ${median(tiered.hot) ?? '—'}）；`
+        + `一般分層輪沒問的報價最舊 ${oldest.toFixed(1)} 分鐘（上限 ${CARRY_LIMIT_MINUTES}）`
+        + (tiered.slowRounds > 0 ? `；熱門層優先輪最舊 ${slowOldest.toFixed(1)} 分鐘（超過上限的冷門股當輪不放進快照）` : '')
+        + `；MIS 速度中位數每秒 ${median(tiered.rates)?.toFixed(1) ?? '—'} 檔。`);
 }
 
 // 5. 第一批逾時

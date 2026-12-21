@@ -22,18 +22,23 @@ namespace Invest.Web.Infrastructure.MarketData.Intraday;
 /// 以及上次問了卻沒有報價的代號（多半停牌，每輪都問，停牌名單才不會在輪次之間閃爍；最多 <see cref="AbsentLimit"/> 檔）。</description></item>
 /// <item><description>冷門層輪流問：最久沒更新的優先。輪距是 2 分鐘，超時則等下一個整分鐘（<see cref="CollectionSchedule.NextTieredRound"/>）。
 /// 由短到長試每一種間隔 G：這一輪至少要問「年齡再過 G 就逼近上限」的冷門股，以及冷門總數 ÷ ⌊可用時間 ÷ G⌋
-/// （照這個速度輪，每一檔在 <see cref="IntradayCarryForward.MaxAge"/>（15 分鐘）內一定再問到）；
-/// 用量到的 MIS 速度與每輪其他工作的時間估算，挑<b>做得完</b>的最短 G。只有趕得上原訂 2 分鐘格子時才用剩下的時間多問冷門股；超時的輪次多問只會讓熱門股更慢。
-/// MIS 太慢（每秒不到約 4 檔）時，15 分鐘的上限會讓冷門股幾乎每輪都要問，這時自然變回全問。
+/// （照這個速度輪，每一檔在 <see cref="IntradayCarryForward.MaxAge"/>（20 分鐘）內一定再問到）；
+/// 用量到的 MIS 速度與每輪其他工作的時間估算，挑<b>做得完</b>的最短 G，但 G 最長 <see cref="MaxTieredGap"/>。
+/// 只有趕得上原訂 2 分鐘格子時才用剩下的時間多問冷門股；超時的輪次多問只會讓熱門股更慢。
 /// 不能用「上一輪花多久」直接當輪距：那會讓強制補問的檔數越來越多、輪次越拖越長，最後每輪都變全問
 /// （2026-12-18 模擬每秒 4 檔時，熱門股平均 10 分鐘才問一次）。</description></item>
+/// <item><description><b>MIS 太慢、熱門層優先</b>（2026-12-21 使用者定案）：<see cref="MaxTieredGap"/> 以內排不出
+/// 「冷門股全部在 20 分鐘內輪到」的輪距時，不再整輪全問——舊版在每秒約 3 檔以下會退回全市場，
+/// 12/21 一輪拖到 21 分鐘，熱門股與持倉也跟著舊了 20 分鐘。改成熱門層照常全問，冷門股只用
+/// <see cref="MaxTieredGap"/> 剩下的時間由舊到新問；輪不到而超過 20 分鐘的冷門股暫時不放進快照，
+/// 發布只看熱門個股（<see cref="IntradayHotCoverage"/>），所以不會因此整輪不發布。</description></item>
 /// <item><description>一律全問：09:00 前（盤前全市場約 50 秒，順便建立名次）、13:30 起（收盤，
-/// 尾段會凍結最後一輪）、關閉分層時、以及從來沒問過的代號（每一棒的第一輪）。</description></item>
+/// 尾段會凍結最後一輪）、關閉分層時、以及從來沒問過的代號（每一棒的第一輪，MIS 再慢也全問）。</description></item>
 /// </list>
 ///
 /// <para>
 /// 這裡只決定「問誰」。沒問到的代號由 <see cref="IntradayCarryForward"/> 沿用最後一次的報價，
-/// 超過 15 分鐘就不補，所以分層不會讓任何報價舊過上限。
+/// 超過 <see cref="IntradayCarryForward.MaxAge"/>（20 分鐘）就不補，所以分層不會讓任何報價舊過上限。
 /// </para>
 /// </summary>
 public sealed class IntradayRefreshPlanner(bool enabled)
@@ -56,6 +61,16 @@ public sealed class IntradayRefreshPlanner(bool enabled)
 
     /// <summary>年齡逼近上限的安全邊際：冷門股要在「上限減這段時間」之內再問到。</summary>
     public static readonly TimeSpan SafetyMargin = TimeSpan.FromMinutes(1);
+
+    /// <summary>
+    /// 分層時段一輪最長排幾分鐘，也就是熱門層最久多久問一次（2026-12-21 起）。取冷門股上限 20 分鐘的一半：
+    /// 每秒 2 檔時熱門層約 520 檔就要 4～5 分鐘，剩下的一半時間仍可輪約 500 檔冷門股，
+    /// 一個上限內大約過兩輪，冷門股多數還能在 20 分鐘內輪到。
+    /// </summary>
+    public static readonly TimeSpan MaxTieredGap = TimeSpan.FromMinutes(10);
+
+    /// <summary>從來沒問過的代號的年齡（換棒後第一輪、清單新增）。</summary>
+    private static readonly TimeSpan NeverAsked = TimeSpan.MaxValue / 2;
 
     /// <summary>預估一輪做不做得完時，只算這個比例的時間，留給重試與速度起伏。</summary>
     public const double FillShare = 0.9;
@@ -124,13 +139,12 @@ public sealed class IntradayRefreshPlanner(bool enabled)
             return IntradayRefreshPlan.All(stocks, etfs, tdrs, "收盤");
         }
 
-        var hot = new HashSet<string>(StringComparer.Ordinal);
-        AddTopByTurnover(hot, stocks, HotStockCount, TodayTurnover);
+        var coreStocks = CoreHotStocks(capturedAt, stocks, holdings, includePreviousDay: clock < PreviousDayHotUntil);
+        var hot = new HashSet<string>(coreStocks, StringComparer.Ordinal);
         AddTopByTurnover(hot, etfs, HotEtfCount, TodayTurnover);
 
         if (clock < PreviousDayHotUntil)
         {
-            AddTopByTurnover(hot, stocks, HotStockCount, PreviousDayTurnover);
             AddTopByTurnover(hot, etfs, HotEtfCount, PreviousDayTurnover);
         }
 
@@ -181,55 +195,55 @@ public sealed class IntradayRefreshPlanner(bool enabled)
             .ThenBy(entry => entry.Item.Ticker, StringComparer.Ordinal)
             .ToArray();
 
-        var quota = ColdQuota(capturedAt, cold.Select(entry => entry.Age).ToArray(), hotCount, window, out var gap);
-
-        if (quota is null)
-        {
-            return IntradayRefreshPlan.All(stocks, etfs, tdrs, $"MIS 每秒約 {symbolsPerSecond:0.0} 檔，分層也排不完");
-        }
-
-        var chosenCold = cold.Take(quota.Value).ToArray();
+        var quota = ColdQuota(capturedAt, cold.Select(entry => entry.Age).ToArray(), hotCount, window, out var gap, out var slow);
+        var chosenCold = cold.Take(quota).ToArray();
 
         // 熱門排最前面；同一層維持原清單順序（上市、上櫃各自連續，批次組成與原本一樣）。
         var askedCold = chosenCold.Select(entry => entry.Item.Ticker).ToHashSet(StringComparer.Ordinal);
         IReadOnlyList<(Market Market, string Ticker)> Order(IReadOnlyList<(Market Market, string Ticker)> list)
             => [.. list.Where(item => hot.Contains(item.Ticker)), .. list.Where(item => askedCold.Contains(item.Ticker))];
 
-        var oldestSkipped = cold.Skip(quota.Value).Select(entry => entry.Age).DefaultIfEmpty(TimeSpan.Zero).Max();
-        var full = quota.Value == cold.Length;
+        var oldestSkipped = cold.Skip(quota).Select(entry => entry.Age).DefaultIfEmpty(TimeSpan.Zero).Max();
+        var full = quota == cold.Length;
 
         return new IntradayRefreshPlan(
             Full: full,
-            Reason: full ? "第一次問，或 MIS 太慢而冷門股全部到期" : "分層",
+            Reason: full ? "第一次問，或冷門股全部到期" : slow ? $"MIS 每秒約 {symbolsPerSecond:0.0} 檔，熱門層優先" : "分層",
             Stocks: Order(stocks),
             Etfs: Order(etfs),
             Tdrs: Order(tdrs),
             StockHotCount: stocks.Count(item => hot.Contains(item.Ticker)),
             HotCount: hotCount,
             ColdCount: chosenCold.Length,
-            SkippedCount: cold.Length - quota.Value,
+            SkippedCount: cold.Length - quota,
             HoldingCount: holdingCount,
             OldestSkippedAge: oldestSkipped,
-            ExpectedGap: gap);
+            ExpectedGap: gap,
+            CoreStocks: coreStocks,
+            Slow: slow && !full);
     }
 
     /// <summary>
     /// 這一輪要問幾檔冷門股（<paramref name="ages"/> 已由舊到新排好），以及照這個量預期的輪距。
-    /// 由短到長試每一種輪距，挑做得完的最短者；都做不完回傳 null（整輪全問）。
+    /// 由短到長試每一種輪距（最長 <see cref="MaxTieredGap"/>），挑做得完的最短者。
+    /// 都做不完時 <paramref name="slow"/> 為 true：熱門層優先，冷門股只問 <see cref="MaxTieredGap"/> 剩下的時間排得下的
+    /// 最舊那些；從來沒問過的一律要問（換棒後第一輪因此仍是全問）。
     /// </summary>
-    private int? ColdQuota(DateTimeOffset startedAt, TimeSpan[] ages, int hotCount, TimeSpan window, out TimeSpan gap)
+    private int ColdQuota(
+        DateTimeOffset startedAt, TimeSpan[] ages, int hotCount, TimeSpan window, out TimeSpan gap, out bool slow)
     {
         var onTime = CollectionSchedule.NextRound(startedAt) - startedAt;
+        var longest = window < MaxTieredGap ? window : MaxTieredGap;
+        slow = false;
 
-        for (gap = onTime; gap <= window; gap += TimeSpan.FromMinutes(1))
+        for (gap = onTime; gap <= longest; gap += TimeSpan.FromMinutes(1))
         {
             var candidate = gap;
             var forced = ages.Count(age => age + candidate > window);
             var roundsPerWindow = Math.Max(1, (int)Math.Floor(window / candidate));
             var rotation = (int)Math.Ceiling(ages.Length / (double)roundsPerWindow);
             var needed = Math.Min(ages.Length, Math.Max(forced, rotation));
-            var budget = (candidate - overhead).TotalSeconds * FillShare;
-            var capacity = (int)(symbolsPerSecond * budget) - hotCount;
+            var capacity = Capacity(candidate, hotCount);
 
             if (needed <= capacity)
             {
@@ -237,9 +251,60 @@ public sealed class IntradayRefreshPlanner(bool enabled)
             }
         }
 
-        gap = TimeSpan.Zero;
-        return null;
+        slow = true;
+        gap = MaxTieredGap;
+        var neverAsked = ages.Count(age => age >= NeverAsked);
+        return Math.Min(ages.Length, Math.Max(neverAsked, Math.Max(0, Capacity(MaxTieredGap, hotCount))));
     }
+
+    /// <summary>照目前估的 MIS 速度，<paramref name="gap"/> 這麼長的一輪問完熱門層後還能問幾檔冷門股。</summary>
+    private int Capacity(TimeSpan gap, int hotCount)
+        => (int)(symbolsPerSecond * (gap - overhead).TotalSeconds * FillShare) - hotCount;
+
+    /// <summary>
+    /// 熱門個股的核心：今天成交值前 <see cref="HotStockCount"/> 名、所有使用者持倉；
+    /// <paramref name="includePreviousDay"/> 時另加前一交易日的前 <see cref="HotStockCount"/> 名。
+    /// 分層時每輪都問，也是發布門檻的分母（<see cref="IntradayHotCoverage"/>）。
+    /// </summary>
+    public HashSet<string> CoreHotStocks(
+        DateTimeOffset capturedAt,
+        IReadOnlyList<(Market Market, string Ticker)> stocks,
+        IReadOnlySet<string> holdings,
+        bool includePreviousDay)
+    {
+        var core = new HashSet<string>(StringComparer.Ordinal);
+        AddTopByTurnover(core, stocks, HotStockCount, TodayTurnover);
+
+        if (includePreviousDay)
+        {
+            AddTopByTurnover(core, stocks, HotStockCount, PreviousDayTurnover);
+        }
+
+        foreach (var (_, ticker) in stocks)
+        {
+            if (holdings.Contains(ticker))
+            {
+                core.Add(ticker);
+            }
+        }
+
+        return core;
+    }
+
+    /// <summary>
+    /// 這一輪發布門檻要看的熱門個股（2026-12-21 使用者定案：發布只以熱門股當分母）。
+    /// 分層輪用排程時的核心熱門股——每一檔這輪都問了；全問的輪次（盤前、第一輪、收盤）
+    /// 在收到報價後重算：今天的前段加前一交易日的前段與持倉，這樣第一輪就算有一批整批失敗，
+    /// 前一交易日的大型股仍在分母裡，看得到缺漏。
+    /// </summary>
+    public IReadOnlySet<string> PublishGateStocks(
+        IntradayRefreshPlan plan,
+        DateTimeOffset capturedAt,
+        IReadOnlyList<(Market Market, string Ticker)> stocks,
+        IReadOnlySet<string> holdings)
+        => !plan.Full && plan.CoreStocks is { } core
+            ? core
+            : CoreHotStocks(capturedAt, stocks, holdings, includePreviousDay: true);
 
     /// <summary>
     /// 記下一次 MIS 請求的結果。新鮮報價更新名次與漲跌；問了卻沒報價的代號列為「可能停牌」，
@@ -338,7 +403,7 @@ public sealed class IntradayRefreshPlanner(bool enabled)
     }
 
     private TimeSpan Age(string ticker, DateTimeOffset now)
-        => states.TryGetValue(ticker, out var state) ? now - state.LastServedAt : TimeSpan.MaxValue / 2;
+        => states.TryGetValue(ticker, out var state) ? now - state.LastServedAt : NeverAsked;
 
     /// <summary>前一交易日各檔成交值，只用來補開盤初期的熱門名單（見 <see cref="PreviousDayHotUntil"/>）。</summary>
     public void SeedPreviousDay(IReadOnlyDictionary<string, decimal> turnover) => previousDayTurnover = turnover;
@@ -369,7 +434,8 @@ public sealed class IntradayRefreshPlanner(bool enabled)
 
 /// <summary>
 /// 一輪要問 MIS 的代號：熱門層在前、冷門層在後。<see cref="StockHotCount"/> 是 <see cref="Stocks"/>
-/// 開頭幾檔屬於熱門層（全問時為 0）。
+/// 開頭幾檔屬於熱門層（全問時為 0）。<see cref="CoreStocks"/> 是排程時的核心熱門個股（成交值前段與持倉），
+/// 全市場輪次為 null。<see cref="Slow"/> 表示 MIS 太慢、這一輪熱門層優先，冷門股只問了一部分。
 /// </summary>
 public sealed record IntradayRefreshPlan(
     bool Full,
@@ -383,7 +449,9 @@ public sealed record IntradayRefreshPlan(
     int SkippedCount,
     int HoldingCount,
     TimeSpan OldestSkippedAge,
-    TimeSpan ExpectedGap = default)
+    TimeSpan ExpectedGap = default,
+    IReadOnlySet<string>? CoreStocks = null,
+    bool Slow = false)
 {
     public int Total => Stocks.Count + Etfs.Count + Tdrs.Count;
 
