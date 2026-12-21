@@ -70,12 +70,6 @@ function createEdgeHarness({
     oembedBody = { title: 'EP724 | 🌧', author_name: 'Gooaye 股癌', author_url: 'https://www.youtube.com/@Gooaye' },
     watchHtml = '<html><head><meta itemprop="uploadDate" content="2026-12-18T23:30:22-08:00"></head><body>"publishDate":"2026-12-18T23:30:22-08:00","lengthSeconds":"3203"</body></html>',
     rssXml = '<feed><entry><yt:videoId>okDII8G-uvo</yt:videoId><published>2026-12-19T07:30:22+00:00</published></entry></feed>',
-    modelsList = [
-        { name: 'models/gemini-3.8-flash-tts', supportedGenerationMethods: ['generateContent'] },
-        { name: 'models/gemini-3.8-flash', supportedGenerationMethods: ['generateContent'] },
-        { name: 'models/gemini-3.6-flash', supportedGenerationMethods: ['generateContent'] },
-        { name: 'models/gemini-2.5-flash-lite', supportedGenerationMethods: ['generateContent'] }
-    ],
     geminiHandler = null,
     savedPrompt = null,
     envOverrides = {}
@@ -128,15 +122,15 @@ function createEdgeHarness({
             if (target.startsWith('https://www.youtube.com/feeds/videos.xml?channel_id=')) {
                 return new Response(rssXml, { status: 200, headers: { 'Content-Type': 'application/atom+xml' } });
             }
-            if (target.includes('/v1beta/models?')) {
-                return Response.json({ models: modelsList });
-            }
             if (target.includes(':generateContent')) {
                 if (typeof geminiHandler === 'function') {
                     return geminiHandler(target, options);
                 }
                 return Response.json({
-                    candidates: [{ content: { parts: [{ text: JSON.stringify(SAMPLE_GEMINI_RESULT) }] } }],
+                    candidates: [{ content: { parts: [
+                        { thought: true, text: 'separate thought part' },
+                        { text: JSON.stringify(SAMPLE_GEMINI_RESULT) }
+                    ] } }],
                     usageMetadata: { promptTokenCount: 112000, candidatesTokenCount: 1850 }
                 });
             }
@@ -193,7 +187,9 @@ test('Edge Function rejects private or unavailable YouTube videos before calling
 });
 
 test('Edge Function parses EP724 metadata, converts to Taipei time, and calls Gemini via header key', async () => {
-    const harness = createEdgeHarness();
+    const harness = createEdgeHarness({
+        envOverrides: { GEMINI_PODCAST_MODEL: 'gemini-3.5-flash-lite' }
+    });
     const response = await harness.handler(makeRequest());
     assert.equal(response.status, 200);
     const data = await response.json();
@@ -205,36 +201,33 @@ test('Edge Function parses EP724 metadata, converts to Taipei time, and calls Ge
     assert.equal(data.generated.stance, '偏多');
     assert.equal(data.meta.videoId, 'okDII8G-uvo');
     assert.equal(data.meta.canonicalUrl, 'https://www.youtube.com/watch?v=okDII8G-uvo');
-    assert.equal(data.meta.model, 'gemini-3.8-flash');
+    assert.equal(data.meta.model, 'gemini-4-hydrogen');
+    assert.equal(data.meta.thinkingLevel, 'HIGH');
     assert.equal(data.meta.durationSeconds, 3203);
 
     const geminiCall = harness.calls.find(call => call.url.includes(':generateContent'));
     assert.ok(geminiCall);
+    assert.match(geminiCall.url, /\/models\/gemini-4-hydrogen:generateContent$/);
+    assert.equal(harness.calls.some(call => call.url.includes('/v1beta/models?')), false);
     assert.equal(geminiCall.url.includes('key='), false, 'API key must not be placed in query string');
     assert.equal(geminiCall.options.headers['x-goog-api-key'], 'fake-gemini-key');
     const payload = JSON.parse(geminiCall.options.body);
     assert.equal(payload.contents[0].parts[0].fileData.fileUri, 'https://www.youtube.com/watch?v=okDII8G-uvo');
     assert.equal(payload.contents[0].parts[0].videoMetadata.fps, 0.05);
     assert.equal(payload.generationConfig.mediaResolution, 'MEDIA_RESOLUTION_LOW');
-    assert.deepEqual(payload.generationConfig.thinkingConfig, { thinkingLevel: 'low' });
+    assert.deepEqual(payload.generationConfig.thinkingConfig, { thinkingLevel: 'HIGH' });
     assert.equal(payload.generationConfig.responseMimeType, 'application/json');
 });
 
-test('Edge Function retries without videoMetadata/mediaResolution on 400 and falls back on 429/404', async () => {
-    const seen = [];
+test('Edge Function retries unsupported video options with the same Hydrogen High settings', async () => {
     const harness = createEdgeHarness({
-        geminiHandler: (url, options) => {
+        geminiHandler: (_url, options) => {
             const payload = JSON.parse(options.body);
-            const hasLowOpts = Boolean(payload.contents[0].parts[0].videoMetadata);
-            seen.push({ url, hasLowOpts });
-            if (url.includes('gemini-3.8-flash') && hasLowOpts) {
+            if (payload.contents[0].parts[0].videoMetadata) {
                 return Response.json(
                     { error: { message: 'Invalid JSON payload received. Unknown name "videoMetadata"' } },
                     { status: 400 }
                 );
-            }
-            if (url.includes('gemini-3.8-flash') && !hasLowOpts) {
-                return Response.json({ error: { message: 'Quota exceeded' } }, { status: 429 });
             }
             return Response.json({
                 candidates: [{ content: { parts: [{ text: JSON.stringify(SAMPLE_GEMINI_RESULT) }] } }]
@@ -245,11 +238,32 @@ test('Edge Function retries without videoMetadata/mediaResolution on 400 and fal
     const response = await harness.handler(makeRequest());
     assert.equal(response.status, 200);
     const data = await response.json();
-    assert.equal(data.meta.model, 'gemini-2.5-flash-lite');
-    assert.equal(seen.length, 3);
-    assert.equal(seen[0].hasLowOpts, true);
-    assert.equal(seen[1].hasLowOpts, false);
-    assert.match(seen[2].url, /gemini-2\.5-flash-lite:generateContent$/);
+    assert.deepEqual(data.meta.attempts.map(attempt => attempt.status), [400, 200]);
+    const calls = harness.calls.filter(call => call.url.includes(':generateContent'));
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].url, calls[1].url);
+    const retry = JSON.parse(calls[1].options.body);
+    assert.equal(retry.contents[0].parts[0].videoMetadata, undefined);
+    assert.equal(retry.generationConfig.mediaResolution, undefined);
+    assert.deepEqual(retry.generationConfig.thinkingConfig, { thinkingLevel: 'HIGH' });
+});
+
+test('Edge Function returns Hydrogen errors without switching models or lowering effort', async () => {
+    for (const [upstreamStatus, message, status, error] of [
+        [400, 'Unsupported thinking level', 422, 'gemini_request_failed'],
+        [429, 'Quota exceeded', 429, 'gemini_rate_limited'],
+        [503, 'Unavailable', 502, 'gemini_request_failed']
+    ]) {
+        const harness = createEdgeHarness({
+            geminiHandler: () => Response.json({ error: { message } }, { status: upstreamStatus })
+        });
+        const response = await harness.handler(makeRequest());
+        assert.equal(response.status, status);
+        const data = await response.json();
+        assert.equal(data.error, error);
+        assert.equal(data.diagnostics.attempts.length, 1);
+        assert.equal(data.diagnostics.attempts[0].model, 'gemini-4-hydrogen');
+    }
 });
 
 test('frontend podcast YouTube URL normalizer, Taiwan ticker parser, and form wiring contract', () => {

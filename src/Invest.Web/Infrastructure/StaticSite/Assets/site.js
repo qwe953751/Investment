@@ -10106,7 +10106,7 @@ function podcastPreviewMakeSourcePanel(options = {}) {
         if (fields.trigger) fields.trigger.textContent = '分析中…';
 
         const startedAt = Date.now();
-        setRowYouTubeStatus(row, 'Gemini 正在讀取影片並整理深度解析報告（通常需 30–90 秒）…', 'loading');
+        setRowYouTubeStatus(row, 'Gemini 正在讀取影片並整理深度解析報告…', 'loading');
         let elapsedTimer = null;
         let analyzing = true;
         const scheduleElapsedTick = () => {
@@ -10149,7 +10149,8 @@ function podcastPreviewMakeSourcePanel(options = {}) {
             updateGeneratedPreview(normalizedGenerated, 'gemini');
 
             const elapsedSec = Math.max(1, Math.round((Number(result?.meta?.elapsedMs) || (Date.now() - startedAt)) / 1000));
-            const modelText = result?.meta?.model ? ` · ${result.meta.model}` : '';
+            const thinkingText = result?.meta?.thinkingLevel === 'HIGH' ? ' · High' : '';
+            const modelText = result?.meta?.model ? ` · ${result.meta.model}${thinkingText}` : '';
             const epText = result?.episode || result?.meta?.title || '本集';
             const warnings = [];
             if (!result?.time) {
