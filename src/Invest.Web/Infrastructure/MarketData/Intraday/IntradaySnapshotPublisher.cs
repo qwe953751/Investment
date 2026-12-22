@@ -71,6 +71,8 @@ public sealed class IntradaySnapshotPublisher(
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
     };
 
+    private static readonly TimeSpan TaipeiOffset = TimeSpan.FromHours(8);
+
     private bool configurationWarningLogged;
     private string? publishedRankingBaselineFile;
 
@@ -585,7 +587,10 @@ public sealed class IntradaySnapshotPublisher(
                 YearToDateChangePercent = row.YearToDateChangePercent,
                 WeeklyFromListing = row.WeeklyFromListing == true,
                 YearToDateFromListing = row.YearToDateFromListing == true,
-                AdjustmentFactor = row.AdjustmentFactor
+                AdjustmentFactor = row.AdjustmentFactor,
+                QuotedAt = TimeOnly.TryParseExact(row.QuotedAt, "HH:mm:ss", out var quotedAt)
+                    ? new DateTimeOffset(tradeDate.ToDateTime(quotedAt), TaipeiOffset)
+                    : null
             })
             .ToArray();
 
@@ -1139,7 +1144,7 @@ public sealed class IntradaySnapshotPublisher(
             ? count
             : DefaultRetainedSnapshotCount;
 
-    private static SnapshotDocument ToDocument(
+    internal static SnapshotDocument ToDocument(
         long runId,
         IntradaySnapshot snapshot,
         DateTimeOffset capturedAt,
@@ -1217,7 +1222,8 @@ public sealed class IntradaySnapshotPublisher(
                 quote.RawPreviousClose,
                 quote.PriceSource.ToString(),
                 quote.MonthlyChangePercent,
-                quote.MonthlyFromListing ? true : null))
+                quote.MonthlyFromListing ? true : null,
+                quote.QuotedAt?.ToOffset(TaipeiOffset).ToString("HH:mm:ss")))
             .ToArray();
 
         SnapshotTopicHeat? exportedTopicHeat = null;
@@ -1342,7 +1348,10 @@ public sealed class IntradaySnapshotPublisher(
         [property: JsonPropertyName("raw_previous_close")] decimal? RawPreviousClose = null,
         [property: JsonPropertyName("price_source")] string? PriceSource = null,
         [property: JsonPropertyName("monthly_change_percent")] decimal? MonthlyChangePercent = null,
-        [property: JsonPropertyName("monthly_from_listing")] bool? MonthlyFromListing = null);
+        [property: JsonPropertyName("monthly_from_listing")] bool? MonthlyFromListing = null,
+
+        // 沿用先前報價的個股才有：台北時間 HH:mm:ss，交易日同 trade_date。沒有這個欄位代表就是這一輪問到的。
+        [property: JsonPropertyName("quoted_at")] string? QuotedAt = null);
 
     internal sealed record SnapshotTopicHeat(
         [property: JsonPropertyName("trade_date")] string TradeDate,

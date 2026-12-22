@@ -130,6 +130,12 @@ public sealed record IntradayQuote
     /// 歷史 K 棒是換算到「昨天為止」的基準，要乘上這個倍數才接得起來。
     /// </summary>
     public decimal? AdjustmentFactor { get; init; }
+
+    /// <summary>
+    /// 這筆報價是什麼時候問到的。null 代表就是這一輪（快照的收集時間）；
+    /// 有值代表這一輪沒問到、沿用先前的報價（<see cref="IntradayCarryForward"/>），網站會在價格旁標示時間。
+    /// </summary>
+    public DateTimeOffset? QuotedAt { get; init; }
 }
 
 /// <summary>

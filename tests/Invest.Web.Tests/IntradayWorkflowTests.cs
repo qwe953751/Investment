@@ -602,7 +602,8 @@ public sealed class IntradayWorkflowTests
 
     /// <summary>
     /// 分層抓取預設開啟（2026-12-18 使用者定案），只有 repo 變數 INTRADAY_TIERED 明確設成 false 才關；
-    /// 而且收集器要真的照計畫只問一部分、沒問的交給補洞沿用、停牌判斷只看這一輪問過的代號。
+    /// 而且收集器要真的照計畫只問一部分、沒問的交給補洞沿用、停牌判斷只看問過的代號。
+    /// 冷門股一定要在發布之後才問（2026-12-22 使用者定案：冷門股不能卡住熱門股）。
     /// </summary>
     [Fact]
     public void 盤中收集預設分層抓取而且可用repo變數關閉()
@@ -612,7 +613,11 @@ public sealed class IntradayWorkflowTests
 
         Assert.Contains("IntradayTiering__Enabled: ${{ vars.INTRADAY_TIERED || 'true' }}", workflow, StringComparison.Ordinal);
         Assert.Contains("quoteClient.GetQuotesAsync(plan.Stocks", program, StringComparison.Ordinal);
-        Assert.Contains("plan.RequestedStocks(universe)", program, StringComparison.Ordinal);
+        Assert.Contains("plan.Requested(plan.Stocks)", program, StringComparison.Ordinal);
+        Assert.InRange(
+            program.IndexOf("await CollectColdPhaseAsync(", StringComparison.Ordinal),
+            program.IndexOf("snapshotPublisher.PublishRawAsync(", StringComparison.Ordinal),
+            int.MaxValue);
         Assert.Contains("roundPlan?.Stocks ?? universe", program, StringComparison.Ordinal);
         Assert.Contains("IntradayHoldingTickers.LoadAsync", program, StringComparison.Ordinal);
     }

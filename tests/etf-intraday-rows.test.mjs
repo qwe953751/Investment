@@ -169,3 +169,30 @@ test('ETF 成交值欄位沒有數字時顯示 —，不顯示 0.00', () => {
     assert.ok(column, '找不到 ETF 成交值欄位定義。');
     assert.ok(column[0].includes("missing(row.tradingValue) ? '—'"));
 });
+
+// 2026-12-22：收集器先發布熱門股，冷門股輪流問；這一輪沒問到的保留最後報價，價格旁標示報價時間。
+test('沿用先前報價的個股才標示報價時間', () => {
+    const source = `const INTRADAY_QUOTE_AGE_MINUTES = 2;\n${functionSource('intradayQuoteTimeLabel')}\nglobalThis.label = intradayQuoteTimeLabel;`;
+    const sandbox = { Date, String };
+    vm.runInNewContext(source, sandbox);
+    const summary = { trade_date: '2026-12-23', captured_at: '2026-12-23T02:20:00+00:00' };
+    const label = (quoted_at, other = summary) => sandbox.label({ quoted_at }, other);
+
+    assert.equal(label('10:05:07'), '10:05');
+    assert.equal(label(undefined), '');
+    assert.equal(label('10:18:30'), '', '跟快照差不到一輪的不標');
+    assert.equal(label('bad'), '');
+
+    // 13:30 後問到的就是收盤價；尾段只更新興櫃，上市櫃的時間要跟凍結的那一輪比。
+    const tail = { trade_date: '2026-12-23', captured_at: '2026-12-23T06:40:00+00:00', listed_captured_at: '2026-12-23T05:36:00+00:00' };
+    assert.equal(label('13:34:10', tail), '');
+    assert.equal(label('13:20:00', tail), '13:20');
+});
+
+test('ETF 盤中列帶著報價時間', () => {
+    const live = [{ market: 'twse', ticker: '0050', close: 121, priceChange: 0, value: 5, quoteTime: '10:05' }];
+    const rows = buildEtfIntradayRows(catalog, live, '2026-12-23');
+
+    assert.equal(rows.find(row => row.ticker === '0050').quoteTime, '10:05');
+    assert.equal(rows.find(row => row.ticker === '00679B').quoteTime, '');
+});

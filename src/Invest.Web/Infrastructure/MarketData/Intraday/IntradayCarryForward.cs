@@ -35,8 +35,8 @@ namespace Invest.Web.Infrastructure.MarketData.Intraday;
 /// <para>
 /// <b>第三種來源：排程沿用</b>（2026-12-18 起）。分層抓取（<see cref="IntradayRefreshPlanner"/>）
 /// 每輪只問熱門股與一部分冷門股，這一輪沒排到的代號沿用最後一次收到的報價，
-/// 同樣受 <see cref="MaxAge"/> 限制；超過的不補，記在 <see cref="CarryReport.Expired"/>。
-/// 沒排到的代號不參與「悄悄消失」的比較——沒問就不會有回應，不是 MIS 異常。
+/// 並記下報價時間（<see cref="IntradayQuote.QuotedAt"/>）讓網站標示。2026-12-22 使用者定案：超過
+/// <see cref="MaxAge"/> 也保留、不從排行消失，只記在 <see cref="CarryReport.Expired"/> 用來通知。沒排到的代號不參與「悄悄消失」的比較——沒問就不會有回應，不是 MIS 異常。
 /// </para>
 ///
 /// <para>
@@ -83,7 +83,7 @@ public sealed class IntradayCarryForward
 
     /// <summary>
     /// 一次補洞的結果：整批失敗缺席幾檔、補回幾檔；悄悄消失幾檔、補回幾檔；
-    /// 這一輪沒排到（分層抓取）的有報價代號幾檔、補回幾檔。
+    /// 這一輪沒排到（分層抓取）的有報價代號幾檔、其中沿用的報價還在 <see cref="MaxAge"/> 以內的幾檔。
     /// </summary>
     public readonly record struct CarryReport(
         int Missing,
@@ -93,7 +93,7 @@ public sealed class IntradayCarryForward
         int Scheduled = 0,
         int CarriedScheduled = 0)
     {
-        /// <summary>沒排到、報價又已超過 <see cref="MaxAge"/> 而沒補的檔數。正常情況應為 0。</summary>
+        /// <summary>沒排到、報價又已超過 <see cref="MaxAge"/> 的檔數。仍沿用最後報價並標示時間，太多時才通知。</summary>
         public int Expired => Scheduled - CarriedScheduled;
     }
 
@@ -196,7 +196,7 @@ public sealed class IntradayCarryForward
                 && !missingTickers.Contains(pair.Key)
                 && WasRequested(pair.Key)
                 && capturedAt - pair.Value.FreshAt <= MaxAge)
-            .Select(pair => pair.Value.Quote)
+            .Select(pair => AsOf(pair.Value))
             .ToArray();
         var scheduled = latest
             .Where(pair => !freshTickers.Contains(pair.Key)
@@ -225,7 +225,7 @@ public sealed class IntradayCarryForward
                 && latest.TryGetValue(ticker, out var entry)
                 && capturedAt - entry.FreshAt <= MaxAge)
             {
-                carried.Add(entry.Quote);
+                carried.Add(AsOf(entry));
             }
         }
 
@@ -247,14 +247,9 @@ public sealed class IntradayCarryForward
 
         var carriedFromVanished = carried.Count - carriedFromMissing;
 
-        // 三、排程沿用：這一輪沒排到的代號沿用最後一次收到的報價，超過上限就不補。
-        foreach (var entry in scheduled)
-        {
-            if (capturedAt - entry.FreshAt <= MaxAge)
-            {
-                carried.Add(entry.Quote);
-            }
-        }
+        // 三、排程沿用：這一輪沒排到的代號一律沿用最後一次收到的報價，並帶著報價時間；超過上限的只多記一筆。
+        carried.AddRange(scheduled.Select(AsOf));
+        var scheduledInTime = scheduled.Count(entry => capturedAt - entry.FreshAt <= MaxAge);
 
         LastReport = new CarryReport(
             stillMissing.Length,
@@ -262,9 +257,74 @@ public sealed class IntradayCarryForward
             vanished.Length,
             carriedFromVanished,
             scheduled.Length,
-            carried.Count - carriedFromMissing - carriedFromVanished);
+            scheduledInTime);
 
         return carried.Count == 0 ? fresh : [.. fresh, .. carried];
+    }
+
+    /// <summary>
+    /// 收下發布之後才問到的冷門股報價：只更新「最後一次收到的報價」，下一次發布時由
+    /// <see cref="Complete"/> 當成排程沿用帶上去。
+    /// </summary>
+    public void Absorb(string group, DateOnly tradeDate, DateTimeOffset receivedAt, IReadOnlyList<IntradayQuote> quotes)
+    {
+        ResetOnNewTradeDate(tradeDate);
+
+        if (!groups.TryGetValue(group, out var latest))
+        {
+            groups[group] = latest = new Dictionary<string, (IntradayQuote, DateTimeOffset)>(StringComparer.Ordinal);
+        }
+
+        var streaks = failureStreaks.GetValueOrDefault(group);
+
+        foreach (var quote in quotes)
+        {
+            latest[quote.Ticker] = (quote, receivedAt);
+            streaks?.Remove(quote.Ticker);
+        }
+    }
+
+    /// <summary>
+    /// 盤中換棒：把今天已發布的快照放回來當「最後一次收到的報價」，已經有報價的代號不動。
+    /// 快照裡的基準價與漲跌已經用權息規則換算過，要先還原成 MIS 的昨收，後面重算一次才不會重複換算。
+    /// </summary>
+    public int Seed(string group, DateOnly tradeDate, IEnumerable<IntradayQuote> quotes, DateTimeOffset snapshotAt)
+    {
+        ResetOnNewTradeDate(tradeDate);
+        var known = groups.GetValueOrDefault(group);
+        var seeded = 0;
+
+        foreach (var quote in quotes.Where(quote => known?.ContainsKey(quote.Ticker) != true).ToArray())
+        {
+            Absorb(group, tradeDate, quote.QuotedAt ?? snapshotAt, [WithoutAdjustment(quote)]);
+            seeded++;
+        }
+
+        return seeded;
+    }
+
+    private static IntradayQuote AsOf((IntradayQuote Quote, DateTimeOffset FreshAt) entry)
+        => entry.Quote with { QuotedAt = entry.FreshAt };
+
+    private static IntradayQuote WithoutAdjustment(IntradayQuote quote)
+    {
+        var reference = quote.RawPreviousClose ?? quote.ReferencePrice;
+
+        return quote with
+        {
+            QuotedAt = null,
+            ReferencePrice = reference,
+            ChangePercent = reference is > 0m && quote.Price is { } price
+                ? decimal.Round((price - reference.Value) / reference.Value * 100m, 2)
+                : null,
+            WeeklyChangePercent = null,
+            MonthlyChangePercent = null,
+            YearToDateChangePercent = null,
+            WeeklyFromListing = false,
+            MonthlyFromListing = false,
+            YearToDateFromListing = false,
+            AdjustmentFactor = null
+        };
     }
 }
 
@@ -324,12 +384,13 @@ internal readonly record struct IntradayStockCoverage(
     /// <summary>熱門層整批失敗超過這個比例就通知。</summary>
     internal const double HotLossWarningShare = 0.1;
 
-    /// <summary>沒排到又超過沿用上限而沒補的檔數，超過清單的這個比例就通知（正常應為 0）。</summary>
+    /// <summary>報價超過沿用上限還沒更新的檔數，超過清單的這個比例就通知（正常應為 0）。</summary>
     internal const double ExpiredWarningShare = 0.01;
 
     private int AskedCount => Asked > 0 ? Asked : Requested;
 
-    internal bool HasMinimumQuotes => Requested > 0 && Available >= Math.Ceiling(Requested * MinimumQuoteShare);
+    // 過期的冷門股仍留在快照裡，但不能算成「有報價」：全市場成交額偏舊，不該寫進校準用的量能曲線。
+    internal bool HasMinimumQuotes => Requested > 0 && Available - Carry.Expired >= Math.Ceiling(Requested * MinimumQuoteShare);
     internal bool HasExcessiveBatchLoss => Carry.Missing > AskedCount * MisIntradayClient.BatchLossWarningShare;
     internal bool HasExcessiveHotLoss => HotAsked > 0 && HotMissing > HotAsked * HotLossWarningShare;
     internal bool HasExpiredQuotes => Carry.Expired > Requested * ExpiredWarningShare;

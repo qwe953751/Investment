@@ -431,6 +431,79 @@ public class MisIntradayFailureToleranceTests
         Assert.Equal(1, handler.CallsFor(channels => channels.Contains(universe[100].Ticker, StringComparison.Ordinal)));
     }
 
+    // ───────── 2026-12-22：熱門股最多重試一次；冷門股在發布後問，到點就停 ─────────
+
+    [Theory]
+    [InlineData(false, 3)]
+    [InlineData(true, 2)]
+    public async Task 分層輪的熱門股每批最多重試一次(bool retryOnce, int attempts)
+    {
+        var universe = StockUniverse(300);
+        var target = universe[200].Ticker;
+        var handler = new ScriptedHandler(channels => channels.Contains(target, StringComparison.Ordinal) ? Reply.Blank : Reply.Ok);
+
+        var snapshot = await NewClient(handler).GetQuotesAsync(universe, default, retryOnce);
+
+        Assert.Equal(attempts, handler.CallsFor(channels => channels.Contains(target, StringComparison.Ordinal)));
+        Assert.Contains(snapshot.MissingTickers, item => item.Ticker == target);
+    }
+
+    [Fact]
+    public async Task 冷門股依序問完_失敗的批次只試一次並交給之後的輪次()
+    {
+        var stocks = StockUniverse(300).Select(item => new IntradayColdTicker(item.Market, item.Ticker, StockKind.CommonStock));
+        IntradayColdTicker[] cold = [new(Market.Twse, "0050", StockKind.Etf), .. stocks];
+        var target = cold[1].Ticker;
+        var handler = new ScriptedHandler(channels => channels.Contains(target, StringComparison.Ordinal) ? Reply.Blank : Reply.Ok);
+        var batches = new List<IntradayColdBatch>();
+
+        var left = await NewClient(handler).CollectColdAsync(cold, TimeSpan.FromSeconds(30), batches.Add);
+
+        Assert.Equal(0, left);
+        Assert.Equal([StockKind.Etf, StockKind.CommonStock, StockKind.CommonStock], batches.Select(batch => batch.Kind));
+        Assert.Equal(cold.Select(item => item.Ticker), batches.SelectMany(batch => batch.Asked).Select(item => item.Ticker));
+        Assert.Equal(1, handler.CallsFor(channels => channels.Contains(target, StringComparison.Ordinal)));
+        Assert.Null(batches[1].TradeDate);
+        Assert.Empty(batches[1].Quotes);
+        Assert.Equal(new DateOnly(2026, 10, 6), batches[2].TradeDate);
+        Assert.Equal(StockKind.Etf, Assert.Single(batches[0].Quotes).Kind);
+    }
+
+    /// <summary>MIS 卡住時，冷門階段到點就要取消正在等的請求，不能拖到下一輪熱門股。</summary>
+    [Fact]
+    public async Task 冷門股到點就中斷_還在等的那批留到下一輪()
+    {
+        var cold = StockUniverse(300)
+            .Select(item => new IntradayColdTicker(item.Market, item.Ticker, StockKind.CommonStock)).ToArray();
+        var batches = new List<IntradayColdBatch>();
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+
+        var left = await NewClient(new StuckHandler()).CollectColdAsync(cold, TimeSpan.FromMilliseconds(200), batches.Add);
+
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(5), $"花了 {watch.Elapsed.TotalSeconds:0.0} 秒才停。");
+        Assert.Equal(cold.Length, left);
+        Assert.Empty(batches);
+    }
+
+    [Fact]
+    public async Task 沒有剩餘時間時一批都不送()
+    {
+        var handler = new ScriptedHandler(_ => Reply.Ok);
+        IntradayColdTicker[] cold = [new(Market.Twse, "1101", StockKind.CommonStock)];
+
+        Assert.Equal(1, await NewClient(handler).CollectColdAsync(cold, TimeSpan.Zero, _ => { }));
+        Assert.Equal(0, handler.CallsFor(_ => true));
+    }
+
+    private sealed class StuckHandler : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            throw new InvalidOperationException("不會走到這裡。");
+        }
+    }
+
     private static MisIntradayClient NewClient(HttpMessageHandler handler) => new(
         new HttpClient(handler),
         NullLogger<MisIntradayClient>.Instance)

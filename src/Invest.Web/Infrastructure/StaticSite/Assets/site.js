@@ -11881,7 +11881,8 @@ function chooseAssetTwQuote(ticker) {
     const isEmerging = String(row.market ?? '').toUpperCase() === 'EMERGING';
     const capturedIso = String(
         (!isEmerging && intradaySummary.listed_captured_at) || intradaySummary.captured_at);
-    const quoteTime = TAIPEI_CLOCK.format(new Date(capturedIso));
+    // 這一輪沒問到、沿用先前報價的，時間用那筆報價自己的（quoted_at）。
+    const quoteTime = String(row.quoted_at ?? '').slice(0, 5) || TAIPEI_CLOCK.format(new Date(capturedIso));
     const closeMinutes = parseHourMinute(schedule?.intradayEnd ?? '13:35');
 
     return {
@@ -26145,6 +26146,14 @@ function appendRankingCell(tr, row, column, options = {}) {
             mark.dataset.hint = MARKET_MARK_HINT[marketMark] ?? '';
             td.append(mark);
         }
+
+        if (column.key === 'close' && row.quoteTime) {
+            const time = document.createElement('span');
+            time.className = 'quote-time';
+            time.textContent = row.quoteTime;
+            time.dataset.hint = `這是 ${row.quoteTime} 的報價。成交值較小的個股輪流更新，還沒輪到時保留最後一次的價格。`;
+            td.append(time);
+        }
     }
 
     tr.append(td);
@@ -28829,6 +28838,23 @@ function intradayLiveKLine(row, summary) {
 // （C# 的 IntradayAdjustment／PricePerformanceCalculator）；瀏覽器不再拿前一天的盤後檔自己推導基準，
 // 那樣會在除權息日算出錯的週漲跌。資料庫備援路徑沒有這些欄位，對應的欄位就是 null（畫面顯示 —），
 // 不退回錯的數字。
+//
+// quoted_at 是沿用先前報價的個股才有的欄位（台北時間 HH:mm:ss）：收集器先發布熱門股，冷門股輪流問，
+// 這一輪沒問到的保留最後報價（2026-12-22）。
+const INTRADAY_QUOTE_AGE_MINUTES = 2;
+
+// 要標示在價格旁的報價時間；不必標示時回傳空字串。跟快照時間差不到一輪（2 分鐘）的不標，
+// 收盤（13:30）後問到的已經是收盤價，也不標。
+function intradayQuoteTimeLabel(row, summary) {
+    const quotedAt = String(row?.quoted_at ?? '');
+    if (!/^\d{2}:\d{2}:\d{2}$/.test(quotedAt) || quotedAt >= '13:30:00') return '';
+
+    const capturedAt = new Date(summary?.listed_captured_at || summary?.captured_at);
+    const quoted = new Date(`${summary?.trade_date}T${quotedAt}+08:00`);
+
+    return capturedAt - quoted >= INTRADAY_QUOTE_AGE_MINUTES * 60_000 ? quotedAt.slice(0, 5) : '';
+}
+
 function mapIntradayRows(raw, summary, includeEstimate = false) {
     const fraction = turnoverFraction(summary.captured_at);
     const estimable = fraction !== null && fraction >= INTRADAY_TURNOVER_MIN_FRACTION;
@@ -28852,6 +28878,7 @@ function mapIntradayRows(raw, summary, includeEstimate = false) {
         weeklyFromListing: row.weekly_from_listing === true,
         yearToDateFromListing: row.year_to_date_from_listing === true,
         close: missing(row.price) ? null : Number(row.price),
+        quoteTime: intradayQuoteTimeLabel(row, summary),
         liveKLine: intradayLiveKLine(row, summary)
     }));
 }
@@ -29938,6 +29965,7 @@ function buildEtfIntradayRows(catalog, liveRows, tradeDate, suspended = null) {
             weeklyFromListing: live?.weeklyFromListing === true,
             yearToDateFromListing: live?.yearToDateFromListing === true,
             tradingValue: live?.value ?? null,
+            quoteTime: live?.quoteTime ?? '',
             quoteDate: tradeDate,
             liveKLine: live?.liveKLine ?? null
         };

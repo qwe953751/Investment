@@ -7,9 +7,8 @@ using Xunit.Abstractions;
 namespace Invest.Web.Tests;
 
 /// <summary>
-/// 分層抓取（2026-12-18 使用者定案）：熱門個股前 300、ETF 前 100、六碼 TDR、所有使用者持倉、
-/// 大漲大跌與可能停牌的代號每輪都問；冷門股輪流問，任何一檔不得超過 20 分鐘沒問到（2026-12-21 由 15 改 20）。
-/// MIS 慢到做不到時熱門層優先、不再整輪全問（2026-12-21）。
+/// 分層抓取（2026-12-22 使用者定案）：熱門個股前 300、ETF 前 100、六碼 TDR、所有使用者持倉、
+/// 大漲大跌與可能停牌的代號每輪都在發布前問；冷門股在發布之後才問、到點就停，不能卡住熱門股。
 /// </summary>
 public class IntradayRefreshPlannerTests(ITestOutputHelper output)
 {
@@ -28,17 +27,18 @@ public class IntradayRefreshPlannerTests(ITestOutputHelper output)
     private static readonly (Market Market, string Ticker)[] Tdrs =
         [.. Enumerable.Range(0, 6).Select(i => (Market.Twse, $"91{i:0000}"))];
 
+    private static readonly Dictionary<string, int> Ranks = Stocks.Select((item, index) => (item.Ticker, index))
+        .Concat(Etfs.Select((item, index) => (item.Ticker, index)))
+        .ToDictionary(item => item.Ticker, item => item.index);
+
     private static readonly IReadOnlySet<string> NoHoldings = new HashSet<string>();
 
-    [Theory]
-    [InlineData(8, 58)]
-    [InlineData(13, 30)]
-    [InlineData(13, 33)]
-    public void 盤前與收盤一律全市場都問(int hour, int minute)
+    [Fact]
+    public void 盤前一律全市場都問()
     {
         var planner = Warmed();
 
-        var plan = planner.Plan(At(hour, minute), Stocks, Etfs, Tdrs, NoHoldings);
+        var plan = planner.Plan(At(8, 58), Stocks, Etfs, Tdrs, NoHoldings);
 
         Assert.True(plan.Full);
         Assert.Equal(Stocks.Length + Etfs.Length + Tdrs.Length, plan.Total);
@@ -55,9 +55,9 @@ public class IntradayRefreshPlannerTests(ITestOutputHelper output)
         Assert.Equal("分層抓取已關閉", plan.Reason);
     }
 
-    /// <summary>每一棒的第一輪（換棒重啟）手上沒有任何報價，所有代號都沒問過，一律全問。</summary>
+    /// <summary>換棒後又讀不到今天已發布的快照：手上沒有東西可以沿用，只能先問完全市場。</summary>
     [Fact]
-    public void 從來沒問過的代號一律排入所以換棒後第一輪全問()
+    public void 手上沒有任何報價可以沿用時第一輪全問()
     {
         var planner = new IntradayRefreshPlanner(enabled: true);
 
@@ -65,7 +65,8 @@ public class IntradayRefreshPlannerTests(ITestOutputHelper output)
 
         Assert.True(plan.Full);
         Assert.Equal(Stocks.Length, plan.Stocks.Count);
-        Assert.Null(plan.RequestedStocks(Stocks));
+        Assert.Empty(plan.Cold);
+        Assert.Null(plan.Requested(plan.Stocks));
     }
 
     [Fact]
@@ -77,17 +78,158 @@ public class IntradayRefreshPlannerTests(ITestOutputHelper output)
 
         Assert.False(plan.Full);
         // 測試資料的成交值依代號遞減：前 300 檔個股、前 100 檔 ETF 是熱門。
-        Assert.Equal(IntradayRefreshPlanner.HotStockCount, plan.StockHotCount);
-        Assert.Equal(
-            Stocks.Take(IntradayRefreshPlanner.HotStockCount).Select(item => item.Ticker).ToHashSet(),
-            plan.Stocks.Take(plan.StockHotCount).Select(item => item.Ticker).ToHashSet());
-        Assert.Equal(
-            Etfs.Take(IntradayRefreshPlanner.HotEtfCount).Select(item => item.Ticker),
-            plan.Etfs.Take(IntradayRefreshPlanner.HotEtfCount).Select(item => item.Ticker));
-        Assert.Equal(Tdrs.Length, plan.Tdrs.Count);
-        Assert.Equal(IntradayRefreshPlanner.HotStockCount + IntradayRefreshPlanner.HotEtfCount + Tdrs.Length, plan.HotCount);
-        Assert.True(plan.SkippedCount > 0);
-        Assert.NotNull(plan.RequestedStocks(Stocks));
+        Assert.Equal(Stocks.Take(IntradayRefreshPlanner.HotStockCount), plan.Stocks);
+        Assert.Equal(Etfs.Take(IntradayRefreshPlanner.HotEtfCount), plan.Etfs);
+        Assert.Equal(Tdrs, plan.Tdrs);
+        Assert.NotNull(plan.Requested(plan.Stocks));
+
+        // 冷門股一檔都不在發布前的清單裡，全部排在發布之後。
+        Assert.Equal(Stocks.Length + Etfs.Length + Tdrs.Length - plan.Total, plan.Cold.Count);
+        var hot = plan.Stocks.Concat(plan.Etfs).Concat(plan.Tdrs).Select(item => item.Ticker).ToHashSet();
+        Assert.DoesNotContain(plan.Cold, item => hot.Contains(item.Ticker));
+    }
+
+    /// <summary>發布前要問的檔數不能隨冷門股變舊而增加——12/22 就是因此排到 1,432 檔、拖了 11 分半。</summary>
+    [Fact]
+    public void 冷門股再舊也不會加進發布前要問的清單()
+    {
+        var planner = Warmed();
+        var now = At(9, 2);
+        var expected = planner.Plan(now, Stocks, Etfs, Tdrs, NoHoldings).Total;
+
+        for (var round = 0; round < 12; round++)
+        {
+            var plan = planner.Plan(now, Stocks, Etfs, Tdrs, NoHoldings);
+            Assert.False(plan.Full);
+            Assert.Equal(expected, plan.Total);
+            ServeHot(planner, plan, now);
+            now = now.AddMinutes(5);
+        }
+    }
+
+    [Fact]
+    public void 沒問完的冷門股下一輪從最久沒更新的接著問()
+    {
+        var planner = Warmed();
+        var first = planner.Plan(At(9, 2), Stocks, Etfs, Tdrs, NoHoldings);
+        var asked = first.Cold.Take(100).ToArray();
+        ServeCold(planner, asked, At(9, 3));
+
+        var second = planner.Plan(At(9, 4), Stocks, Etfs, Tdrs, NoHoldings);
+
+        Assert.Equal(first.Cold.Skip(100).Take(100), second.Cold.Take(100));
+        Assert.Equal(asked, second.Cold.TakeLast(100));
+    }
+
+    /// <summary>失敗的不算問過，但要讓其他冷門股先問，不能每輪都卡在同一批。</summary>
+    [Fact]
+    public void 讀取失敗的冷門股排到其他冷門股後面()
+    {
+        var planner = Warmed();
+        var first = planner.Plan(At(9, 2), Stocks, Etfs, Tdrs, NoHoldings);
+        var failed = first.Cold.Take(50).ToArray();
+        var asked = failed.Select(item => (item.Market, item.Ticker)).ToArray();
+        planner.ObserveCold(Day, At(9, 3), asked, [], asked);
+
+        var second = planner.Plan(At(9, 4), Stocks, Etfs, Tdrs, NoHoldings);
+
+        Assert.Equal(failed.ToHashSet(), second.Cold.TakeLast(50).ToHashSet());
+        Assert.Equal(At(9, 4) - At(8, 58), second.OldestColdAge);
+    }
+
+    [Fact]
+    public void 沒讀到的熱門股在發布後優先補問()
+    {
+        var plan = Warmed().Plan(At(9, 2), Stocks, Etfs, Tdrs, NoHoldings);
+
+        var after = plan.AfterPublish(new HashSet<string> { "1005", "00601" });
+
+        Assert.Equal(["1005", "00601"], after.Take(2).Select(item => item.Ticker));
+        Assert.Equal([StockKind.CommonStock, StockKind.Etf], after.Take(2).Select(item => item.Kind));
+        Assert.Equal(plan.Cold, after.Skip(2));
+    }
+
+    /// <summary>盤中換棒讀得到今天的快照：第一輪就只等熱門股，停牌的代號也要每輪都問。</summary>
+    [Fact]
+    public void 換棒後接續已發布的快照第一輪就分層()
+    {
+        var planner = new IntradayRefreshPlanner(enabled: true);
+        var quotes = Stocks.Concat(Etfs).Concat(Tdrs).Where(item => item.Ticker != "2950")
+            .Select(item => Quote(item.Ticker) with { QuotedAt = item.Ticker == "2940" ? At(10, 2) : null });
+        planner.Seed(Day, quotes, ["2950"], At(10, 20));
+
+        var plan = planner.Plan(At(10, 30), Stocks, Etfs, Tdrs, NoHoldings);
+
+        Assert.False(plan.Full);
+        Assert.Contains("2950", plan.Stocks.Select(item => item.Ticker));
+        Assert.Equal("2940", plan.Cold[0].Ticker);
+        Assert.Equal(TimeSpan.FromMinutes(28), plan.OldestColdAge);
+    }
+
+    // ───────── 收盤：熱門股收盤價先發布，每一檔都問過收盤價才收工 ─────────
+
+    [Fact]
+    public void 收盤先發布熱門股再補冷門股_全部問到才收工()
+    {
+        var planner = Warmed();
+
+        // 13:30 的一輪：同樣只等熱門股。13:33 前問到的還不算收盤價。
+        var early = planner.Plan(At(13, 30), Stocks, Etfs, Tdrs, NoHoldings);
+        Assert.False(early.Full);
+        ServeHot(planner, early, At(13, 30));
+        planner.MarkPublished(early, At(13, 30));
+        ServeCold(planner, early.Cold, At(13, 32));
+        Assert.True(planner.ClosingPending(Day, At(13, 36)));
+
+        var hot = planner.Plan(At(13, 34), Stocks, Etfs, Tdrs, NoHoldings);
+        Assert.Equal(early.Total, hot.Total);
+        ServeHot(planner, hot, At(13, 34));
+        planner.MarkPublished(hot, At(13, 34));
+        ServeCold(planner, hot.Cold.Take(500), At(13, 35));
+
+        // 熱門股收盤價已發布：不再重問，只發布剛補到的，繼續補剩下的。
+        Assert.True(planner.ClosingPending(Day, At(13, 36)));
+        var rest = planner.Plan(At(13, 36), Stocks, Etfs, Tdrs, NoHoldings);
+        Assert.Equal(0, rest.Total);
+        Assert.False(rest.Full);
+        Assert.Equal(hot.Cold.Count - 500, rest.Cold.Count);
+        planner.MarkPublished(rest, At(13, 36));
+        ServeCold(planner, rest.Cold, At(13, 38));
+
+        // 全部問到了，但還沒發布：要再跑一輪才能收工。
+        Assert.Equal(0, planner.ClosingRemaining(At(13, 38)));
+        Assert.True(planner.ClosingPending(Day, At(13, 38)));
+        var last = planner.Plan(At(13, 38), Stocks, Etfs, Tdrs, NoHoldings);
+        Assert.Empty(last.Cold);
+        planner.MarkPublished(last, At(13, 38));
+        Assert.False(planner.ClosingPending(Day, At(13, 39)));
+    }
+
+    /// <summary>舊版的漏洞：前一輪拖過 13:35，就看到「已過收盤時間」而不收最後一輪。</summary>
+    [Fact]
+    public void 前一輪拖過一點三十五分仍要收最後一輪_最晚到一點五十分()
+    {
+        var planner = Warmed();
+        planner.Plan(At(13, 28), Stocks, Etfs, Tdrs, NoHoldings);
+
+        Assert.True(planner.ClosingPending(Day, At(13, 41)));
+        Assert.False(planner.ClosingPending(Day, At(13, 50)));
+        // 今天沒有開盤（資料停在前一個交易日）就不必等收盤價。
+        Assert.False(planner.ClosingPending(Day.AddDays(1), At(13, 41)));
+        Assert.False(new IntradayRefreshPlanner(enabled: false).ClosingPending(Day, At(13, 41)));
+    }
+
+    [Theory]
+    [InlineData("10:00:00", "10:00:40", "10:02:00")] // 趕得上：用完這一輪剩下的時間
+    [InlineData("09:59:59", "10:01:00", "10:02:00")] // 剛好剩 60 秒
+    [InlineData("10:00:00", "10:01:20", "10:03:00")] // 剩不到 60 秒：給滿再對齊整分鐘
+    [InlineData("10:00:00", "10:04:00", "10:05:00")] // 已經超時
+    [InlineData("10:00:00", "10:04:10", "10:06:00")]
+    public void 冷門股至少分到六十秒而且到整分鐘就停(string started, string published, string until)
+    {
+        DateTimeOffset On(string clock) => new(Day.ToDateTime(TimeOnly.Parse(clock)), Taipei);
+
+        Assert.Equal(On(until), CollectionSchedule.ColdPhaseEnd(On(started), On(published)));
     }
 
     /// <summary>使用者要求：所有資產持有的標的每一輪都要問，不論成交值排第幾。</summary>
@@ -101,14 +243,14 @@ public class IntradayRefreshPlannerTests(ITestOutputHelper output)
         for (var round = 0; round < 20; round++)
         {
             var plan = planner.Plan(now, Stocks, Etfs, Tdrs, holdings);
-            var hot = plan.Stocks.Take(plan.StockHotCount).Concat(plan.Etfs).Select(item => item.Ticker).ToHashSet();
+            var hot = plan.Stocks.Concat(plan.Etfs).Select(item => item.Ticker).ToHashSet();
 
             Assert.Contains("2999", hot);
             Assert.Contains("1999", hot);
-            Assert.Contains("00899", plan.Etfs.Take(IntradayRefreshPlanner.HotEtfCount + 1).Select(item => item.Ticker));
+            Assert.Contains("00899", hot);
             Assert.Equal(3, plan.HoldingCount);
 
-            Serve(planner, plan, now);
+            ServeHot(planner, plan, now);
             now = now.AddMinutes(2);
         }
     }
@@ -119,7 +261,7 @@ public class IntradayRefreshPlannerTests(ITestOutputHelper output)
         var planner = Warmed(changeOf: ticker => ticker == "2900" ? -6.2m : ticker == "2901" ? 4.9m : 0m);
 
         var plan = planner.Plan(At(9, 2), Stocks, Etfs, Tdrs, NoHoldings);
-        var hot = plan.Stocks.Take(plan.StockHotCount).Select(item => item.Ticker).ToHashSet();
+        var hot = plan.Stocks.Select(item => item.Ticker).ToHashSet();
 
         Assert.Contains("2900", hot);
         Assert.DoesNotContain("2901", hot);
@@ -136,38 +278,7 @@ public class IntradayRefreshPlannerTests(ITestOutputHelper output)
 
         var plan = planner.Plan(At(9, 2), Stocks, Etfs, Tdrs, NoHoldings);
 
-        Assert.Contains("2950", plan.Stocks.Take(plan.StockHotCount).Select(item => item.Ticker));
-    }
-
-    /// <summary>整批失敗不算問過：下一輪照年齡排，不能因為失敗就被當成剛更新。</summary>
-    [Fact]
-    public void 整批失敗的代號不算問過()
-    {
-        var planner = Warmed();
-        var now = At(9, 2);
-        var plan = planner.Plan(now, Stocks, Etfs, Tdrs, NoHoldings);
-        var cold = plan.Stocks.Skip(plan.StockHotCount).ToArray();
-        Assert.NotEmpty(cold);
-
-        planner.Observe(Day, now, plan.Stocks, [], cold);
-
-        var next = planner.Plan(now.AddMinutes(2), Stocks, Etfs, Tdrs, NoHoldings);
-        // 失敗的那些仍是最久沒更新的，下一輪排在冷門最前面。
-        Assert.Equal(
-            cold.Select(item => item.Ticker).Take(10),
-            next.Stocks.Skip(next.StockHotCount).Select(item => item.Ticker).Take(10));
-    }
-
-    [Fact]
-    public void 盤前的全市場輪次不拿來估開盤後的速度()
-    {
-        var planner = new IntradayRefreshPlanner(enabled: true);
-
-        planner.RecordRound(At(8, 58), 2300, TimeSpan.FromSeconds(50));
-        Assert.Equal(IntradayRefreshPlanner.InitialSymbolsPerSecond, planner.SymbolsPerSecond);
-
-        planner.RecordRound(At(9, 10), 1000, TimeSpan.FromSeconds(200));
-        Assert.Equal((IntradayRefreshPlanner.InitialSymbolsPerSecond + 5) / 2, planner.SymbolsPerSecond);
+        Assert.Contains("2950", plan.Stocks.Select(item => item.Ticker));
     }
 
     /// <summary>09:00 那輪常在 08:59:59.98 醒來，今天的成交值也全是 0：仍要分層，並用前一日成交值排熱門。</summary>
@@ -178,17 +289,15 @@ public class IntradayRefreshPlannerTests(ITestOutputHelper output)
         var quotes = Stocks.Concat(Etfs).Concat(Tdrs)
             .Select(item => Quote(item.Ticker) with { EstimatedTradingValue = 0m }).ToArray();
         planner.Observe(Day, At(8, 58), [.. Stocks, .. Etfs, .. Tdrs], quotes, []);
-        planner.RecordRound(At(9, 0), 1000, TimeSpan.FromSeconds(50));
         planner.SeedPreviousDay(Stocks.Select((item, index) => (item.Ticker, Value: (decimal)index))
             .ToDictionary(item => item.Ticker, item => item.Value));
 
         var plan = planner.Plan(At(8, 59, 59).AddMilliseconds(980), Stocks, Etfs, Tdrs, NoHoldings);
         Assert.False(plan.Full);
-        Assert.Equal(IntradayRefreshPlanner.HotStockCount, plan.StockHotCount);
-        Assert.Equal(Stocks[^1].Ticker, plan.Stocks[plan.StockHotCount - 1].Ticker);
+        Assert.Equal(Stocks.TakeLast(IntradayRefreshPlanner.HotStockCount), plan.Stocks);
 
         // 09:30 起只看今天的成交值。
-        Assert.Equal(0, planner.Plan(At(9, 30), Stocks, Etfs, Tdrs, NoHoldings).StockHotCount);
+        Assert.Empty(planner.Plan(At(9, 30), Stocks, Etfs, Tdrs, NoHoldings).Stocks);
     }
 
     /// <summary>來得及就照 2 分鐘格子，超時只等到下一個整分鐘；盤前維持原本的規則。</summary>
@@ -204,61 +313,6 @@ public class IntradayRefreshPlannerTests(ITestOutputHelper output)
         Assert.Equal(At(10, 6), new IntradayRefreshPlanner(enabled: false).NextRound(early, At(10, 4, 10)));
     }
 
-    /// <summary>MIS 整輪失敗時沒有記到 MIS 時間，不能把失敗等待算成「其他工作」，否則之後會排得太少。</summary>
-    [Fact]
-    public void MIS整輪失敗不影響其他工作的估計()
-    {
-        var planner = Warmed();
-        planner.Plan(At(9, 2), Stocks, Etfs, Tdrs, NoHoldings);
-        planner.RecordRoundEnd(At(9, 5));
-
-        Assert.Equal(TimeSpan.Zero, planner.Overhead);
-    }
-
-    /// <summary>
-    /// 2026-12-21 使用者定案：MIS 慢到冷門股排不進 20 分鐘時，不再整輪全問（舊版那天一輪拖到 21 分鐘），
-    /// 熱門層照問，冷門股只問 10 分鐘內排得下的最舊那些。
-    /// </summary>
-    [Fact]
-    public void MIS慢到冷門股排不完時熱門層優先而不是整輪全問()
-    {
-        var planner = Warmed();
-        var holdings = new HashSet<string> { "2999" };
-        for (var i = 0; i < 6; i++)
-        {
-            planner.RecordRound(At(9, 0), 1000, TimeSpan.FromSeconds(500));
-        }
-
-        var plan = planner.Plan(At(9, 6), Stocks, Etfs, Tdrs, holdings);
-
-        Assert.False(plan.Full);
-        Assert.True(plan.Slow);
-        Assert.Contains("熱門層優先", plan.Reason);
-        var asked = plan.Stocks.Select(item => item.Ticker).ToHashSet();
-        Assert.True(Stocks.Take(IntradayRefreshPlanner.HotStockCount).All(item => asked.Contains(item.Ticker)));
-        Assert.Contains("2999", asked);
-        Assert.True(plan.SkippedCount > 0);
-        // 每秒約 2 檔：10 分鐘的一輪排得下約 1,080 檔，扣掉熱門層之後才給冷門股。
-        Assert.InRange(plan.Total, plan.HotCount, (int)(planner.SymbolsPerSecond * IntradayRefreshPlanner.MaxTieredGap.TotalSeconds) + 1);
-    }
-
-    /// <summary>再慢也一樣：換棒後第一輪手上沒有任何報價，從沒問過的代號一律問，第一輪仍是全市場。</summary>
-    [Fact]
-    public void MIS很慢時從來沒問過的代號仍然一律問()
-    {
-        var planner = new IntradayRefreshPlanner(enabled: true);
-        for (var i = 0; i < 6; i++)
-        {
-            planner.RecordRound(At(9, 0), 1000, TimeSpan.FromSeconds(1000));
-        }
-
-        var plan = planner.Plan(At(10, 30), Stocks, Etfs, Tdrs, NoHoldings);
-
-        Assert.True(plan.Full);
-        Assert.False(plan.Slow);
-        Assert.Equal(Stocks.Length + Etfs.Length + Tdrs.Length, plan.Total);
-    }
-
     /// <summary>分層輪的發布分母就是這輪每一檔都問了的核心熱門個股（成交值前段與持倉），不含冷門股。</summary>
     [Fact]
     public void 分層輪的發布門檻只看核心熱門個股()
@@ -267,13 +321,13 @@ public class IntradayRefreshPlannerTests(ITestOutputHelper output)
         var holdings = new HashSet<string> { "2999" };
 
         var plan = planner.Plan(At(10, 0), Stocks, Etfs, Tdrs, holdings);
-        var gate = planner.PublishGateStocks(plan, At(10, 0), Stocks, holdings);
+        var gate = planner.PublishGateStocks(plan, Stocks, holdings);
 
         Assert.False(plan.Full);
         Assert.Equal(IntradayRefreshPlanner.HotStockCount + 1, gate.Count);
         Assert.Contains("2999", gate);
         Assert.DoesNotContain(Stocks[IntradayRefreshPlanner.HotStockCount].Ticker, gate);
-        var askedHot = plan.Stocks.Take(plan.StockHotCount).Select(item => item.Ticker).ToHashSet();
+        var askedHot = plan.Stocks.Select(item => item.Ticker).ToHashSet();
         Assert.True(gate.All(askedHot.Contains));
     }
 
@@ -295,7 +349,7 @@ public class IntradayRefreshPlannerTests(ITestOutputHelper output)
         var received = plan.Stocks.Skip(50).ToArray();
         planner.Observe(Day, At(10, 30), plan.Stocks, [.. received.Select(item => Quote(item.Ticker))], failed);
 
-        var gate = planner.PublishGateStocks(plan, At(10, 30), Stocks, NoHoldings);
+        var gate = planner.PublishGateStocks(plan, Stocks, NoHoldings);
 
         Assert.True(failed.All(item => gate.Contains(item.Ticker)));
     }
@@ -315,75 +369,106 @@ public class IntradayRefreshPlannerTests(ITestOutputHelper output)
         Assert.Equal(expected, IntradayRefreshPlanner.IsEnabled(configuration));
     }
 
+    /// <summary>2026-12-22 實測：（開盤後第幾分鐘起，MIS 每秒答幾檔）。</summary>
+    private static readonly (int Minute, double Rate)[] SpeedsOn1222 =
+    [
+        (0, 3.5), (7, 1.6), (16, 2.1), (32, 2.3), (44, 4.2), (50, 4.8), (56, 5.7), (60, 2.2), (68, 3.3), (78, 2.6),
+        (98, 4.0), (105, 4.9), (110, 4.0), (115, 8.8), (120, 5.5), (123, 3.9), (127, 6.8), (130, 3.0), (135, 5.8),
+        (139, 9.8), (141, 4.5), (144, 8.2), (146, 1.8), (153, 6.6), (156, 10.0), (160, 5.6), (163, 12.2), (165, 6.2),
+        (168, 2.6), (174, 7.3), (179, 2.5), (184, 4.1), (188, 8.0), (196, 9.5), (198, 4.7), (202, 3.5), (206, 5.5),
+        (210, 2.3), (216, 9.0), (226, 6.8), (229, 14.4), (231, 4.8), (234, 8.7), (240, 4.1), (244, 2.3), (250, 3.8),
+        (256, 2.1), (268, 4.6), (273, 22)
+    ];
+
     /// <summary>
-    /// 一整個交易時段的模擬：MIS 每秒只答 <paramref name="symbolsPerSecond"/> 檔（12/18 上午最慢約 4 檔、
-    /// 12/21 慢的 runner 約 2 檔），另有 5 秒其他工作，輪次照實際的時鐘規則走。熱門股每輪都要問到，
-    /// 平均間隔不超過 <paramref name="maxHotGapMinutes"/>；<paramref name="coldWithinLimit"/> 時任何一檔兩次問到之間
-    /// 不得超過 20 分鐘（以輪次開始時間計）。每秒 2 檔時物理上做不到，熱門層優先，冷門股可能超過上限。
+    /// 一整個交易時段的模擬：發布前只問熱門層，發布與其他工作 9 秒，之後照真正的時鐘規則問冷門股、到點就停。
+    /// 畫面上的資料最舊幾分鐘 = 下一次發布的時間 − 這一輪開始的時間；超過 10 分鐘網站才會出現黃條。
+    /// <paramref name="symbolsPerSecond"/> 為 0 代表用 2026-12-22 的實測速度重跑。
     /// </summary>
     [Theory]
-    [InlineData(2.0, 10.5, false)]
-    [InlineData(3.0, 10.0, true)]
-    [InlineData(4.0, 6.0, true)]
-    [InlineData(5.0, 4.0, true)]
-    [InlineData(9.0, 2.0, true)]
-    public void 整個交易時段熱門股每輪都問而且MIS夠快時冷門股都在二十分鐘內輪到(
-        double symbolsPerSecond, double maxHotGapMinutes, bool coldWithinLimit)
+    [InlineData(0, 10.0, 60)]
+    [InlineData(2.1, 10.0, 60)]
+    [InlineData(4.0, 6.0, 30)]
+    [InlineData(9.0, 4.0, 10)]
+    public void 整個交易時段熱門股不受冷門股拖累而且收盤前每一檔都問到(
+        double symbolsPerSecond, double maxShownAgeMinutes, double maxColdAgeMinutes)
     {
-        var planner = new IntradayRefreshPlanner(enabled: true);
-        var lastServed = new Dictionary<string, DateTimeOffset>();
-        var maxGap = TimeSpan.Zero;
-        var hotGaps = new List<TimeSpan>();
-        DateTimeOffset? previousRound = null;
-        var now = At(8, 58);
+        var planner = Warmed();
+        var open = At(9, 0);
+        var now = open;
+        var served = new Dictionary<string, DateTimeOffset>();
+        var coldAge = TimeSpan.Zero;
+        var publications = new List<(DateTimeOffset Started, DateTimeOffset Published)>();
 
-        while (TimeOnly.FromDateTime(now.DateTime) < IntradayRefreshPlanner.TieredUntil)
+        double Rate(DateTimeOffset at) => symbolsPerSecond > 0
+            ? symbolsPerSecond
+            : SpeedsOn1222.Last(entry => entry.Minute <= (at - open).TotalMinutes).Rate;
+
+        DateTimeOffset Ask(DateTimeOffset from, double count)
+        {
+            while (count > 0.001)
+            {
+                var step = Math.Min(5, count / Rate(from));
+                count -= step * Rate(from);
+                from = from.AddSeconds(step);
+            }
+
+            return from;
+        }
+
+        while (true)
         {
             var plan = planner.Plan(now, Stocks, Etfs, Tdrs, NoHoldings);
-            var asked = plan.Stocks.Concat(plan.Etfs).Concat(plan.Tdrs).ToArray();
+            Assert.False(plan.Full);
+            ServeHot(planner, plan, now);
+            var published = Ask(now, plan.Total).AddSeconds(9);
+            planner.MarkPublished(plan, now);
+            publications.Add((now, published));
 
-            foreach (var (_, ticker) in asked)
+            var until = CollectionSchedule.ColdPhaseEnd(now, published);
+            var clock = published;
+
+            foreach (var batch in plan.Cold.Chunk(50))
             {
-                if (lastServed.TryGetValue(ticker, out var previous) && now - previous > maxGap)
+                var done = Ask(clock, batch.Length).AddSeconds(0.3);
+
+                if (done > until)
                 {
-                    maxGap = now - previous;
+                    break;
                 }
 
-                lastServed[ticker] = now;
+                foreach (var item in batch)
+                {
+                    var before = served.GetValueOrDefault(item.Ticker, At(8, 58));
+                    coldAge = done - before > coldAge ? done - before : coldAge;
+                    served[item.Ticker] = done;
+                }
+
+                ServeCold(planner, batch, done);
+                clock = done;
             }
 
-            // 熱門的前 300 檔每輪都問。
-            Assert.Contains(Stocks[0].Ticker, asked.Select(item => item.Ticker));
-            Assert.Contains(Stocks[299].Ticker, asked.Select(item => item.Ticker));
+            now = until;
 
-            if (previousRound is { } before && TimeOnly.FromDateTime(before.DateTime) >= IntradayRefreshPlanner.TieredFrom)
+            if (TimeOnly.FromDateTime(now.DateTime) > CollectionSchedule.IntradayEnd && !planner.ClosingPending(Day, now))
             {
-                hotGaps.Add(now - before);
+                break;
             }
-
-            Serve(planner, plan, now);
-            // 盤前沒有成交，全市場一輪實測約 50 秒；開盤後才照 MIS 的速度算。
-            var elapsed = plan.Reason == "盤前"
-                ? TimeSpan.FromSeconds(50)
-                : TimeSpan.FromSeconds(asked.Length / symbolsPerSecond);
-            planner.RecordRound(now, asked.Length, elapsed);
-            var finished = now + elapsed + TimeSpan.FromSeconds(5);
-            planner.RecordRoundEnd(finished);
-            previousRound = now;
-            now = planner.NextRound(now, finished);
         }
 
-        Assert.Equal(Stocks.Length + Etfs.Length + Tdrs.Length, lastServed.Count);
-        output.WriteLine(
-            $"每秒 {symbolsPerSecond:0.0} 檔：熱門股平均 {hotGaps.Skip(5).Average(gap => gap.TotalMinutes):0.0} 分鐘一次、"
-            + $"任何一檔最久 {maxGap.TotalMinutes:0.0} 分鐘。");
-        if (coldWithinLimit)
+        var ages = publications.Zip(publications.Skip(1), (shown, next) => next.Published - shown.Started).ToArray();
+        output.WriteLine($"速度 {symbolsPerSecond:0.0}：發布 {publications.Count} 次、畫面資料最舊 {ages.Max().TotalMinutes:0.0} 分鐘、"
+            + $"超過 10 分鐘 {ages.Count(age => age > TimeSpan.FromMinutes(10))} 次；冷門股兩次問到最久隔 {coldAge.TotalMinutes:0.0} 分鐘；"
+            + $"最後一次發布 {publications[^1].Published:HH:mm:ss}、沒問到收盤價 {planner.ClosingRemaining(now)} 檔。");
+        Assert.True(ages.Max().TotalMinutes <= maxShownAgeMinutes, $"畫面最舊 {ages.Max().TotalMinutes:0.0} 分鐘。");
+        Assert.True(coldAge.TotalMinutes <= maxColdAgeMinutes, $"冷門股最久 {coldAge.TotalMinutes:0.0} 分鐘才再問到。");
+        Assert.True(TimeOnly.FromDateTime(now.DateTime) < IntradayRefreshPlanner.ClosingDeadline.AddMinutes(5));
+
+        // 收盤後 MIS 恢復正常速度（12/22 實測每秒約 22 檔）時，每一檔都要拿到收盤價。
+        if (symbolsPerSecond is 0 or > 5)
         {
-            Assert.True(maxGap <= IntradayCarryForward.MaxAge, $"最久 {maxGap.TotalMinutes:0.0} 分鐘才再問到。");
+            Assert.Equal(0, planner.ClosingRemaining(now));
         }
-        Assert.True(
-            hotGaps.Skip(5).Average(gap => gap.TotalMinutes) <= maxHotGapMinutes,
-            $"熱門股平均 {hotGaps.Skip(5).Average(gap => gap.TotalMinutes):0.0} 分鐘問一次。");
     }
 
     [Fact]
@@ -401,11 +486,11 @@ public class IntradayRefreshPlannerTests(ITestOutputHelper output)
         var planner = new IntradayRefreshPlanner(enabled: true);
         var t0 = At(8, 58);
         var plan = planner.Plan(t0, Stocks, Etfs, Tdrs, NoHoldings);
-        Serve(planner, plan, t0, changeOf);
+        ServeHot(planner, plan, t0, changeOf);
         return planner;
     }
 
-    private static void Serve(
+    private static void ServeHot(
         IntradayRefreshPlanner planner,
         IntradayRefreshPlan plan,
         DateTimeOffset at,
@@ -417,13 +502,15 @@ public class IntradayRefreshPlannerTests(ITestOutputHelper output)
         }
     }
 
+    private static void ServeCold(IntradayRefreshPlanner planner, IEnumerable<IntradayColdTicker> cold, DateTimeOffset at)
+    {
+        (Market, string)[] asked = [.. cold.Select(item => (item.Market, item.Ticker))];
+        planner.ObserveCold(Day, at, asked, [.. asked.Select(item => Quote(item.Item2))], []);
+    }
+
     private static IntradayQuote Quote(string ticker, decimal? change = 0m)
     {
-        var rank = Array.FindIndex(Stocks, item => item.Ticker == ticker);
-        if (rank < 0)
-        {
-            rank = Array.FindIndex(Etfs, item => item.Ticker == ticker);
-        }
+        var rank = Ranks.GetValueOrDefault(ticker, -1);
 
         return new IntradayQuote
         {

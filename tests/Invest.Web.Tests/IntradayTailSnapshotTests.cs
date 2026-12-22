@@ -62,6 +62,29 @@ public sealed class IntradayTailSnapshotTests
         return IntradaySnapshotPublisher.FromDocument(document, new DateOnly(2026, 10, 8));
     }
 
+    /// <summary>沿用先前報價的個股，報價時間要存進快照、讀回來也要一樣；這一輪問到的不帶這個欄位。</summary>
+    [Fact]
+    public void 報價時間寫進快照而且讀得回來()
+    {
+        var day = new DateOnly(2026, 10, 8);
+        var at = new DateTimeOffset(2026, 10, 8, 2, 5, 7, TimeSpan.Zero);
+        var snapshot = Load();
+        snapshot = snapshot with
+        {
+            Quotes = [.. snapshot.Quotes.Select(quote => quote.Ticker == "2330" ? quote with { QuotedAt = at } : quote)]
+        };
+
+        var json = JsonSerializer.Serialize(
+            IntradaySnapshotPublisher.ToDocument(1, snapshot, at.AddMinutes(20), null, null), Options);
+
+        Assert.Equal(1, json.Split("\"quoted_at\":\"10:05:07\"").Length - 1);
+        Assert.Equal(1, json.Split("quoted_at").Length - 1);
+        var restored = IntradaySnapshotPublisher.FromDocument(
+            JsonSerializer.Deserialize<IntradaySnapshotPublisher.SnapshotDocument>(json, Options)!, day);
+        Assert.Equal(at, restored.Quotes.Single(quote => quote.Ticker == "2330").QuotedAt);
+        Assert.Null(restored.Quotes.Single(quote => quote.Ticker == "910322").QuotedAt);
+    }
+
     [Fact]
     public void 興櫃不凍結_其餘市場與種類原樣重建()
     {

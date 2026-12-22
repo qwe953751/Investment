@@ -41,8 +41,8 @@ public class IntradayCarryForwardTests
 
         Assert.Equal(4, result.Count);
         // 補進來的就是上一輪原本那兩筆，一個數字都沒有被改。
-        Assert.Same(first[2], result.Single(quote => quote.Ticker == "1103"));
-        Assert.Same(first[3], result.Single(quote => quote.Ticker == "1104"));
+        Assert.Equal(first[2] with { QuotedAt = T0 }, result.Single(quote => quote.Ticker == "1103"));
+        Assert.Equal(first[3] with { QuotedAt = T0 }, result.Single(quote => quote.Ticker == "1104"));
     }
 
     [Fact]
@@ -217,8 +217,8 @@ public class IntradayCarryForwardTests
         var result = carry.Complete("stock", Day, T0.AddMinutes(2), second, [], required: true);
 
         Assert.Equal(10, result.Count);
-        Assert.Same(first[8], result.Single(quote => quote.Ticker == "1109"));
-        Assert.Same(first[9], result.Single(quote => quote.Ticker == "1110"));
+        Assert.Equal(first[8] with { QuotedAt = T0 }, result.Single(quote => quote.Ticker == "1109"));
+        Assert.Equal(first[9] with { QuotedAt = T0 }, result.Single(quote => quote.Ticker == "1110"));
         Assert.Equal(new IntradayCarryForward.CarryReport(0, 0, 2, 2), carry.LastReport);
     }
 
@@ -279,7 +279,7 @@ public class IntradayCarryForwardTests
 
         var etfResult = carry.Complete("etf", Day, T0.AddMinutes(2), [.. etfs.Take(7)], [], required: false);
         Assert.Equal(8, etfResult.Count);
-        Assert.Same(etfs[7], etfResult.Single(quote => quote.Ticker == "00507"));
+        Assert.Equal(etfs[7] with { QuotedAt = T0 }, etfResult.Single(quote => quote.Ticker == "00507"));
         Assert.Equal(1, carry.LastReport.CarriedVanished);
     }
 
@@ -351,13 +351,13 @@ public class IntradayCarryForwardTests
             "stock", Day, T0.AddMinutes(2), Quotes(1101, 1102), [], required: true, requested);
 
         Assert.Equal(10, result.Count);
-        Assert.Same(first[9], result.Single(quote => quote.Ticker == "1110"));
+        Assert.Equal(first[9] with { QuotedAt = T0 }, result.Single(quote => quote.Ticker == "1110"));
         Assert.Equal(new IntradayCarryForward.CarryReport(0, 0, 0, 0, 8, 8), carry.LastReport);
         Assert.Equal(0, carry.LastReport.Expired);
     }
 
     [Fact]
-    public void 沒排到又超過沿用上限的報價不補並記為過期()
+    public void 沒排到又超過沿用上限的報價仍保留並標示時間_只記為過期()
     {
         var carry = new IntradayCarryForward();
         carry.Complete("stock", Day, T0, Quotes(1101, 1102, 1103), [], required: true);
@@ -368,8 +368,77 @@ public class IntradayCarryForwardTests
         var result = carry.Complete("stock", Day, late, Quotes(1101, 1102), [], required: true,
             new HashSet<string> { "1101", "1102" });
 
-        Assert.Equal(2, result.Count);
+        Assert.Equal(3, result.Count);
+        Assert.Equal(T0, result.Single(quote => quote.Ticker == "1103").QuotedAt);
         Assert.Equal(1, carry.LastReport.Expired);
+    }
+
+    /// <summary>發布後才問到的冷門股，下一次發布就要帶上新報價，時間是問到的那一刻。</summary>
+    [Fact]
+    public void 發布後問到的冷門股在下一次發布帶上()
+    {
+        var carry = new IntradayCarryForward();
+        carry.Complete("stock", Day, T0, Quotes(1101, 1102, 1103), [], required: false);
+        var updated = Quote("1103", 99m, 5000m);
+        carry.Absorb("stock", Day, T0.AddMinutes(4), [updated]);
+
+        var result = carry.Complete("stock", Day, T0.AddMinutes(5), Quotes(1101, 1102), [], required: false,
+            new HashSet<string> { "1101", "1102" });
+
+        Assert.Equal(updated with { QuotedAt = T0.AddMinutes(4) }, result.Single(quote => quote.Ticker == "1103"));
+        Assert.Equal(0, carry.LastReport.Expired);
+    }
+
+    /// <summary>熱門股失敗一次、發布後補問成功，下一輪再失敗就不算「連續兩次」，仍可沿用。</summary>
+    [Fact]
+    public void 發布後補問成功會清掉連續失敗()
+    {
+        var carry = new IntradayCarryForward();
+        carry.Complete("stock", Day, T0, Quotes(1101, 1102), [], required: false);
+        carry.Complete("stock", Day, T0.AddMinutes(2), Quotes(1101), Missing(1102), required: false);
+        carry.Absorb("stock", Day, T0.AddMinutes(3), Quotes(1102));
+
+        Assert.Equal(2, carry.Complete("stock", Day, T0.AddMinutes(4), Quotes(1101), Missing(1102), required: false).Count);
+    }
+
+    /// <summary>
+    /// 盤中換棒：快照裡的基準價與漲跌已經換算過權息。放回來時要還原成 MIS 的昨收，
+    /// 後面的權息計算才不會重複換算；報價時間要保留原本的。
+    /// </summary>
+    [Fact]
+    public void 接續快照時還原成昨收而且保留報價時間()
+    {
+        var carry = new IntradayCarryForward();
+        var published = Quote("1101", 95m, 1000m) with
+        {
+            RawPreviousClose = 100m, ReferencePrice = 90m, ChangePercent = 5.56m, WeeklyChangePercent = 3m,
+            MonthlyChangePercent = 4m, YearToDateChangePercent = 5m, AdjustmentFactor = 0.9m, QuotedAt = T0.AddMinutes(-7)
+        };
+
+        Assert.Equal(2, carry.Seed("stock", Day, [published, Quote("1102", 10m, 1m)], T0));
+        Assert.Equal(0, carry.Seed("stock", Day, [published], T0));
+        var result = carry.Complete("stock", Day, T0.AddMinutes(2), [], [], required: false, new HashSet<string>());
+
+        Assert.Equal(
+            Quote("1101", 95m, 1000m) with
+            {
+                RawPreviousClose = 100m, ReferencePrice = 100m, ChangePercent = -5m, QuotedAt = T0.AddMinutes(-7)
+            },
+            result.Single(quote => quote.Ticker == "1101"));
+        Assert.Equal(T0, result.Single(quote => quote.Ticker == "1102").QuotedAt);
+    }
+
+    /// <summary>過期的冷門股留在快照裡，但不能讓量能曲線誤以為全市場都是新的。</summary>
+    [Fact]
+    public void 過期報價不算進全市場齊全()
+    {
+        var coverage = new IntradayStockCoverage(2000, 2000,
+            new IntradayCarryForward.CarryReport(0, 0, 0, 0, 1500, 1000), Asked: 500,
+            Hot: new IntradayHotCoverage(400, 400, 0, 0));
+
+        Assert.True(coverage.CanPublish);
+        Assert.False(coverage.WholeMarketComplete);
+        Assert.True(coverage.NeedsWarning);
     }
 
     /// <summary>有問卻悄悄沒回的代號，跟沒排到的代號分開計算。</summary>

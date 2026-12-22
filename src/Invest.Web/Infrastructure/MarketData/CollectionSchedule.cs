@@ -111,6 +111,21 @@ public static class CollectionSchedule
         return now < planned ? planned : NextRound(now, TimeSpan.FromMinutes(1));
     }
 
+    /// <summary>冷門股每輪至少分到的時間（2026-12-22 使用者定案）：太短會一直輪不到，太長會拖慢下一輪熱門股。</summary>
+    public static readonly TimeSpan MinimumColdPhase = TimeSpan.FromSeconds(60);
+
+    /// <summary>
+    /// 發布之後問冷門股問到幾點，也就是下一輪熱門股開始的時間：趕得上就用到這一輪原訂的 2 分鐘格子；
+    /// 剩不到 <see cref="MinimumColdPhase"/>（或已經超時）就給滿它，再對齊下一個整分鐘。
+    /// </summary>
+    public static DateTimeOffset ColdPhaseEnd(DateTimeOffset startedAt, DateTimeOffset now)
+    {
+        var planned = NextRound(NearestMinute(startedAt));
+        var earliest = now + MinimumColdPhase;
+
+        return earliest <= planned ? planned : NextRound(earliest.AddTicks(-1), TimeSpan.FromMinutes(1));
+    }
+
     /// <summary>
     /// 取最近的整分鐘。<c>Task.Delay</c> 常提早幾十毫秒醒來，09:00 那輪記到的是 08:59:59.98；
     /// 不取整的話，會被當成盤前，下一格也會算成同一分鐘。

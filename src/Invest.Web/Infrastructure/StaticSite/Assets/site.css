@@ -6188,6 +6188,14 @@ body.revenue-kline-preview-active .kline-popover {
     font-variant-numeric: tabular-nums;
 }
 
+/* 沿用先前報價的個股，價格下方標示報價時間 */
+.quote-time {
+    display: block;
+    color: var(--text-muted);
+    font-size: 11px;
+    line-height: 1.2;
+}
+
 .metric-stack {
     line-height: 1.25;
 }

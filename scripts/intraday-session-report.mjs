@@ -130,10 +130,11 @@ const exceptions = [];
 const missingBatchValues = new Map();
 const emerging = { getq30: 0, openApi: 0, dateMismatch: 0, failed: 0, fallbackWarnings: 0 };
 
-// 分層抓取（2026-12-18 起）：每輪一行，記問了幾檔、熱門幾檔、沿用最舊幾分鐘、估計速度。
-// 2026-12-21 起 MIS 太慢時「熱門層優先」，那種輪次冷門股可能超過沿用上限，另外計數、不算違規。
+// 分層抓取（2026-12-22 改版）：發布前只問熱門股，冷門股在發布後接著問、到點就停。
+// 驗收看「畫面資料最舊幾分鐘」：下一次發布的時間減這一輪開始的時間，超過 10 分鐘網站會出現延遲黃條。
+const STALE_BANNER_MINUTES = 10;
 const CARRY_LIMIT_MINUTES = 20;
-const tiered = { rounds: 0, slowRounds: 0, fullRounds: 0, asked: [], hot: [], oldest: [], slowOldest: [], rates: [] };
+const tiered = { rounds: 0, fullRounds: 0, hot: [], rates: [], oldest: [], coldReceived: 0, coldFailed: 0, coldSeconds: [], coldLeft: [] };
 
 const bump = (map, key) => map.set(key, (map.get(key) ?? 0) + 1);
 
@@ -215,8 +216,10 @@ for (const hop of hops.filter(candidate => candidate.collected)) {
             const startMs = Date.parse(`${date}T${r[1]}Z`);
             const duration = (endMs - startMs) / 1000;
 
-            if (duration >= 0 && duration < 600) {
+            if (duration >= 0 && duration < 3600) {
                 round.durationSeconds = duration;
+                round.startMs = startMs;
+                round.publishedMs = endMs;
             }
 
             continue;
@@ -280,19 +283,25 @@ for (const hop of hops.filter(candidate => candidate.collected)) {
             continue;
         }
 
-        r = /分層抓取(（熱門層優先）)?：本輪問 MIS (\d+) 檔（熱門 (\d+)、.*?最舊 ([\d.]+) 分鐘.*?估計每秒 ([\d.]+) 檔/.exec(message);
+        r = /分層抓取（.*?）：發布前問熱門 (\d+) 檔.*?每秒 ([\d.]+) 檔.*?最舊 ([\d.]+) 分鐘/.exec(message);
 
         if (r) {
             tiered.rounds++;
-            tiered.asked.push(Number(r[2]));
-            tiered.hot.push(Number(r[3]));
-            if (r[1]) {
-                tiered.slowRounds++;
-                tiered.slowOldest.push(Number(r[4]));
-            } else {
-                tiered.oldest.push(Number(r[4]));
+            tiered.oldest.push(Number(r[3]));
+            if (Number(r[1]) > 0) {
+                tiered.hot.push(Number(r[1]));
+                tiered.rates.push(Number(r[2]));
             }
-            tiered.rates.push(Number(r[5]));
+            continue;
+        }
+
+        r = /冷門接續：收到 (\d+) 檔、失敗 (\d+) 檔、留到下一輪 (\d+) 檔，耗時 (\d+) 秒/.exec(message);
+
+        if (r) {
+            tiered.coldReceived += Number(r[1]);
+            tiered.coldFailed += Number(r[2]);
+            tiered.coldLeft.push(Number(r[3]));
+            tiered.coldSeconds.push(Number(r[4]));
             continue;
         }
 
@@ -419,7 +428,8 @@ if (etfTotal === 0) {
     const ratio = etfFull / etfTotal;
     check(
         'ETF 盤中報價',
-        ratio >= 0.95 && counters.etfLow === 0 ? 'PASS' : ratio >= 0.8 ? 'WARN' : 'FAIL',
+        // 分層輪只問熱門 ETF 加上約 10 檔 MIS 本來就查不到的，95% 名冊的比例會偏低，改看收集器自己的覆蓋率警告。
+        counters.etfLow === 0 && (ratio >= 0.95 || tiered.rounds > 0) ? 'PASS' : ratio >= 0.8 ? 'WARN' : 'FAIL',
         `${etfTotal} 輪裡 ${etfFull} 輪取得 ≥95% 名冊（${percent(etfFull, etfTotal)}）；`
         + `分布：${etfCounts.map(entry => `${entry.text} ×${entry.count}`).join('、')}；`
         + `「ETF 盤中報價只有」${counters.etfLow} 次、名冊失敗 ${counters.etfRosterFail} 次。`);
@@ -462,18 +472,30 @@ if (etfTotal === 0) {
         + `${BASELINE.wave2.label}：中位數 ${BASELINE.wave2.medianSeconds} 秒、${BASELINE.wave2.overTwoMinutes}）。`);
 }
 
-// 4b. 分層抓取（熱門股每輪、冷門股輪流；沿用的報價不得超過 20 分鐘，熱門層優先的輪次除外）
+// 4b. 熱門股先發布（冷門股不能卡住熱門股）
 if (tiered.rounds + tiered.fullRounds > 0) {
-    const oldest = tiered.oldest.reduce((max, value) => Math.max(max, value), 0);
-    const slowOldest = tiered.slowOldest.reduce((max, value) => Math.max(max, value), 0);
+    const published = written.filter(round => round.publishedMs !== undefined).sort((x, y) => x.startMs - y.startMs);
+    const shown = published.slice(1).map((next, index) => ({
+        label: published[index].label,
+        minutes: (next.publishedMs - published[index].startMs) / 60_000
+    }));
+    const worst = shown.reduce((max, item) => (item.minutes > max.minutes ? item : max), { label: '—', minutes: 0 });
+    const stale = shown.filter(item => item.minutes > STALE_BANNER_MINUTES);
     check(
-        '分層抓取',
-        oldest > CARRY_LIMIT_MINUTES ? 'FAIL' : tiered.rounds === 0 || tiered.slowRounds > 0 ? 'WARN' : 'PASS',
-        `分層 ${tiered.rounds} 輪（其中 MIS 太慢、熱門層優先 ${tiered.slowRounds} 輪）、全市場 ${tiered.fullRounds} 輪（含盤前與收盤）；`
-        + `每輪問 MIS 中位數 ${median(tiered.asked) ?? '—'} 檔（熱門 ${median(tiered.hot) ?? '—'}）；`
-        + `一般分層輪沒問的報價最舊 ${oldest.toFixed(1)} 分鐘（上限 ${CARRY_LIMIT_MINUTES}）`
-        + (tiered.slowRounds > 0 ? `；熱門層優先輪最舊 ${slowOldest.toFixed(1)} 分鐘（超過上限的冷門股當輪不放進快照）` : '')
-        + `；MIS 速度中位數每秒 ${median(tiered.rates)?.toFixed(1) ?? '—'} 檔。`);
+        '熱門股更新',
+        shown.length === 0 || tiered.rounds === 0 || stale.length > 0 ? 'WARN' : 'PASS',
+        `畫面資料最舊 ${worst.minutes.toFixed(1)} 分鐘（${worst.label} 那一輪）、中位數 ${median(shown.map(item => item.minutes))?.toFixed(1) ?? '—'} 分鐘；`
+        + `超過 ${STALE_BANNER_MINUTES} 分鐘 ${stale.length} 次${stale.length > 0 ? `（${stale.map(item => `${item.label} ${item.minutes.toFixed(1)}`).join('、')}）` : ''}；`
+        + `分層 ${tiered.rounds} 輪、全市場 ${tiered.fullRounds} 輪（含盤前）；發布前問熱門中位數 ${median(tiered.hot) ?? '—'} 檔、`
+        + `MIS 每秒中位數 ${median(tiered.rates)?.toFixed(1) ?? '—'} 檔。`);
+
+    const oldest = tiered.oldest.reduce((max, value) => Math.max(max, value), 0);
+    check(
+        '冷門股接續',
+        tiered.oldest.filter(value => value > CARRY_LIMIT_MINUTES).length > tiered.oldest.length / 4 ? 'WARN' : 'INFO',
+        `發布後共收到 ${tiered.coldReceived} 檔次、失敗 ${tiered.coldFailed} 檔次；每輪耗時中位數 ${median(tiered.coldSeconds) ?? '—'} 秒、`
+        + `留到下一輪中位數 ${median(tiered.coldLeft) ?? '—'} 檔；最舊 ${oldest.toFixed(1)} 分鐘，`
+        + `超過 ${CARRY_LIMIT_MINUTES} 分鐘的有 ${tiered.oldest.filter(value => value > CARRY_LIMIT_MINUTES).length}/${tiered.oldest.length} 輪（保留最後報價並標示時間）。`);
 }
 
 // 5. 第一批逾時
