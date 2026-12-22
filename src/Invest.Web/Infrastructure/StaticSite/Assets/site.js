@@ -9306,7 +9306,7 @@ function podcastPreviewMakeSubtabs(active) {
 }
 
 function podcastPreviewMakeSectionTabs() {
-    const nav = podcastPreviewElement('nav', 'view-switch podcast-preview-section-tabs');
+    const nav = podcastPreviewElement('nav', 'section-tabs');
     nav.setAttribute('aria-label', '股癌子頁籤');
     const active = isPodcastPromptSection() ? 'prompt' : 'analysis';
     const items = [
@@ -9315,7 +9315,7 @@ function podcastPreviewMakeSectionTabs() {
     ];
     for (const item of items) {
         const selected = item.key === active;
-        const button = podcastPreviewButton(item.label, 'toggle-button' + (selected ? ' selected' : ''), () => {
+        const button = podcastPreviewButton(item.label, 'section-tab', () => {
             if (selected) {
                 return;
             }
@@ -9335,7 +9335,7 @@ function podcastPreviewMakeSectionTabs() {
             }
             renderNotes();
             renderSnapshotNote();
-            el('podcast-notes-subtabs')?.querySelector('.podcast-preview-section-tabs .selected')?.focus();
+            el('podcast-notes-subtabs')?.querySelector('.section-tab[aria-pressed="true"]')?.focus();
         });
         button.setAttribute('aria-pressed', String(selected));
         nav.append(button);
@@ -22212,7 +22212,11 @@ function renderAssetsDashboard() {
         const account = assetFindAccount(assetSelectedAccountId);
 
         if (account !== null) {
+            const focusedSection = page.querySelector('.section-tab:focus')?.dataset.assetSection;
             page.replaceChildren(makeAssetAccountDetails(owner, assetAccountView(account)));
+            if (focusedSection) {
+                page.querySelector(`.section-tab[data-asset-section="${focusedSection}"]`)?.focus({ preventScroll: true });
+            }
             // 只在使用者開啟對應帳戶時恢復，避免背景重讀把別的帳戶工作誤套用。
             void resumeAssetAiJobs(account.id);
             return;

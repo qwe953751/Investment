@@ -588,12 +588,15 @@ globalThis.assetStockReviewPreview = (() => {
             panel = undefined;
         }
         const open = state.assetSubtab === 'stock-review';
-        const tabs = el('nav', '', 'stock-review-tabs');
+        const tabs = el('nav', '', 'section-tabs');
         tabs.setAttribute('aria-label', '帳戶內容');
         for (const [title, section] of [['資產與持倉', 'holdings'], ['選股復盤', 'stock-review']]) {
-            const button = assetButton(title, 'stock-review-tab', () => {
+            const button = el('button', title, 'section-tab');
+            button.type = 'button';
+            button.dataset.assetSection = section;
+            button.addEventListener('click', () => {
                 update({ assetSubtab: section });
-                document.querySelector('.stock-review-tab[aria-current="page"]')?.focus({ preventScroll: true });
+                document.querySelector('#assets-page .section-tab[aria-current="page"]')?.focus({ preventScroll: true });
             });
             if (state.assetSubtab === section) button.setAttribute('aria-current', 'page');
             tabs.append(button);

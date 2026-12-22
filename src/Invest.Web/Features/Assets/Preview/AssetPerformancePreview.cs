@@ -45,6 +45,13 @@ public static class AssetPerformancePreview
                 return;
             }
             if (context.Request.Method != "GET") { context.Response.StatusCode = 405; return; }
+            if (path == "/site.css")
+            {
+                context.Response.ContentType = "text/css; charset=utf-8";
+                await context.Response.WriteAsync(await File.ReadAllTextAsync(Path.Combine(assets, "site.css"))
+                    + "\n" + await File.ReadAllTextAsync(Path.Combine(assets, "stock-review.css")));
+                return;
+            }
             if (path == "/site.js")
             {
                 context.Response.ContentType = "application/javascript; charset=utf-8";
@@ -67,11 +74,6 @@ public static class AssetPerformancePreview
                 {
                     var html = await response.Content.ReadAsStringAsync();
                     await context.Response.WriteAsync(html);
-                }
-                else if (path == "/site.css" && response.IsSuccessStatusCode)
-                {
-                    await context.Response.WriteAsync(await response.Content.ReadAsStringAsync()
-                        + "\n" + await File.ReadAllTextAsync(Path.Combine(assets, "stock-review.css")));
                 }
                 else await response.Content.CopyToAsync(context.Response.Body);
             }

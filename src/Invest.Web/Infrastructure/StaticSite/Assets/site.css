@@ -713,6 +713,45 @@ body {
     color: white;
 }
 
+.section-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    border-block-end: 1px solid var(--border);
+}
+
+.section-tab {
+    min-block-size: 44px;
+    margin-block-end: -1px;
+    padding: 0 12px;
+    border: 0;
+    border-block-end: 2px solid transparent;
+    border-radius: 4px 4px 0 0;
+    background: transparent;
+    color: var(--text-muted);
+    font: inherit;
+    font-size: 15px;
+    font-weight: 600;
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+.section-tab:hover {
+    color: var(--text);
+    background: var(--surface-alt);
+}
+
+.section-tab[aria-current="page"],
+.section-tab[aria-pressed="true"] {
+    border-block-end-color: var(--accent);
+    color: var(--accent);
+}
+
+.section-tab:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -4px;
+}
+
 /* 自訂是主頁籤；個股／ETF 是同一頁內的資料類型，沿用正式網站的
    細邊框、藍色選取線與緊湊高度，不再各自畫一張大卡片。 */
 .custom-asset-switch {
@@ -8115,12 +8154,8 @@ body.revenue-kline-preview-active .kline-popover {
     background: var(--surface);
 }
 
-.podcast-preview-section-tabs {
-    display: flex;
-    flex-wrap: wrap;
-    width: fit-content;
-    max-width: calc(100% - 12px);
-    margin-inline-start: 12px;
+#podcast-notes-subtabs > .section-tabs {
+    margin-block-end: 12px;
 }
 
 .podcast-preview-list-section {

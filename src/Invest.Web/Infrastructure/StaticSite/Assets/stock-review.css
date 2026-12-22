@@ -1,7 +1,4 @@
 /* Uses the existing site tokens, account cards, buttons, and table styles. */
-.stock-review-tabs { display:flex; gap:20px; border-bottom:1px solid var(--line, #dbe4ef); }
-.stock-review-tab { background:none; border:0; color:var(--text-secondary); cursor:pointer; padding:10px 4px; font:inherit; }
-.stock-review-tab[aria-current] { border-bottom:3px solid var(--accent); color:var(--accent); font-weight:700; }
 .stock-review-card { min-width:0; display:grid; grid-template-columns:minmax(0,1fr); gap:18px; }
 .stock-review-header,.stock-review-controls,.stock-review-ranges,.stock-review-block-heading {
     display:flex; align-items:center; flex-wrap:wrap; gap:8px;
