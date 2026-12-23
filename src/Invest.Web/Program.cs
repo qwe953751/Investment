@@ -1324,7 +1324,8 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
 
         Console.WriteLine(
             $"{localNow:HH:mm:ss} {label}報價補洞：整批失敗缺席 {report.Missing} 檔（沿用上一輪 {report.CarriedMissing} 檔）、"
-            + $"回應正常卻悄悄少了 {report.Vanished} 檔（沿用上一輪 {report.CarriedVanished} 檔）。");
+            + $"回應正常卻悄悄少了 {report.Vanished} 檔（沿用上一輪 {report.CarriedVanished} 檔）。"
+            + (report.KeptMissing > 0 ? $"另有 {report.KeptMissing} 檔連續失敗或太久沒更新，保留最後報價並標示時間。" : string.Empty));
     }
 
     // 今天沒有報價、而且確定是停止交易的標的（含停牌前最後收盤）。回傳 null 代表這一輪沒有判斷。
@@ -1601,7 +1602,8 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
                     var hotCoverage = IntradayHotCoverage.Measure(
                         refreshPlanner.PublishGateStocks(plan, universe, holdingTickers),
                         snapshot.Quotes,
-                        snapshot.MissingTickers);
+                        snapshot.MissingTickers,
+                        carryForward.KeptFailures);
                     var coverage = new IntradayStockCoverage(universe.Count,
                         snapshot.Quotes.Count(quote => quote.Kind == StockKind.CommonStock), carryForward.LastReport,
                         plan.Stocks.Count, hotStockCount, hotStockMissing, hotCoverage);
@@ -1624,7 +1626,7 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
 
                         if (!coverage.WholeMarketComplete)
                         {
-                            loss += $" 全市場只有 {coverage.Available - coverage.Carry.Expired}/{coverage.Requested} 檔報價夠新，本輪不寫入量能曲線。";
+                            loss += $" 全市場只有 {coverage.Current}/{coverage.Requested} 檔報價夠新，本輪不寫入量能曲線。";
                         }
 
                         var warning = $"{localTime:MM/dd HH:mm} {loss} 補回 {coverage.Carry.CarriedMissing} 檔，"
@@ -1675,11 +1677,14 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
                                     Quotes = [.. snapshot.Quotes, .. etfQuotes]
                                 };
 
-                                if (etfQuotes.Count < etfUniverse.Count * minEtfCoverage)
+                                // 連續失敗後只供顯示的舊報價不算收到，ETF 長時間讀不到仍要通知。
+                                var etfCurrent = etfQuotes.Count - carryForward.LastReport.KeptMissing;
+
+                                if (etfCurrent < etfUniverse.Count * minEtfCoverage)
                                 {
                                     etfDegraded = true;
                                     Console.WriteLine(
-                                        $"{localTime:HH:mm:ss} ETF 盤中報價只有 {etfQuotes.Count}/{etfUniverse.Count} 檔，"
+                                        $"{localTime:HH:mm:ss} ETF 盤中報價只有 {etfCurrent}/{etfUniverse.Count} 檔，"
                                         + $"低於 {minEtfCoverage:P0}。");
                                 }
                             }

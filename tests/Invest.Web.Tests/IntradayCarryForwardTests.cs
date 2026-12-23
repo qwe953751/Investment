@@ -318,9 +318,12 @@ public class IntradayCarryForwardTests
         Assert.Equal(TimeSpan.FromMinutes(20), IntradayCarryForward.MaxAge);
     }
 
-    /// <summary>同一檔連續兩次被問都整批失敗就不再補：持續故障要現形，不能一直拿舊報價撐著。</summary>
+    /// <summary>
+    /// 同一檔連續兩次被問都整批失敗就不算補回：持續故障要現形。但最後報價留在快照裡並標示時間，
+    /// 不從排行消失（2026-12-23 使用者定案，當天 10:35 那一輪少了 95 檔）。
+    /// </summary>
     [Fact]
-    public void 連續第二次整批失敗就不補()
+    public void 連續第二次整批失敗保留最後報價但不算補回()
     {
         var carry = new IntradayCarryForward();
         carry.Complete("stock", Day, T0, Quotes(1101, 1102, 1103), [], required: false);
@@ -329,13 +332,16 @@ public class IntradayCarryForwardTests
         Assert.Equal(3, second.Count);
 
         var third = carry.Complete("stock", Day, T0.AddMinutes(4), Quotes(1101, 1102), Missing(1103), required: false);
-        Assert.Equal(2, third.Count);
-        Assert.Equal(new IntradayCarryForward.CarryReport(1, 0, 0, 0), carry.LastReport);
+        Assert.Equal(3, third.Count);
+        Assert.Equal(T0, third.Single(quote => quote.Ticker == "1103").QuotedAt);
+        Assert.Equal(new IntradayCarryForward.CarryReport(1, 0, 0, 0, KeptMissing: 1), carry.LastReport);
+        Assert.Equal(["1103"], carry.KeptFailures);
 
         // 收到新鮮報價就重新起算。
         carry.Complete("stock", Day, T0.AddMinutes(6), Quotes(1101, 1102, 1103), [], required: false);
         var fifth = carry.Complete("stock", Day, T0.AddMinutes(8), Quotes(1101, 1102), Missing(1103), required: false);
         Assert.Equal(3, fifth.Count);
+        Assert.Empty(carry.KeptFailures);
     }
 
     [Fact]
@@ -545,6 +551,29 @@ public class IntradayCarryForwardTests
 
         Assert.Equal(new IntradayHotCoverage(4, 3, 2, 1), measured);
         Assert.False(measured.Passes);
+    }
+
+    /// <summary>MIS 持續故障時，保留給畫面看的舊報價不能讓輪次過門檻，否則舊行情會被當成最新的一直發布。</summary>
+    [Fact]
+    public void 熱門股連續失敗後保留的舊報價不能讓輪次通過發布門檻()
+    {
+        var hot = new HashSet<string> { "1101", "1102", "1103", "1104" };
+        var carry = new IntradayCarryForward();
+        carry.Complete("stock", Day, T0, Quotes(1101, 1102, 1103, 1104), [], required: false);
+
+        IntradayHotCoverage Round(int minute)
+        {
+            var missing = Missing(1103, 1104);
+            var quotes = carry.Complete("stock", Day, T0.AddMinutes(minute), Quotes(1101, 1102), missing, required: false);
+            Assert.Equal(4, quotes.Count);
+            return IntradayHotCoverage.Measure(hot, quotes, missing, carry.KeptFailures);
+        }
+
+        Assert.True(Round(5).Passes);
+        var second = Round(10);
+        Assert.Equal(new IntradayHotCoverage(4, 2, 2, 0), second);
+        Assert.False(second.Passes);
+        Assert.False(new IntradayStockCoverage(4, 4, carry.LastReport).HasMinimumQuotes);
     }
 
     private static IntradayQuote[] Quotes(params int[] tickers)

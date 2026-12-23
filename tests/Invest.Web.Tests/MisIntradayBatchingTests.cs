@@ -2,6 +2,7 @@ using System.Net;
 using System.Text;
 using System.Text.Json;
 using Invest.Web.Domain.Stocks;
+using Invest.Web.Infrastructure.MarketData;
 using Invest.Web.Infrastructure.MarketData.Intraday;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -401,6 +402,23 @@ public class MisIntradayFailureToleranceTests
         Assert.Empty(snapshot.MissingTickers);
         Assert.Equal(0, handler.CallsFor(channels => channels.Split('|').Length > 52));
         Assert.Equal(4, handler.CallsFor(channels => channels.Split('|').Length <= 52));
+    }
+
+    [Theory]
+    [InlineData("true", 60, 50)]
+    [InlineData("false", 15, 15)]
+    public void 復原模式等得到慢回應_冷門股單批不能占滿整個冷門階段(string recovery, int attemptSeconds, int coldSeconds)
+    {
+        // 2026-12-23 10:30：MIS 回 50 檔要 38～48 秒，逾時 35 秒等於快回來時就丟掉重問。
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["IntradayMis:Recovery"] = recovery
+        }).Build();
+        var client = new MisIntradayClient(new HttpClient(), NullLogger<MisIntradayClient>.Instance, config);
+
+        Assert.Equal(TimeSpan.FromSeconds(attemptSeconds), client.AttemptTimeout);
+        Assert.Equal(TimeSpan.FromSeconds(coldSeconds), client.ColdAttemptTimeout);
+        Assert.True(client.ColdAttemptTimeout < CollectionSchedule.MinimumColdPhase);
     }
 
     [Fact]

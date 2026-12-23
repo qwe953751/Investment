@@ -23,7 +23,7 @@ public sealed class MisIntradayClient(
 
     /// <summary>
     /// 復原模式一批幾檔。2026-12-21 開盤後 MIS 回 100 檔要 40 秒上下，幾乎每一批 100 檔都在
-    /// <see cref="AttemptTimeout"/>（35 秒）被自己取消、再拆成兩批 50 檔重送：每 100 檔白白多花 35 秒，
+    /// <see cref="AttemptTimeout"/>（當時 35 秒）被自己取消、再拆成兩批 50 檔重送：每 100 檔白白多花 35 秒，
     /// 09:13 那一輪全市場 1,292 秒裡約 500 秒是這樣丟掉的，網站停在 09:13 半小時以上。
     /// 50 檔一批同一時段約 20 秒回應，所以一開始就送 50 檔，不再先試 100 檔。
     /// </summary>
@@ -69,8 +69,17 @@ public sealed class MisIntradayClient(
     /// 對這裡太長了：單批一次卡住就會讓整輪無法完成。實測一批 150 檔約 0.3～2 秒，
     /// 15 秒已經是八倍餘裕，超過就當它不會回來了，重試比等它划算。
     /// </summary>
-    // 2026-12-16 實測 25／50 檔在 21～28 秒才完整回應。復原模式保留多一點時間讓回應完成。
-    private TimeSpan AttemptTimeout => RecoveryMode ? TimeSpan.FromSeconds(35) : TimeSpan.FromSeconds(15);
+    // 2026-12-16 實測 25／50 檔在 21～28 秒才完整回應，復原模式先訂 35 秒。
+    // 2026-12-23 10:30 實測 10 檔 30 秒、50 檔 38～48 秒：慢的是排隊而不是檔數，縮小批次沒有用，
+    // 35 秒等於快回來時就丟掉重問，冷門股整輪一檔都沒更新。改成 60 秒（使用者當天核准）。
+    internal TimeSpan AttemptTimeout => RecoveryMode ? TimeSpan.FromSeconds(60) : TimeSpan.FromSeconds(15);
+
+    /// <summary>
+    /// 冷門股單批的上限要比冷門階段的最低時間（<see cref="CollectionSchedule.MinimumColdPhase"/>）短：
+    /// 階段到點取消的那批會留在最前面下一輪再問，若單批可以占滿整段，一批一直不回就會每輪都卡在同一批。
+    /// </summary>
+    internal TimeSpan ColdAttemptTimeout
+        => TimeSpan.FromTicks(Math.Min(AttemptTimeout.Ticks, (CollectionSchedule.MinimumColdPhase - TimeSpan.FromSeconds(10)).Ticks));
 
     /// <summary>
     /// 一批最多打幾次。
@@ -92,7 +101,7 @@ public sealed class MisIntradayClient(
     /// </summary>
     /// <param name="retryOnce">
     /// 分層輪的熱門股用（2026-12-22 使用者定案）：每批最多重試一次，也不另外補抓。
-    /// 一次逾時就要 35 秒，讀不到的那批沿用上一輪報價比較划算。
+    /// 一次逾時就要 60 秒，讀不到的那批沿用上一輪報價比較划算。
     /// </param>
     public async Task<IntradaySnapshot> GetQuotesAsync(
         IReadOnlyList<(Market Market, string Ticker)> universe,
@@ -186,7 +195,7 @@ public sealed class MisIntradayClient(
             try
             {
                 using var attempt = CancellationTokenSource.CreateLinkedTokenSource(phase.Token);
-                attempt.CancelAfter(AttemptTimeout);
+                attempt.CancelAfter(ColdAttemptTimeout);
                 var (quotes, tradeDate, _) = await ReadBatchOnceAsync(tickers, false, kind, attempt.Token);
                 answered++;
                 answeredTime += watch.Elapsed - startedAt;
