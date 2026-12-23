@@ -65,6 +65,14 @@ public sealed class MisIntradayClient(
     internal TimeSpan RetryDelayUnit { get; init; } = TimeSpan.FromSeconds(2);
 
     /// <summary>
+    /// 查不到 MIS 網址時（DNS 失敗）隔多久再試。這種失敗不到一秒就回來，跟 MIS 忙不忙無關，不占一般的重試次數；
+    /// 2026-12-23 整批失敗的 37 批裡有 19 批是這樣，舊版只隔 2 秒試一次就放棄，冷門股更是一秒內連丟四批。
+    /// 測試可以設成零。
+    /// </summary>
+    internal IReadOnlyList<TimeSpan> NameRetryDelays { get; init; }
+        = [TimeSpan.FromSeconds(3), TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(8)];
+
+    /// <summary>
     /// 單次請求的上限。共用的 HttpClient 設 60 秒是為了盤後那些大報表，
     /// 對這裡太長了：單批一次卡住就會讓整輪無法完成。實測一批 150 檔約 0.3～2 秒，
     /// 15 秒已經是八倍餘裕，超過就當它不會回來了，重試比等它划算。
@@ -176,6 +184,7 @@ public sealed class MisIntradayClient(
         var watch = System.Diagnostics.Stopwatch.StartNew();
         var answered = 0;
         var answeredTime = TimeSpan.Zero;
+        var nameFailures = 0;
         using var phase = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         phase.CancelAfter(budget);
 
@@ -198,6 +207,7 @@ public sealed class MisIntradayClient(
                 attempt.CancelAfter(ColdAttemptTimeout);
                 var (quotes, tradeDate, _) = await ReadBatchOnceAsync(tickers, false, kind, attempt.Token);
                 answered++;
+                nameFailures = 0;
                 answeredTime += watch.Elapsed - startedAt;
                 onBatch(new IntradayColdBatch(kind, tickers, quotes, tradeDate));
                 delivered = true;
@@ -220,6 +230,15 @@ public sealed class MisIntradayClient(
                 }
 
                 break;
+            }
+            catch (HttpRequestException exception) when (IsNameFailure(exception))
+            {
+                // 換一批問也一樣查不到：留在最前面等一下再試，到點就留給下一輪，不記成失敗。
+                queue.AddFirst(node.Value);
+                var wait = NameRetryDelays[Math.Min(nameFailures++, NameRetryDelays.Count - 1)];
+                logger.LogWarning("冷門股查不到 MIS 的網址，{Seconds:0} 秒後再試。", wait.TotalSeconds);
+                await Task.WhenAny(Task.Delay(wait, phase.Token));
+                cancellationToken.ThrowIfCancellationRequested();
             }
             catch (Exception exception) when (IsTransient(exception, cancellationToken))
             {
@@ -405,6 +424,7 @@ public sealed class MisIntradayClient(
         int attemptLimit = MaxAttempts)
     {
         var maxAttempts = RecoveryMode && batch.Length > RecoverySplitThreshold ? 1 : attemptLimit;
+        var nameFailures = 0;
         for (var attempt = 1; ; attempt++)
         {
             // 每一次嘗試自己有上限，卡住的那一次不會把整輪的預算吃光。
@@ -415,6 +435,15 @@ public sealed class MisIntradayClient(
             try
             {
                 return await ReadBatchOnceAsync(batch, includeMarketIndices, expectedKind, timeout.Token);
+            }
+            catch (HttpRequestException exception) when (IsNameFailure(exception) && nameFailures < NameRetryDelays.Count)
+            {
+                var wait = NameRetryDelays[nameFailures++];
+                attempt--;
+                logger.LogWarning(
+                    "查不到 MIS 的網址（{Message}），這批 {Count} 檔 {Seconds:0} 秒後再試。",
+                    exception.Message, batch.Length, wait.TotalSeconds);
+                await Task.Delay(wait, cancellationToken);
             }
             catch (Exception exception) when (IsTransient(exception, cancellationToken) && attempt < maxAttempts)
             {
@@ -438,6 +467,14 @@ public sealed class MisIntradayClient(
     private static bool IsTransient(Exception exception, CancellationToken cancellationToken)
         => !cancellationToken.IsCancellationRequested
             && exception is HttpRequestException or JsonException or OperationCanceledException;
+
+    // Linux 上 .NET 把「暫時查不到」（EAI_AGAIN）歸成一般連線錯誤，所以也看內層的 socket 錯誤碼。
+    private static bool IsNameFailure(HttpRequestException exception)
+        => exception.HttpRequestError == HttpRequestError.NameResolutionError
+            || exception.InnerException is System.Net.Sockets.SocketException
+            {
+                SocketErrorCode: System.Net.Sockets.SocketError.HostNotFound or System.Net.Sockets.SocketError.TryAgain
+            };
 
     private async Task<(
         IReadOnlyList<IntradayQuote> Quotes,

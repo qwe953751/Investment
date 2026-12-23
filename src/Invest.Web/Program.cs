@@ -1288,12 +1288,14 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
     {
         var received = 0;
         var failed = 0;
+        var answered = 0;
 
         try
         {
             var left = await quoteClient.CollectColdAsync(cold, until - startedAt, batch =>
             {
                 var at = DateTimeOffset.UtcNow;
+                answered += batch.Asked.Count;
 
                 if (batch.TradeDate != tradeDate)
                 {
@@ -1308,6 +1310,7 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
                     tradeDate, at, batch.Quotes);
                 refreshPlanner.ObserveCold(tradeDate, at, batch.Asked, batch.Quotes, []);
             }, cts.Token);
+            refreshPlanner.ObserveSpeed(answered, DateTimeOffset.UtcNow - startedAt);
 
             Console.WriteLine(
                 $"{startedAt:HH:mm:ss} 冷門接續：收到 {received} 檔、失敗 {failed} 檔、留到下一輪 {left} 檔，"
@@ -1766,6 +1769,7 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
                     }
 
                     misWatch.Stop();
+                    refreshPlanner.ObserveSpeed(plan.Total, misWatch.Elapsed);
                     Console.WriteLine(plan.Full
                         ? $"{localTime:HH:mm:ss} 全市場抓取（{plan.Reason}）：本輪問 MIS {plan.Total} 檔，"
                             + $"耗時 {misWatch.Elapsed.TotalSeconds:0} 秒。"
@@ -1953,6 +1957,16 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
                                     universeIsOfficial,
                                     localTime)
                             };
+
+                            // 確認停牌的當天不再查詢；今天就恢復買賣的隨時會有報價，照常問。
+                            var confirmed = refreshPlanner.ConfirmSuspended((snapshot.Suspended ?? [])
+                                .Where(item => item.ResumeDate is null || item.ResumeDate > snapshot.TradeDate)
+                                .Select(item => item.Ticker));
+                            if (confirmed.Count > 0)
+                            {
+                                Console.WriteLine(
+                                    $"{localTime:HH:mm:ss} 確認今天停牌 {confirmed.Count} 檔，之後不再查詢：{string.Join("、", confirmed)}。");
+                            }
                         }
                         catch (Exception exception)
                             when (exception is not OperationCanceledException || !cts.IsCancellationRequested)

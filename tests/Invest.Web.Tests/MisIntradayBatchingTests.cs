@@ -513,6 +513,63 @@ public class MisIntradayFailureToleranceTests
         Assert.Equal(0, handler.CallsFor(_ => true));
     }
 
+    /// <summary>12/23：37 批失敗有 19 批是查不到 MIS 的網址，舊版隔 2 秒試一次就放棄整批。</summary>
+    [Fact]
+    public async Task 查不到網址時另外多試三次_不占一般重試次數()
+    {
+        var calls = 0;
+        var handler = new ScriptedHandler(_ => ++calls switch
+        {
+            1 or 3 => Reply.NameFailure,
+            2 => Reply.TemporaryNameFailure,
+            4 => Reply.Blank,
+            _ => Reply.Ok
+        });
+
+        var snapshot = await NewClient(handler).GetQuotesAsync(StockUniverse(50), retryOnce: true);
+
+        Assert.Equal(50, snapshot.Quotes.Count);
+        Assert.Empty(snapshot.MissingTickers);
+        Assert.Equal(5, calls);
+    }
+
+    [Fact]
+    public async Task 一直查不到網址時仍會放棄_不會卡住整輪()
+    {
+        var universe = StockUniverse(300);
+        var broken = universe[200].Ticker;
+        var handler = new ScriptedHandler(exCh => exCh.Contains($"_{broken}.", StringComparison.Ordinal) ? Reply.NameFailure : Reply.Ok);
+
+        var snapshot = await NewClient(handler).GetQuotesAsync(universe, retryOnce: true);
+
+        Assert.Contains(broken, snapshot.MissingTickers.Select(item => item.Ticker));
+        Assert.Equal(5, handler.CallsFor(exCh => exCh.Contains($"_{broken}.", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public async Task 冷門股查不到網址時留在最前面重試_不記成失敗()
+    {
+        var cold = StockUniverse(300).Select(item => new IntradayColdTicker(item.Market, item.Ticker, StockKind.CommonStock)).ToArray();
+        var calls = 0;
+        var batches = new List<IntradayColdBatch>();
+
+        var left = await NewClient(new ScriptedHandler(_ => ++calls <= 5 ? Reply.NameFailure : Reply.Ok))
+            .CollectColdAsync(cold, TimeSpan.FromSeconds(30), batches.Add);
+
+        Assert.Equal(0, left);
+        Assert.Equal(300, batches.Sum(batch => batch.Quotes.Count));
+        Assert.Equal(cold[0].Ticker, batches[0].Asked[0].Ticker);
+
+        // 整段都查不到：到點就停，全部留給下一輪，沒有一批被記成失敗。
+        batches.Clear();
+        var client = new MisIntradayClient(new HttpClient(new ScriptedHandler(_ => Reply.NameFailure)), NullLogger<MisIntradayClient>.Instance)
+        {
+            NameRetryDelays = [TimeSpan.FromMilliseconds(20)]
+        };
+        Assert.Equal(300, await client.CollectColdAsync(cold, TimeSpan.FromMilliseconds(200), batches.Add));
+        Assert.Empty(batches);
+    }
+
     private sealed class StuckHandler : HttpMessageHandler
     {
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
@@ -526,7 +583,8 @@ public class MisIntradayFailureToleranceTests
         new HttpClient(handler),
         NullLogger<MisIntradayClient>.Instance)
     {
-        RetryDelayUnit = TimeSpan.Zero
+        RetryDelayUnit = TimeSpan.Zero,
+        NameRetryDelays = [TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero]
     };
 
     private static (Market Market, string Ticker)[] StockUniverse(int count)
@@ -536,6 +594,8 @@ public class MisIntradayFailureToleranceTests
     private enum Reply
     {
         Ok,
+        NameFailure,
+        TemporaryNameFailure,
         Blank
     }
 
@@ -553,7 +613,20 @@ public class MisIntradayFailureToleranceTests
             var exCh = System.Web.HttpUtility.ParseQueryString(request.RequestUri!.Query)["ex_ch"] ?? string.Empty;
             requests.Add(exCh);
 
-            if (decide(exCh) == Reply.Blank)
+            var reply = decide(exCh);
+
+            if (reply == Reply.NameFailure)
+            {
+                throw new HttpRequestException(HttpRequestError.NameResolutionError, "Name or service not known");
+            }
+
+            if (reply == Reply.TemporaryNameFailure)
+            {
+                throw new HttpRequestException("Resource temporarily unavailable",
+                    new System.Net.Sockets.SocketException((int)System.Net.Sockets.SocketError.TryAgain));
+            }
+
+            if (reply == Reply.Blank)
             {
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
                 {
