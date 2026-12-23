@@ -21661,7 +21661,7 @@ async function applyAssetOcrHoldings(view, selected, effectiveDate, today) {
 
         const error = await response.json().catch(() => null);
         if (response.status === 403 && error?.code === '42501') {
-            throw new Error('請使用 Frank 最高權限登入後更新持股');
+            throw new Error('目前登入的帳號不能更新這個帳戶的持股');
         }
         if (error?.message === 'asset_ocr_holdings_changed') {
             throw new Error('帳戶持股已更新，請重新核對差異');
@@ -22086,10 +22086,13 @@ function makeAssetScreenshotFlow(view) {
             '儲存持股更新中…',
             async () => {
                 await applyAssetOcrHoldings(view, selected, effectiveDate, today);
-                void requestAssetStockReview(view.id).catch(() => {
-                    // 快照已保存，定期復盤會補算。
-                    console.warn('無法立即啟動持倉復盤，將由定期排程處理。');
-                });
+                // 選股復盤只有 Frank 的帳戶；其他登入身分存檔後不必叫它重算。
+                if (loginAccount?.email === FRANK_ADMIN_EMAIL) {
+                    void requestAssetStockReview(view.id).catch(() => {
+                        // 快照已保存，定期復盤會補算。
+                        console.warn('無法立即啟動持倉復盤，將由定期排程處理。');
+                    });
+                }
             },
             successNotice);
 

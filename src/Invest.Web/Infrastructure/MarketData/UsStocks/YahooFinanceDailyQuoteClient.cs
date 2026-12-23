@@ -47,9 +47,10 @@ public sealed class YahooFinanceDailyQuoteClient(
 
         // 日 K 有時只給開高低量、收盤是 null，而且一整天都不補（2026-12-22 美股全部如此，12-18 拖了四天）。
         // 收盤價在同一份回應的 meta 裡；已經隔了一個交易日的，則是 range=1d 回應的「前一日收盤」。
+        // 隔天連開高低量都可能被清成 null（12-22 就是），那時由 30 分鐘線還原。
         FillLatestClose(ticker, series, bars);
 
-        if (bars.Count >= 2 && bars[^2].IsMissingClose)
+        if (bars.Count >= 2 && (bars[^2].IsMissingClose || bars[^2].IsEmpty))
         {
             await FillPreviousCloseAsync(ticker, bars, cancellationToken);
         }
@@ -62,11 +63,12 @@ public sealed class YahooFinanceDailyQuoteClient(
         return ToQuotes(ticker, name, bars);
     }
 
-    private async Task<JsonElement?> FetchSeriesAsync(string ticker, string range, CancellationToken cancellationToken)
+    private async Task<JsonElement?> FetchSeriesAsync(
+        string ticker, string range, CancellationToken cancellationToken, string interval = "1d")
     {
         var url = "https://query1.finance.yahoo.com/v8/finance/chart/"
             + Uri.EscapeDataString(ticker)
-            + $"?range={range}&interval=1d";
+            + $"?range={range}&interval={interval}";
 
         using var response = await httpClient.GetAsync(url, cancellationToken);
 
@@ -116,6 +118,9 @@ public sealed class YahooFinanceDailyQuoteClient(
     {
         /// <summary>有成交、有高低價，只差收盤價。整根都是 null 的休市佔位棒不算。</summary>
         public bool IsMissingClose => Close is null && High is > 0m && Low is > 0m && Volume is > 0m;
+
+        /// <summary>整列都是 null：休市佔位棒，或 Yahoo 把已收盤那天清空了。</summary>
+        public bool IsEmpty => Open is null && High is null && Low is null && Close is null;
     }
 
     private static List<Bar> ReadBars(JsonElement series)
@@ -185,7 +190,28 @@ public sealed class YahooFinanceDailyQuoteClient(
             return;
         }
 
-        bars[^2] = WithClose(ticker, bars[^2], ReadMetaNumber(today, "chartPreviousClose"));
+        var previous = bars[^2];
+        if (previous.IsEmpty)
+        {
+            // 休市日沒有 30 分鐘線，自然維持空的。成交量不含開收盤競價，會比正式值低；
+            // Yahoo 之後補回正式日 K 時，下一次更新會整列蓋掉。
+            if (await FetchSeriesAsync(ticker, "5d", cancellationToken, "30m") is not { } intraday
+                || ReadBars(intraday).Where(bar => bar.Date == previous.Date && bar.Close is not null).ToArray() is not { Length: > 0 } slices)
+            {
+                return;
+            }
+
+            previous = previous with
+            {
+                Open = slices[0].Open,
+                High = slices.Max(bar => bar.High),
+                Low = slices.Min(bar => bar.Low),
+                Volume = slices.Sum(bar => bar.Volume ?? 0m)
+            };
+            logger.LogInformation("Yahoo Finance 的 {Ticker} {Date} 日 K 整列空白，由 30 分鐘線還原開高低量。", ticker, previous.Date);
+        }
+
+        bars[^2] = WithClose(ticker, previous, ReadMetaNumber(today, "chartPreviousClose"));
     }
 
     /// <summary>補上的收盤價必須落在當天高低價之間，對不上就維持缺漏，不猜。</summary>

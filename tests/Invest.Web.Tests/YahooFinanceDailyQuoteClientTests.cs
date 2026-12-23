@@ -140,6 +140,39 @@ public sealed class YahooFinanceDailyQuoteClientTests
         Assert.Equal(136m, series[new DateOnly(2026, 12, 23)].ClosePrice);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)] // 休市日：30 分鐘線也沒有那一天
+    public async Task 前一天整列被清空時由三十分鐘線還原(bool traded)
+    {
+        const string threeBars = """
+            "timestamp":[1797863400,1797949800,1798036200],"indicators":{"quote":[{
+                "open":[140,null,135],"high":[142,null,137],"low":[139,null,134],"close":[141.44,null,136],"volume":[100,null,300]}]}
+            """;
+        const string oneBar = """
+            "timestamp":[1798036200],"indicators":{"quote":[{"open":[135],"high":[137],"low":[134],"close":[136],"volume":[300]}]}
+            """;
+        var intraday = traded
+            ? """
+              "timestamp":[1797865200,1797949800,1797951600,1797953400,1798036200],"indicators":{"quote":[{
+                  "open":[1,134.91,135,null,135],"high":[999,136,136.45,null,137],"low":[1,134,133.89,null,134],"close":[141,135,134.91,null,136],"volume":[9,20,30,null,9]}]}
+              """
+            : oneBar;
+        var client = Client(Close22 + Day + 60,
+            Chart(threeBars, Open22 + Day, Close22 + Day, Close22 + Day, 136m, previousClose: 90m),
+            Chart(oneBar, Open22 + Day, Close22 + Day, Close22 + Day, 136m, previousClose: 134.93m),
+            Chart(intraday, Open22 + Day, Close22 + Day, Close22 + Day, 136m));
+
+        var series = await client.GetDailyTimeSeriesAsync("NVDA", "NVIDIA");
+
+        Assert.Equal(traded, series.TryGetValue(new DateOnly(2026, 12, 22), out var quote));
+        if (traded)
+        {
+            Assert.Equal((134.91m, 136.45m, 133.89m, 134.93m, 50m),
+                (quote!.OpenPrice, quote.HighPrice, quote.LowPrice, quote.ClosePrice, quote.TradingVolume));
+        }
+    }
+
     [Fact]
     public async Task 只要已收盤資料時不回傳交易中的當天()
     {

@@ -67,15 +67,15 @@ public sealed class IntradayTopicHeatWorker(
 
     /// <summary>
     /// 只消費目前已保存、但尚未產生族群熱度的 raw run，供收盤後維運／補算流程使用。
-    /// 不會呼叫 MIS，也不會建立新的 intraday_runs；回傳 false 代表另一個 consumer 仍持有
-    /// lease，或 drain 後仍有 pending run，呼叫端應讓 workflow 失敗並留下警報。
+    /// 不會呼叫 MIS，也不會建立新的 intraday_runs；回傳 false 代表 drain 後仍有
+    /// pending run，呼叫端應讓 workflow 失敗；null 代表另一個 consumer 正在處理，這次不必做。
     /// </summary>
-    public async Task<bool> RunOnceAsync(CancellationToken cancellationToken = default)
+    public async Task<bool?> RunOnceAsync(CancellationToken cancellationToken = default)
     {
         if (!await TryAcquireConsumerLeaseAsync(cancellationToken))
         {
-            logger.LogWarning("盤中族群 recovery 無法取得 consumer lease；保留 pending run 給下一次重試。");
-            return false;
+            logger.LogInformation("另一個 Collector 正在處理盤中族群，這次補算略過。");
+            return null;
         }
 
         try

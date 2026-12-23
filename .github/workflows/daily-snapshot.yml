@@ -781,6 +781,14 @@ jobs:
               dotnet run -c Release --project src/Invest.Web -- close-coverage manifest "$GITHUB_WORKSPACE/publish/site/manifest.json"
               coverage=$?
           fi
+
+          # 18:00 之後、完整流程還在收今天的行情時，純發布一定看得到「今天缺盤後檔」。
+          # 那不是缺口；只有今天缺的話不亮也不收警報，留給完整流程跑完再判斷。
+          if [ "$coverage" -ne 0 ] && [ '${{ inputs.publish-only }}' = 'true' ] \
+              && dotnet run -c Release --project src/Invest.Web -- close-coverage check-before-today; then
+              echo "只有今天的盤後行情還沒到，由完整流程判斷，這次不更動警報。"
+              exit 0
+          fi
           set -e
 
           if [ "$coverage" -eq 0 ]; then

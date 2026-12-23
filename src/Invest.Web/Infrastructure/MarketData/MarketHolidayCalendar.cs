@@ -12,7 +12,7 @@ public static class MarketHolidayCalendar
     private static readonly IReadOnlyDictionary<string, HashSet<DateOnly>> ClosedDates =
         new Dictionary<string, HashSet<DateOnly>>(StringComparer.Ordinal)
         {
-            // JPX 2026 現貨市場休業日：
+            // JPX 2026、2027 現貨市場休業日：
             // https://www.jpx.co.jp/english/corporate/about-jpx/calendar/
             ["jp"] =
             [
@@ -21,7 +21,13 @@ public static class MarketHolidayCalendar
                 new(2026, 5, 3), new(2026, 5, 4), new(2026, 5, 5), new(2026, 5, 6),
                 new(2026, 7, 20), new(2026, 8, 11), new(2026, 9, 21), new(2026, 9, 22),
                 new(2026, 9, 23), new(2026, 10, 12), new(2026, 11, 3), new(2026, 11, 23),
-                new(2026, 12, 31)
+                new(2026, 12, 31),
+
+                new(2027, 1, 1), new(2027, 1, 11), new(2027, 2, 11), new(2027, 2, 23),
+                new(2027, 3, 22), new(2027, 4, 29), new(2027, 5, 3), new(2027, 5, 4),
+                new(2027, 5, 5), new(2027, 7, 19), new(2027, 8, 11), new(2027, 9, 20),
+                new(2027, 9, 23), new(2027, 10, 11), new(2027, 11, 3), new(2027, 11, 23),
+                new(2027, 12, 31)
             ],
 
             // KRX 2026 現貨市場休市日；週末另行由 IsTradingDay 擋下。

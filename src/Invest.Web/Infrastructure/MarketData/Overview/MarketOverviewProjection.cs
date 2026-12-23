@@ -11,7 +11,8 @@ public static class MarketOverviewProjection
     /// </summary>
     public static MarketOverviewProjectionResult ToLatestGroup(
         IReadOnlyList<MarketOverviewSnapshot> history,
-        MarketOverviewDefinition definition)
+        MarketOverviewDefinition definition,
+        MarketOverviewRawScoreCache? cache = null)
     {
         var symbols = MarketOverviewCatalog.SymbolsFor(definition);
         var asOf = MarketOverviewCalculator.DetermineAsOfDate(history, symbols);
@@ -24,7 +25,7 @@ public static class MarketOverviewProjection
         var taipei = TimeZoneInfo.FindSystemTimeZoneById("Asia/Taipei");
         var today = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, taipei).Date);
 
-        var group = ToGroupAt(cappedHistory, definition, asOf.AsOfDate, requireCurrentValues: false);
+        var group = ToGroupAt(cappedHistory, definition, asOf.AsOfDate, requireCurrentValues: false, cache);
         if (asOf.AsOfDate is { } asOfDate)
         {
             group = group with
@@ -75,14 +76,15 @@ public static class MarketOverviewProjection
         IReadOnlyList<MarketOverviewSnapshot> history,
         MarketOverviewDefinition definition,
         DateOnly? asOfDate,
-        bool requireCurrentValues)
+        bool requireCurrentValues,
+        MarketOverviewRawScoreCache? cache = null)
     {
         if (asOfDate is not { } date)
         {
             return new MarketOverviewGroup(null, null, null, [], [], null, []);
         }
 
-        var heat = MarketOverviewCalculator.CalculateHeatAt(history, definition, date);
+        var heat = MarketOverviewCalculator.CalculateHeatAt(history, definition, date, cache);
         var indices = definition.Indices
             .Where(symbol => !requireCurrentValues || HasQuoteOn(history, date, symbol.Symbol))
             .Select(symbol => MarketOverviewCalculator.CalculateIndex(history, symbol.Symbol, symbol.DisplayName))

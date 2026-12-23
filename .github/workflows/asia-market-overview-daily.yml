@@ -79,6 +79,13 @@ jobs:
         continue-on-error: true
         run: dotnet run -c Release --project src/Invest.Web -- market-turnover --markets jp,kr
 
+      # 歷來上榜股的日 K 在這裡更新好，網站發布只讀檔，不必每次重抓五百多檔。
+      - name: 更新上榜股日 K
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 20
+        run: dotnet run -c Release --project src/Invest.Web -- backfill-turnover-bars --markets jp,kr
+
       # 上一步允許失敗，漏收時整輪仍是綠燈；這裡讀檔確認最近一個已收盤交易日真的存到了。
       - name: 檢查日韓成交排行
         id: turnover
@@ -95,6 +102,9 @@ jobs:
           # git add 會以 pathspec 錯誤整步中止，連帶擋掉已經回補好的總覽日線。
           if [ -d imports-turnover ]; then
               git add -A imports-turnover
+          fi
+          if [ -d imports-turnover-bars ]; then
+              git add -A imports-turnover-bars
           fi
 
           if git diff --cached --name-only --diff-filter=D | grep -q .; then

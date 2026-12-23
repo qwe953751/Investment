@@ -80,3 +80,18 @@ test('OCR 長說明放在可點開的泡泡，簡短說明留在上傳區', () =
     assert.match(siteScript, /上傳持股截圖，核對辨識差異後更新持股與選股復盤/);
     assert.match(siteCss, /\.asset-ocr-help-bubble/);
 });
+
+test('財神只能更新自己的帳戶，Frank 的既有政策不變', () => {
+    const sql = fs.readFileSync(path.join(root, 'db', '081_fortune_ocr_and_agent_login_alert.sql'), 'utf8');
+    assert.match(sql, /when 'fortune@investment\.local' then exists \([\s\S]*?a\.id = p_account_id and o\.name = '財神'\)/);
+    assert.match(sql, /else false/);
+    assert.doesNotMatch(sql, /drop policy|to anon/);
+    // 081 換掉的是 080 裡的這一段；080 若改寫，081 會中止而不是默默沒生效。
+    const guard = sql.match(/\$guard\$([\s\S]*?)\$guard\$/)[1];
+    assert.ok(migration.includes(guard));
+});
+
+test('只有 Frank 的登入會叫選股復盤重算', () => {
+    const call = siteScript.indexOf('void requestAssetStockReview(view.id)');
+    assert.match(siteScript.slice(call - 200, call), /loginAccount\?\.email === FRANK_ADMIN_EMAIL/);
+});

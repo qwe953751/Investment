@@ -351,6 +351,37 @@ public sealed class MarketOverviewCalculatorTests
         Assert.Empty(result.AheadSymbols);
     }
 
+    [Fact]
+    public void 共用原始分數快取時每個截止日的結果與逐日重算相同()
+    {
+        foreach (var definition in MarketOverviewCatalog.Definitions)
+        {
+            // 走勢要有起伏，分數才會每天不同；一路上漲的資料分不出快取拿錯天。
+            var symbols = MarketOverviewCatalog.SymbolsFor(definition);
+            var history = Enumerable.Range(0, 300)
+                .Select(day => Snapshot(
+                    new DateOnly(2026, 1, 1).AddDays(day),
+                    symbols.Select((symbol, index) => (
+                        symbol.Symbol,
+                        Close: 100m + index + ((day * 7 + index * 13) % 23) - ((day / 9 + index) % 5) * 4m,
+                        TradingValue: 1_000m + (day * 31 + index * 17) % 400)).ToArray()))
+                .ToArray();
+            var cache = new MarketOverviewRawScoreCache();
+
+            var scores = new[] { 298, 299, 300 }.Select(count =>
+            {
+                var slice = history[..count];
+                var expected = MarketOverviewProjection.ToLatestGroup(slice, definition).Group;
+                var actual = MarketOverviewProjection.ToLatestGroup(slice, definition, cache).Group;
+                Assert.Equal(System.Text.Json.JsonSerializer.Serialize(expected), System.Text.Json.JsonSerializer.Serialize(actual));
+                return actual.HeatScore;
+            }).ToArray();
+
+            Assert.All(scores, score => Assert.NotNull(score));
+            Assert.True(scores.Distinct().Count() > 1);
+        }
+    }
+
     private static MarketOverviewSnapshot[] BuildHistory(params (string Symbol, decimal Base, decimal Volume)[] symbols)
     {
         return Enumerable.Range(0, 260)

@@ -48,12 +48,13 @@ using System.Text.Json.Serialization;
 //   dotnet run --project src/Invest.Web -- backfill-overview [--markets us,crypto|jp,kr]
 //   dotnet run --project src/Invest.Web -- market-overview-intraday [--markets jp,kr] [--loop]
 //   dotnet run --project src/Invest.Web -- market-turnover --markets us,jp,kr [--intraday]
+//   dotnet run --project src/Invest.Web -- backfill-turnover-bars --markets us,jp,kr
 //   dotnet run --project src/Invest.Web -- backfill-turnover --markets us,jp,kr [--since yyyy-MM-dd] [--overwrite]
 //   dotnet run --project src/Invest.Web -- export   [輸出目錄]
 //   dotnet run --project src/Invest.Web -- intraday [--loop|--probe]
 //   dotnet run --project src/Invest.Web -- backfill-intraday-heat [--via-management-api]
 //   dotnet run --project src/Invest.Web -- backfill-intraday-topic
-//   dotnet run --project src/Invest.Web -- close-coverage check|repair|date yyyy-MM-dd|manifest <manifest.json>
+//   dotnet run --project src/Invest.Web -- close-coverage check|check-before-today|repair|date yyyy-MM-dd|manifest <manifest.json>
 //   dotnet run --project src/Invest.Web -- market-day
 //   dotnet run --project src/Invest.Web -- export-market-calendar <輸出檔路徑>
 //   dotnet run --project src/Invest.Web -- import-asset-operation-sheet
@@ -89,7 +90,7 @@ if (command == "asset-formulas")
 }
 var isConsoleCommand =
     command == "backfill-periods" ||
-    command is "backfill" or "backfill-bars" or "backfill-index-weights" or "backfill-etfs" or "backfill-emerging" or "backfill-tdr" or "backfill-reference" or "close-coverage" or "verify-kline-cache" or "backfill-us" or "backfill-overview" or "crypto-overview" or "market-overview-intraday" or "market-turnover" or "backfill-turnover" or "verify-turnover" or "sync-revenue-filings" or "verify-us-freshness" or "export" or "intraday" or "backfill-intraday-heat" or "backfill-intraday-topic"
+    command is "backfill" or "backfill-bars" or "backfill-index-weights" or "backfill-etfs" or "backfill-emerging" or "backfill-tdr" or "backfill-reference" or "close-coverage" or "verify-kline-cache" or "backfill-us" or "backfill-overview" or "crypto-overview" or "market-overview-intraday" or "market-turnover" or "backfill-turnover" or "backfill-turnover-bars" or "verify-turnover" or "sync-revenue-filings" or "verify-us-freshness" or "export" or "intraday" or "backfill-intraday-heat" or "backfill-intraday-topic"
         or "market-structure-intraday-audit" or "market-structure-audit" or "repair-market-indices" or "rebuild-market-structure" or "rebuild-intraday-ranking" or "sync" or "sync-fx" or "verify" or "status" or "curve" or "revenue" or "material-events" or "alert" or "alert-clear" or "ocr-poc" or "ocr-worker" or "market-day" or "export-market-calendar" or "import-asset-operation-sheet" or "etf-dividends";
 
 string[] hostArgs = isConsoleCommand || command == "asset-preview" ? [] : args;
@@ -218,6 +219,8 @@ builder.Services.AddTransient<MarketOverviewIntradayCollector>();
 builder.Services.AddTransient<YahooScreenerMarketTurnoverClient>();
 builder.Services.AddTransient<MarketTurnoverCollector>();
 builder.Services.AddTransient<MarketTurnoverBackfiller>();
+builder.Services.AddSingleton<TurnoverLeaderBarStore>(services => new(services.GetRequiredService<IHostEnvironment>()));
+builder.Services.AddTransient<TurnoverLeaderBarBackfiller>();
 builder.Services.AddSingleton<TradingValueRankingCalculator>();
 builder.Services.AddSingleton<TradingValueRankingQueryService>();
 builder.Services.AddSingleton<IndexWeightStore>();
@@ -492,6 +495,12 @@ if (command is "market-turnover")
 if (command is "backfill-turnover")
 {
     await RunMarketTurnoverBackfillAsync(app.Services, args);
+    return;
+}
+
+if (command is "backfill-turnover-bars")
+{
+    await RunTurnoverLeaderBarsAsync(app.Services, args);
     return;
 }
 
@@ -2256,10 +2265,22 @@ static async Task RunIntradayTopicBackfillAsync(IServiceProvider services)
     Console.WriteLine("開始補算盤中族群 backlog（只讀既有 raw，不重抓 MIS）。");
     var complete = await worker.RunOnceAsync(cts.Token);
 
-    if (!complete)
+    if (complete is null)
+    {
+        // 接力的下一棒已經在收集並處理同一批資料，這不是故障，不必讓整輪變紅。
+        Console.WriteLine("盤中收集正在處理族群資料，這次補算略過。");
+        if (Environment.GetEnvironmentVariable("GITHUB_OUTPUT") is { Length: > 0 } output)
+        {
+            await File.AppendAllTextAsync(output, "skipped=true\n");
+        }
+
+        return;
+    }
+
+    if (complete is false)
     {
         Console.Error.WriteLine(
-            "盤中族群 recovery 未完成：仍有 pending run 或另一個 consumer 正在處理。"
+            "盤中族群 recovery 未完成：仍有 pending run。"
             + "保留待辦，下一次 recovery 會重試。 ");
         Environment.ExitCode = 1;
         return;
@@ -3015,15 +3036,20 @@ static async Task<int> RunCloseCoverageAsync(IServiceProvider services, string[]
         return valid ? 0 : 2;
     }
 
-    if (mode is not ("check" or "repair" or "manifest") || (mode == "manifest" && args.Length != 3))
+    if (mode is not ("check" or "check-before-today" or "repair" or "manifest") || (mode == "manifest" && args.Length != 3))
     {
-        Console.Error.WriteLine("用法：close-coverage check|repair|date yyyy-MM-dd|manifest <manifest.json>");
+        Console.Error.WriteLine("用法：close-coverage check|check-before-today|repair|date yyyy-MM-dd|manifest <manifest.json>");
         return 1;
     }
 
     try
     {
         var dueThrough = DailyCloseCoverage.DueThrough(DateTimeOffset.UtcNow);
+        if (mode == "check-before-today")
+        {
+            dueThrough = DailyCloseCoverage.DueBeforeToday(DateTimeOffset.UtcNow);
+        }
+
         var dates = await scope.ServiceProvider.GetRequiredService<IntradayCurveStore>()
             .LoadTradingDatesAsync(dueThrough);
         var gaps = await DailyCloseCoverage.FindGapsAsync(dates, store);
@@ -3204,6 +3230,30 @@ static async Task RunMarketTurnoverAsync(IServiceProvider services, string[] arg
     // 提交與 Supabase 同步——2026-09-15 起這裡的例外讓美股快取落後 7 天、日韓落後
     // 4 天，卻沒有任何一項失敗跟這些既有功能本身有關。缺資料的市場已經在上面
     // 印出警告，指令本身不再視為失敗。
+}
+
+/// <summary>
+/// 更新歷來上榜海外個股的日 K 到 data/imports-turnover-bars，網站匯出只讀這裡。
+/// 個別標的抓不到只警告；被限流中止時回非零，讓 workflow 顯示這一步沒做完（已抓到的照常保存）。
+/// </summary>
+static async Task RunTurnoverLeaderBarsAsync(IServiceProvider services, string[] args)
+{
+    var markets = ParseMarketOverviewMarkets(args) ?? ["us", "jp", "kr"];
+    using var scope = services.CreateScope();
+    var report = await scope.ServiceProvider.GetRequiredService<TurnoverLeaderBarBackfiller>()
+        .RunAsync(markets, new Progress<string>(Console.WriteLine));
+
+    Console.WriteLine($"海外上榜股日 K（{string.Join(", ", markets)}）：{report.Symbols} 檔，更新 {report.Updated} 檔，其中抓整段 {report.Full} 檔，失敗 {report.Failed.Count} 檔。");
+    if (report.Failed.Count > 0)
+    {
+        Console.WriteLine($"::warning::海外上榜股日 K 沒更新到：{string.Join(", ", report.Failed.Take(20))}");
+    }
+
+    if (report.Stopped)
+    {
+        Console.Error.WriteLine("Yahoo Finance 連續限流，剩下的下一次再補。");
+        Environment.ExitCode = 1;
+    }
 }
 
 /// <summary>

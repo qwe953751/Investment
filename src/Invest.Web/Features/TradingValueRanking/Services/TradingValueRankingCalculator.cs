@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Invest.Web.Domain.Stocks;
 using Invest.Web.Features.TradingValueRanking.Models;
 
@@ -27,7 +28,7 @@ public sealed class TradingValueRankingCalculator
     public const int BaselineDays = 20;
 
     private readonly object _indexLock = new();
-    private readonly Dictionary<DateOnly, MarketHeatMetrics?> _heatCache = [];
+    private readonly ConcurrentDictionary<DateOnly, Lazy<MarketHeatMetrics?>> _heatCache = [];
 
     private MarketDataSet? _indexedDataSet;
     private DateOnly[] _allDates = [];
@@ -334,25 +335,16 @@ public sealed class TradingValueRankingCalculator
     /// 五次呼叫其實是同一個答案。快取起來，避免同一天被重算五遍。
     /// </summary>
     private MarketHeatMetrics? GetMarketHeat(MarketDataSet dataSet, DateOnly date)
-    {
-        lock (_indexLock)
+        // 用 Lazy 讓同一天只算一次，但不同日期不必排隊等同一把鎖（匯出會平行算 120 天）。
+        => _heatCache.GetOrAdd(date, day => new Lazy<MarketHeatMetrics?>(() =>
         {
-            if (_heatCache.TryGetValue(date, out var cached))
-            {
-                return cached;
-            }
-
             // 熱絡摘要也必須使用同一個歷史身分，不能被未來種類／名單改掉。
-            var stocks = _identities?.Through(date) ?? _stocksByTicker;
+            var stocks = _identities?.Through(day) ?? _stocksByTicker;
             var trading = _byTicker.Where(pair => stocks.TryGetValue(pair.Key, out var stock)
                     && stock.Kind == StockKind.CommonStock)
                 .SelectMany(pair => pair.Value).ToArray();
-            var result = MarketHeatCalculator.Calculate(trading, dataSet.MarketIndices, date);
-            _heatCache[date] = result;
-
-            return result;
-        }
-    }
+            return MarketHeatCalculator.Calculate(trading, dataSet.MarketIndices, day);
+        })).Value;
 
     /// <summary>
     /// 依排行模式排序。平手時以代號遞增決定先後，確保每次結果一致。

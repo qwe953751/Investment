@@ -14,6 +14,10 @@ public static class DailyCloseCoverage
         return local.TimeOfDay >= TimeSpan.FromHours(18) ? today : today.AddDays(-1);
     }
 
+    /// <summary>不含今天：完整流程 18:00 才開始收今天的行情，純發布不能替它判定缺漏。</summary>
+    public static DateOnly DueBeforeToday(DateTimeOffset now)
+        => DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(now, Taipei).DateTime).AddDays(-1);
+
     public static bool IsValid(DateOnly date, DailyQuoteSnapshot? snapshot)
         => snapshot is
             {

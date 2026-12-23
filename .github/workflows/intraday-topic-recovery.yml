@@ -34,12 +34,15 @@ jobs:
           dotnet-version: '10.0.x'
 
       - name: 補算盤中族群 backlog
+        id: backlog
         env:
           SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
           SUPABASE_STORAGE_SECRET_KEY: ${{ secrets.SUPABASE_STORAGE_SECRET_KEY }}
         run: dotnet run -c Release --project src/Invest.Web -- backfill-intraday-topic
 
+      # 下一棒已經在收集時由它處理；兩個指標檔正在變動，此時比對只會誤判。
       - name: 驗證族群公開快取
+        if: ${{ steps.backlog.outputs.skipped != 'true' }}
         env:
           RAW_LATEST_URL: https://dehzxlxyfvtnylwgbmqy.supabase.co/storage/v1/object/public/intraday-snapshots/latest.json
           TOPIC_LATEST_URL: https://dehzxlxyfvtnylwgbmqy.supabase.co/storage/v1/object/public/intraday-snapshots/topic-latest.json

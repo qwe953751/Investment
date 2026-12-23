@@ -43,6 +43,13 @@ public sealed class DailyCloseCoverageTests
             DailyCloseCoverage.DueThrough(new DateTimeOffset(2026, 10, 6, 18, 0, 0, TimeSpan.FromHours(8))));
     }
 
+    [Theory]
+    [InlineData(18)]
+    [InlineData(23)]
+    public void 純發布判斷缺口時不含今天(int hour)
+        => Assert.Equal(new DateOnly(2026, 10, 5),
+            DailyCloseCoverage.DueBeforeToday(new DateTimeOffset(2026, 10, 6, hour, 0, 0, TimeSpan.FromHours(8))));
+
     private static DailyQuoteSnapshot ValidSnapshot(DateOnly date) => new()
     {
         SchemaVersion = DailyQuoteSnapshot.CurrentSchemaVersion,

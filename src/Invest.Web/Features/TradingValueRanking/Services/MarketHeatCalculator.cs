@@ -127,13 +127,19 @@ public static class MarketHeatCalculator
             .Select(group => group.Last())
             .ToArray();
 
-        var previousCloseByTicker = trading
-            .Where(row => row.TradingDate < date && row.ClosePrice is > 0m)
-            .GroupBy(row => row.Ticker, StringComparer.Ordinal)
-            .ToDictionary(
-                group => group.Key,
-                group => group.OrderByDescending(row => row.TradingDate).First().ClosePrice!.Value,
-                StringComparer.Ordinal);
+        // 每檔在這一天之前的最後一個收盤價。全表有上百萬列，逐檔分組排序會佔掉匯出的大半時間，掃一次就夠。
+        var previousRowByTicker = new Dictionary<string, DailyStockTrading>(StringComparer.Ordinal);
+        foreach (var row in trading)
+        {
+            if (row.TradingDate < date && row.ClosePrice is > 0m
+                && (!previousRowByTicker.TryGetValue(row.Ticker, out var latest) || row.TradingDate > latest.TradingDate))
+            {
+                previousRowByTicker[row.Ticker] = row;
+            }
+        }
+
+        var previousCloseByTicker = previousRowByTicker.ToDictionary(
+            pair => pair.Key, pair => pair.Value.ClosePrice!.Value, StringComparer.Ordinal);
 
         var up = 0;
         var down = 0;

@@ -50,13 +50,16 @@ public static class MarketOverviewCalculator
     public static MarketOverviewHeatResult CalculateHeatAt(
         IReadOnlyList<MarketOverviewSnapshot> history,
         MarketOverviewDefinition definition,
-        DateOnly targetDate)
+        DateOnly targetDate,
+        MarketOverviewRawScoreCache? cache = null)
     {
         var indexScores = definition.Indices.ToDictionary(
             symbol => symbol.Symbol,
             symbol => SmoothToDate(
                 history,
                 targetDate,
+                cache,
+                $"{definition.Key}|index|{symbol.Symbol}",
                 (slice, date) => definition.IsCrypto
                     ? CalculateCoinRaw(slice, symbol.Symbol, date)
                     : CalculateIndexRaw(slice, symbol.Symbol, definition.RiskSymbol?.Symbol, date)),
@@ -69,6 +72,8 @@ public static class MarketOverviewCalculator
             sectorScore = SmoothToDate(
                 history,
                 targetDate,
+                cache,
+                $"{definition.Key}|sector",
                 (slice, date) => CalculateSectorBlockRaw(slice, definition, date));
             sectorValidCount = CountValidSectors(history, definition, targetDate);
         }
@@ -76,6 +81,8 @@ public static class MarketOverviewCalculator
         var compositeScore = SmoothToDate(
             history,
             targetDate,
+            cache,
+            $"{definition.Key}|composite",
             (slice, date) => CalculateCompositeRaw(slice, definition, date));
 
         return new MarketOverviewHeatResult(compositeScore, indexScores, sectorScore, sectorValidCount);
@@ -505,6 +512,8 @@ public static class MarketOverviewCalculator
     private static decimal? SmoothToDate(
         IReadOnlyList<MarketOverviewSnapshot> history,
         DateOnly targetDate,
+        MarketOverviewRawScoreCache? cache,
+        string scoreKey,
         Func<IReadOnlyList<MarketOverviewSnapshot>, DateOnly, decimal?> rawCalculator)
     {
         decimal? previous = null;
@@ -513,7 +522,8 @@ public static class MarketOverviewCalculator
             .Distinct()
             .OrderBy(date => date))
         {
-            var raw = rawCalculator(history.Where(snapshot => snapshot.TradingDate <= date).ToArray(), date);
+            decimal? Calculate() => rawCalculator(history.Where(snapshot => snapshot.TradingDate <= date).ToArray(), date);
+            var raw = cache is null ? Calculate() : cache.GetOrAdd(scoreKey, date, Calculate);
             previous = raw is { } value
                 ? previous is { } prior ? (value + prior) / 2m : value
                 : null;
@@ -607,6 +617,25 @@ public static class MarketOverviewCalculator
         decimal ClosePrice,
         decimal TradingValue,
         decimal TradingVolume);
+}
+
+/// <summary>
+/// 每天的原始分數只取決於當天（含）以前的行情，匯出 120 個基準日時不必每次從頭重算整段歷史。
+/// 只能在「同一份 history、只差截止日」的呼叫之間共用；換一份資料就要換一個新的快取。
+/// </summary>
+public sealed class MarketOverviewRawScoreCache
+{
+    private readonly Dictionary<(string Key, DateOnly Date), decimal?> _scores = [];
+
+    internal decimal? GetOrAdd(string key, DateOnly date, Func<decimal?> calculate)
+    {
+        if (!_scores.TryGetValue((key, date), out var score))
+        {
+            _scores[(key, date)] = score = calculate();
+        }
+
+        return score;
+    }
 }
 
 public sealed record MarketOverviewHeatResult(

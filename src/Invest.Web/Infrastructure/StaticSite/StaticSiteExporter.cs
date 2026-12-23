@@ -55,6 +55,7 @@ public sealed class StaticSiteExporter(
     MarketOverviewStore marketOverview,
     MarketTurnoverStore marketTurnover,
     IntradayCurveStore curveStore,
+    TurnoverLeaderBarStore turnoverBars,
     YahooFinanceDailyQuoteClient turnoverKLineClient,
     ILogger<StaticSiteExporter> logger,
     IConfiguration configuration,
@@ -82,6 +83,9 @@ public sealed class StaticSiteExporter(
 
     /// <summary>跟回補指令同一個節流間隔，避免被 Yahoo 判定成異常流量。</summary>
     private const int TurnoverLeaderKLineRequestDelayMilliseconds = 250;
+
+    /// <summary>data 分支還沒有日 K 的上榜股（每日流程還沒跑到的新面孔），發布時最多現場補幾檔。</summary>
+    private const int TurnoverLeaderKLineFetchLimit = 40;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -252,8 +256,25 @@ public sealed class StaticSiteExporter(
         var marketStructureDirectory = Path.Combine(dataDirectory, "market-structure");
         Directory.CreateDirectory(marketStructureDirectory);
 
-        foreach (var date in selectableDates)
+        // 每個基準日互不相干，平行算；結果依日期順序收回來，輸出與逐日計算逐位元組相同。
+        // 先算一次最後一天，把共用的歷史索引建好再分頭進行。
+        if (selectableDates.Count > 0)
         {
+            await ranking.GetRankingAsync(new RankingQuery { PeriodDays = 1, EndDate = selectableDates[^1] }, cancellationToken);
+        }
+
+        var heatByDate = new MarketHeatChartExport?[selectableDates.Count];
+        var filesByDate = new int[selectableDates.Count];
+        var latestByPeriod = new System.Collections.Concurrent.ConcurrentDictionary<int, TradingValueRankingResult>();
+        var completedDates = 0;
+
+        await Parallel.ForEachAsync(
+            Enumerable.Range(0, selectableDates.Count),
+            new ParallelOptions { MaxDegreeOfParallelism = Environment.ProcessorCount, CancellationToken = cancellationToken },
+            async (index, cancellationToken) =>
+        {
+            var date = selectableDates[index];
+
             // 這個交易日往回總共有幾天可用，決定了哪些期間算得出來。
             var historyLength = tradingDates.Count(tradingDate => tradingDate <= date);
 
@@ -264,7 +285,7 @@ public sealed class StaticSiteExporter(
                     Path.Combine(marketStructureDirectory, $"{date:yyyy-MM-dd}.json"),
                     structure,
                     cancellationToken);
-                fileCount++;
+                filesByDate[index]++;
             }
 
             foreach (var periodDays in PeriodDayOptions)
@@ -288,14 +309,14 @@ public sealed class StaticSiteExporter(
 
                 if (date == selectableDates[^1])
                 {
-                    latestRankings[periodDays] = result;
+                    latestByPeriod[periodDays] = result;
                 }
 
                 if (periodDays == 1)
                 {
                     if (result.MarketHeat is { } heat)
                     {
-                        marketHeatHistory.Add(ToMarketHeatChartExport(heat, dataSet, marketTradingTurnovers));
+                        heatByDate[index] = ToMarketHeatChartExport(heat, dataSet, marketTradingTurnovers);
                     }
 
                     var comparisons = new List<SingleComparisonExport>(PeriodDayOptions.Length);
@@ -322,7 +343,7 @@ public sealed class StaticSiteExporter(
                             Path.Combine(dataDirectory, $"single-{comparison.PeriodDays}-{date:yyyy-MM-dd}.json.gz"),
                             comparison,
                             cancellationToken);
-                        fileCount++;
+                        filesByDate[index]++;
                     }
                 }
 
@@ -331,10 +352,20 @@ public sealed class StaticSiteExporter(
                     ToExport(key, periodDays, historyLength, result),
                     cancellationToken);
 
-                fileCount++;
+                filesByDate[index]++;
             }
 
-            progress?.Report($"{date:yyyy-MM-dd} 完成（累計 {fileCount} 個檔案）");
+            progress?.Report($"{date:yyyy-MM-dd} 完成（{Interlocked.Increment(ref completedDates)}/{selectableDates.Count} 天）");
+        });
+
+        fileCount += filesByDate.Sum();
+        marketHeatHistory.AddRange(heatByDate.OfType<MarketHeatChartExport>());
+        foreach (var periodDays in PeriodDayOptions)
+        {
+            if (latestByPeriod.TryGetValue(periodDays, out var latest))
+            {
+                latestRankings[periodDays] = latest;
+            }
         }
 
         // 交易限制放在 manifest 而不是每日資料檔裡：兩個交易所都只回「現在誰被限制」，
@@ -459,9 +490,10 @@ public sealed class StaticSiteExporter(
             }
             else
             {
+                var rawScores = new MarketOverviewRawScoreCache();
                 foreach (var definition in MarketOverviewCatalog.Definitions)
                 {
-                    var result = ToGroupExport(history, definition, turnoverHistory);
+                    var result = ToGroupExport(history, definition, turnoverHistory, rawScores);
                     var label = definition.Key switch
                     {
                         "us" => "美股指數／VIX／類股 ETF",
@@ -494,6 +526,7 @@ public sealed class StaticSiteExporter(
                             history,
                             turnoverHistory,
                             definition,
+                            rawScores,
                             cancellationToken);
 
                         switch (definition.Key)
@@ -560,9 +593,10 @@ public sealed class StaticSiteExporter(
     private static (MarketOverviewGroup Export, IReadOnlyList<string> AheadSymbols) ToGroupExport(
         IReadOnlyList<MarketOverviewSnapshot> history,
         MarketOverviewDefinition definition,
-        IReadOnlyList<MarketTurnoverSnapshot> turnoverHistory)
+        IReadOnlyList<MarketTurnoverSnapshot> turnoverHistory,
+        MarketOverviewRawScoreCache rawScores)
     {
-        var result = MarketOverviewProjection.ToLatestGroup(history, definition);
+        var result = MarketOverviewProjection.ToLatestGroup(history, definition, rawScores);
         var asOf = result.Group.AsOf is { Length: > 0 } value
             && DateOnly.TryParse(value, CultureInfo.InvariantCulture, out var parsed)
             ? parsed
@@ -587,6 +621,7 @@ public sealed class StaticSiteExporter(
         IReadOnlyList<MarketOverviewSnapshot> history,
         IReadOnlyList<MarketTurnoverSnapshot> turnoverHistory,
         MarketOverviewDefinition definition,
+        MarketOverviewRawScoreCache rawScores,
         CancellationToken cancellationToken)
     {
         var allSymbols = MarketOverviewCatalog.SymbolsFor(definition);
@@ -610,7 +645,7 @@ public sealed class StaticSiteExporter(
             }
 
             qualifyingDates.Add(candidate);
-            var (export, _) = ToGroupExport(slice, definition, turnoverHistory);
+            var (export, _) = ToGroupExport(slice, definition, turnoverHistory, rawScores);
 
             await WriteJsonAsync(
                 Path.Combine(dataDirectory, $"market-overview-{definition.Key}-{candidate:yyyy-MM-dd}.json"),
@@ -710,9 +745,8 @@ public sealed class StaticSiteExporter(
     /// imports-us 的固定持倉；排行前 20 的個股（imports-turnover 快照）落在兩份名冊之外，
     /// 快照本身也只留 <see cref="MarketTurnoverRow.LastPrice"/>，沒有 OHLC，畫不出 K 線。
     ///
-    /// 只幫「還沒有檔案」的 symbol 另外打一次 Yahoo chart API——已經被上面兩個既有匯出
-    /// 涵蓋的指數／類股／美股持倉不重複打；第一次執行涵蓋所有歷史排行標的後，之後每次
-    /// 匯出只需要補「新進榜」的少數幾檔，不是每次都重跑全部。
+    /// 日 K 讀 data 分支的 <see cref="TurnoverLeaderBarStore"/>（美股、日韓每日流程更新）。
+    /// 已經被上面兩個既有匯出涵蓋的指數／類股／美股持倉不重複寫。
     /// </summary>
     private async Task<int> WriteTurnoverLeaderKLineExportsAsync(
         string directory,
@@ -735,29 +769,61 @@ public sealed class StaticSiteExporter(
             .ToArray();
 
         var count = 0;
+        var fetched = 0;
+        var canFetch = true;
+        var skipped = new List<string>();
 
         foreach (var (symbol, name) in missingSymbols)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            var series = await FetchTurnoverLeaderSeriesAsync(symbol, name, cancellationToken);
-            if (series is not { Count: > 0 })
+            var bars = await turnoverBars.LoadAsync(MarketOverviewTickerMarket(symbol), symbol, cancellationToken);
+
+            if (bars.Count == 0)
             {
-                continue;
+                if (!canFetch || fetched >= TurnoverLeaderKLineFetchLimit)
+                {
+                    skipped.Add(symbol);
+                    continue;
+                }
+
+                fetched++;
+                try
+                {
+                    bars = TurnoverLeaderBarStore.From(await turnoverKLineClient.GetDailyTimeSeriesAsync(symbol, name, cancellationToken));
+                }
+                catch (YahooFinanceRateLimitedException)
+                {
+                    // 發布不等限流：這次先略過，每日流程會把它補進 data 分支。
+                    canFetch = false;
+                }
+                catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+                {
+                    logger.LogWarning(exception, "排行標的 {Symbol} K 線補齊失敗。", symbol);
+                }
+
+                await Task.Delay(TurnoverLeaderKLineRequestDelayMilliseconds, cancellationToken);
+                if (bars.Count == 0)
+                {
+                    skipped.Add(symbol);
+                    continue;
+                }
             }
 
-            var trading = series
-                .OrderBy(pair => pair.Key)
-                .Select(pair => new DailyStockTrading
+            // 存檔會一直累積，網站只取最近兩年，檔案大小才不會跟著長。
+            var firstDate = bars[^1].Date.AddYears(-2);
+            var trading = bars
+                .Where(bar => bar.Date >= firstDate)
+                .Select(bar => new DailyStockTrading
                 {
-                    TradingDate = pair.Key,
+                    TradingDate = bar.Date,
                     Ticker = symbol,
-                    OpenPrice = pair.Value.OpenPrice,
-                    HighPrice = pair.Value.HighPrice,
-                    LowPrice = pair.Value.LowPrice,
-                    ClosePrice = pair.Value.ClosePrice,
-                    TradingValue = pair.Value.TradingValue,
-                    TradingVolume = pair.Value.TradingVolume
+                    OpenPrice = bar.Open,
+                    HighPrice = bar.High,
+                    LowPrice = bar.Low,
+                    ClosePrice = bar.Close,
+                    TradingValue = decimal.Round(bar.Close * bar.Volume, 0),
+                    TradingVolume = bar.Volume
                 })
                 .ToArray();
 
@@ -790,39 +856,14 @@ public sealed class StaticSiteExporter(
                 await WriteJsonAsync(Path.Combine(directory, symbol + ".json"), WithPeriods(WithIndicators(export), trading, symbol, endDate), cancellationToken);
                 count++;
             }
+        }
 
-            await Task.Delay(TurnoverLeaderKLineRequestDelayMilliseconds, cancellationToken);
+        if (skipped.Count > 0)
+        {
+            Console.WriteLine($"::warning::{skipped.Count} 檔海外上榜股這次沒有 K 線：{string.Join(", ", skipped.Take(20))}。每日流程會補進 data 分支。");
         }
 
         return count;
-    }
-
-    private async Task<IReadOnlyDictionary<DateOnly, DailyQuote>?> FetchTurnoverLeaderSeriesAsync(
-        string symbol, string name, CancellationToken cancellationToken)
-    {
-        try
-        {
-            return await turnoverKLineClient.GetDailyTimeSeriesAsync(symbol, name, cancellationToken);
-        }
-        catch (YahooFinanceRateLimitedException)
-        {
-            // 跟回補指令的重試原則一致：不做重試風暴，429 只退避一次再試一次。
-            await Task.Delay(TimeSpan.FromSeconds(30), cancellationToken);
-            try
-            {
-                return await turnoverKLineClient.GetDailyTimeSeriesAsync(symbol, name, cancellationToken);
-            }
-            catch (Exception exception)
-            {
-                logger.LogWarning(exception, "排行標的 {Symbol} K 線補齊重試後仍失敗。", symbol);
-                return null;
-            }
-        }
-        catch (Exception exception)
-        {
-            logger.LogWarning(exception, "排行標的 {Symbol} K 線補齊失敗。", symbol);
-            return null;
-        }
     }
 
     /// <summary>
