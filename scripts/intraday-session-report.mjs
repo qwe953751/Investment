@@ -270,6 +270,7 @@ for (const hop of hops.filter(candidate => candidate.collected)) {
         if (/拆成兩半重送/.test(message)) { counters.split++; continue; }
         if (/回應異常（參數不足）/.test(message)) { counters.rejectedParam++; continue; }
         if (/ETF 盤中報價只有/.test(message)) { counters.etfLow++; continue; }
+        // 2026-12-23 起名冊讀不到會改用備援清單，ETF 照收；這裡只記次數。
         if (/ETF 名冊更新失敗/.test(message)) { counters.etfRosterFail++; continue; }
 
         r = /報價補洞：整批失敗缺席 (\d+) 檔（沿用上一輪 (\d+) 檔）、回應正常卻悄悄少了 (\d+) 檔（沿用上一輪 (\d+) 檔）/.exec(message);

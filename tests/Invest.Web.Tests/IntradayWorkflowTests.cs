@@ -356,26 +356,41 @@ public sealed class IntradayWorkflowTests
     /// ETF 盤中整場沒有資料，日誌只有一行。
     /// </summary>
     [Fact]
-    public void ETF名冊讀失敗會定期重試而不是整棒都沒有ETF()
+    public void ETF名冊讀失敗會用備援清單並定期重試而不是整棒都沒有ETF()
     {
         var intraday = ReadIntradayProgramSection();
 
-        Assert.Contains("TryLoadEtfUniverseAsync", intraday, StringComparison.Ordinal);
-        Assert.Contains("etfRosterRetryAt", intraday, StringComparison.Ordinal);
+        Assert.Contains("etfRoster.ShouldRead(capturedAt)", intraday, StringComparison.Ordinal);
+        Assert.Contains("etfRoster.UseBackup(", intraday, StringComparison.Ordinal);
+        // 收集只讀單一市場的入口；要求兩邊都成功的 GetAsync 留給盤後回補與配息。
+        Assert.Contains("etfCatalogClient.GetMarketAsync", intraday, StringComparison.Ordinal);
+        Assert.DoesNotContain("etfCatalogClient.GetAsync", intraday, StringComparison.Ordinal);
         Assert.DoesNotContain("etfUniverse = [];", intraday, StringComparison.Ordinal);
     }
 
     /// <summary>
     /// 2026-09-15 起 ETF 盤中只收到 58/355 檔卻沒有人發現——這種半殘狀態畫面照樣顯示得出來。
-    /// 超過兩成輪次缺漏就讓整場紅掉，鈴鐺才會亮。
+    /// 超過兩成輪次缺漏就讓鈴鐺亮；2026-12-23 起是獨立的黃色警報，不讓整場收集紅燈（判斷見 IntradayEtfRosterTests）。
     /// </summary>
     [Fact]
-    public void ETF缺漏超過兩成輪次時整場收工紅燈讓鈴鐺亮()
+    public void ETF缺漏由獨立的黃色警報通知_興櫃尾段不能把它消掉()
+    {
+        var intraday = ReadIntradayProgramSection();
+        var record = intraday.IndexOf("etfGaps.Record(etfGap", StringComparison.Ordinal);
+
+        Assert.Contains("NewWarningAlert(\"ETF 盤中報價\")", intraday, StringComparison.Ordinal);
+        Assert.True(record > 0);
+        Assert.Contains("if (!tail)", intraday[(record - 200)..record], StringComparison.Ordinal);
+    }
+
+    /// <summary>12/23 的警報只寫「未取得詳細診斷」：整場紅燈前一定要先把原因寫進診斷檔。</summary>
+    [Fact]
+    public void 整場紅燈前會寫下原因()
     {
         var intraday = ReadIntradayProgramSection();
 
-        Assert.Contains("etfDegradedRounds * 5 > writtenRounds", intraday, StringComparison.Ordinal);
-        Assert.Contains("ETF 盤中報價在", intraday, StringComparison.Ordinal);
+        Assert.Equal(3, intraday.Split("throw SessionFailure(").Length - 1);
+        Assert.Contains("SaveCdnDiagnostic(publicMessage ?? message)", intraday, StringComparison.Ordinal);
     }
 
     /// <summary>

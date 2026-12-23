@@ -1048,38 +1048,26 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
     }
 
     var failureCircuitBreaker = new IntradayFailureCircuitBreaker();
-    const string coverageAlertSource = "盤中報價缺漏";
-    bool? coverageAlertOpen = null;
-    var coverageAlertRetryAt = DateTimeOffset.MinValue;
+    IntradayCollectorAlert NewWarningAlert(string alertSource) => new(
+        alertSource,
+        (message, token) => alertStore.RaiseAsync(alertSource, "warning", message, null, token),
+        token => alertStore.ResolveAsync(alertSource, token));
 
-    async Task UpdateCoverageAlertAsync(string? warning)
+    var coverageAlert = NewWarningAlert("盤中報價缺漏");
+    var etfAlert = NewWarningAlert("ETF 盤中報價");
+
+    Task UpdateCoverageAlertAsync(string? warning) => coverageAlert.UpdateAsync(warning, cts.Token);
+
+    // 整場要紅燈時，先把原因寫進診斷檔，鈴鐺才看得到為什麼，不必翻執行紀錄（2026-12-23 使用者定案）。
+    // 發布失敗已經有更詳細的診斷，不覆寫。訊息會公開顯示，不放例外原文。
+    InvalidOperationException SessionFailure(string message, string? publicMessage = null, Exception? inner = null)
     {
-        var open = warning is not null;
-        if (coverageAlertOpen == open || DateTimeOffset.UtcNow < coverageAlertRetryAt)
+        if (cdnPublishFailures == 0)
         {
-            return;
+            SaveCdnDiagnostic(publicMessage ?? message);
         }
 
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
-        timeout.CancelAfter(TimeSpan.FromSeconds(5));
-        try
-        {
-            if (warning is not null)
-            {
-                await alertStore.RaiseAsync(coverageAlertSource, "warning", warning, null, timeout.Token);
-            }
-            else
-            {
-                await alertStore.ResolveAsync(coverageAlertSource, timeout.Token);
-            }
-
-            coverageAlertOpen = open;
-        }
-        catch (Exception exception) when (exception is not OperationCanceledException || !cts.IsCancellationRequested)
-        {
-            coverageAlertRetryAt = DateTimeOffset.UtcNow.AddMinutes(10);
-            Console.WriteLine($"盤中報價缺漏通知更新失敗（{exception.GetType().Name}），收集繼續。");
-        }
+        return new InvalidOperationException(message, inner);
     }
 
     // 成交金額的逐輪累加狀態。必須活過整個迴圈，不能每輪重建，
@@ -1117,9 +1105,9 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
     }
 
     // ETF 官方名冊的 ETF 裡，有一小撮 MIS 本來就查不到（10/05 夜間實測約 9 檔上櫃債券 ETF），
-    // 所以覆蓋率門檻不是 100%。低於門檻的輪次會在日誌裡標出來，超過兩成輪次缺漏時整場收工會紅燈。
+    // 所以覆蓋率門檻不是 100%。低於門檻的輪次會在日誌裡標出來，超過兩成輪次缺漏時亮黃色警報（IntradayEtfGapMonitor）。
     const double minEtfCoverage = 0.85;
-    var etfDegradedRounds = 0;
+    var etfGaps = new IntradayEtfGapMonitor();
 
     // 年初基準只需指數欄位，所以走只讀指數的入口，不要為了兩三個數字
     // 把三百多天的全市場個股報價全部反序列化。
@@ -1171,7 +1159,6 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
 
     // 個股清單擺在迴圈裡拿。開場拿不到就整場結束的話，交易所那支 API 抖一下就報銷一天。
     IReadOnlyList<(Market Market, string Ticker)>? universe = null;
-    IReadOnlyList<(Market Market, string Ticker)>? etfUniverse = null;
     IReadOnlyList<(Market Market, string Ticker)>? tdrUniverse = null;
 
     // 公開個股清單是交易所現行公司名單（而不是資料庫備援清單）時，「名單上有、MIS 卻沒回報價」才能判成停止交易
@@ -1185,74 +1172,94 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
     DateOnly? lastEmergingDate = null;
     var emergingMissedRounds = 0;
 
-    // ETF 名冊讀失敗（官方網站偶爾擋 runner）時，以前直接設成空清單、整棒（最長五個多小時）
-    // 都不再嘗試，ETF 盤中整場沒有資料。改成每 10 分鐘再試一次，成功後下一輪就開始收。
-    var etfRosterRetryInterval = TimeSpan.FromMinutes(10);
-    var etfRosterRetryAt = DateTimeOffset.MinValue;
-
-    async Task<IReadOnlyList<(Market Market, string Ticker)>?> TryLoadEtfUniverseAsync(
-        DateTimeOffset now,
-        DateTimeOffset localNow)
-    {
-        try
-        {
-            // 外幣交易線（K／C 結尾）台股頁籤不顯示，也就不必每輪白問。
-            var etfCatalog = await etfCatalogClient.GetAsync(cts.Token);
-            IReadOnlyList<(Market Market, string Ticker)> roster = [.. etfCatalog.Securities
-                .Where(security => !TaiwanSecurityRules.IsForeignCurrencyEtfLine(security.Ticker))
-                .Select(security => (security.Market, security.Ticker))];
-
-            Console.WriteLine($"{localNow:HH:mm:ss} ETF 清單共 {roster.Count} 檔。");
-            return roster;
-        }
-        catch (Exception exception)
-            when (exception is not OperationCanceledException || !cts.IsCancellationRequested)
-        {
-            // 官方 ETF 名冊暫時不可用不能阻塞個股盤中收集；期間只收個股，稍後再試。
-            etfRosterRetryAt = now + etfRosterRetryInterval;
-            Console.WriteLine(
-                $"{localNow:HH:mm:ss} ETF 名冊更新失敗，{etfRosterRetryInterval.TotalMinutes:0} 分鐘後再試，"
-                + $"期間只收集個股：{exception.Message}");
-            return null;
-        }
-    }
-
+    // 上市、上櫃名冊分開讀，讀不到的那邊用備援清單頂著、每 2 分鐘再試（見 IntradayEtfRoster）。
+    var etfRoster = new IntradayEtfRoster();
+    IReadOnlyList<(Market Market, string Ticker)> previousDayEtfs = [];
+    IntradaySnapshot? publishedToday = null;
     var publishedSeedTried = false;
 
-    // 盤中換棒的第一輪：把今天網站上最後一份快照放回來沿用。讀不到就照舊先問完全市場。
-    async Task SeedFromPublishedAsync(DateOnly tradeDate, DateTimeOffset localNow)
+    // 今天網站上最後一份快照：盤中換棒接續報價、ETF 名冊備援共用，讀到一次就留著。讀不到回傳 null。
+    async Task<IntradaySnapshot?> LoadPublishedAsync(DateOnly tradeDate, DateTimeOffset localNow)
     {
+        if (publishedToday?.TradeDate == tradeDate)
+        {
+            return publishedToday;
+        }
+
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
             timeout.CancelAfter(TimeSpan.FromSeconds(20));
-
-            if (await snapshotPublisher.TryLoadLatestSnapshotAsync(tradeDate, timeout.Token) is not { Quotes.Count: > 0 } published)
-            {
-                return;
-            }
-
-            var snapshotAt = published.ListedCapturedAt ?? localNow;
-            var seeded = 0;
-
-            foreach (var (group, list) in new[] { ("stock", universe), ("etf", etfUniverse), ("tdr", tdrUniverse) })
-            {
-                var tickers = (list ?? []).Select(item => item.Ticker).ToHashSet(StringComparer.Ordinal);
-                IntradayQuote[] quotes = [.. published.Quotes.Where(quote => tickers.Contains(quote.Ticker))];
-                seeded += carryForward.Seed(group, tradeDate, quotes, snapshotAt);
-                refreshPlanner.Seed(tradeDate, quotes,
-                    (published.Suspended ?? []).Select(item => item.Ticker).Where(tickers.Contains), snapshotAt);
-            }
-
-            Console.WriteLine(
-                $"{localNow:HH:mm:ss} 接續今天 {TimeZoneInfo.ConvertTime(snapshotAt, taipei):HH:mm} 已發布的快照 {seeded} 檔，"
-                + "第一輪只等熱門股。");
+            publishedToday = await snapshotPublisher.TryLoadLatestSnapshotAsync(tradeDate, timeout.Token);
         }
         catch (Exception exception) when (exception is not OperationCanceledException || !cts.IsCancellationRequested)
         {
-            Console.WriteLine(
-                $"{localNow:HH:mm:ss} 讀不到今天已發布的快照（{exception.GetType().Name}），第一輪先問完全市場。");
+            Console.WriteLine($"{localNow:HH:mm:ss} 讀不到今天已發布的快照（{exception.GetType().Name}）。");
         }
+
+        return publishedToday;
+    }
+
+    async Task RefreshEtfRosterAsync(DateOnly tradeDate, DateTimeOffset now, DateTimeOffset localNow)
+    {
+        var before = etfRoster.Universe?.Count ?? 0;
+        await etfRoster.ReadAsync(etfCatalogClient.GetMarketAsync, now, cts.Token);
+
+        if (etfRoster.NeedsBackup)
+        {
+            var published = await LoadPublishedAsync(tradeDate, localNow);
+            etfRoster.UseBackup(
+                (published?.Quotes ?? []).Where(quote => quote.Kind == StockKind.Etf).Select(quote => (quote.Market, quote.Ticker)),
+                previousDayEtfs);
+        }
+
+        if (etfRoster.FailureSummary is { } failure)
+        {
+            Console.WriteLine(
+                $"{localNow:HH:mm:ss} ETF 名冊更新失敗：{failure}，先用備援清單 {etfRoster.BackupTickers.Count} 檔"
+                + $"{(etfRoster.HasMissingMarket ? "（仍有市場沒有清單可用）" : string.Empty)}，"
+                + $"{IntradayEtfRoster.RetryInterval.TotalMinutes:0} 分鐘後再試。");
+        }
+
+        Console.WriteLine($"{localNow:HH:mm:ss} ETF 清單共 {etfRoster.Universe?.Count ?? 0} 檔。");
+
+        // 名冊晚到時，接續快照的那一次已經過了：新增的 ETF 在這裡補接，不會只剩熱門那 100 檔。
+        if (publishedSeedTried && publishedToday is { } seed && seed.TradeDate == tradeDate
+            && (etfRoster.Universe?.Count ?? 0) > before)
+        {
+            SeedGroup(seed, tradeDate, localNow, "etf", etfRoster.Universe);
+        }
+    }
+
+    // 把已發布的報價放回來沿用；已經有報價的代號不動。
+    int SeedGroup(
+        IntradaySnapshot published, DateOnly tradeDate, DateTimeOffset localNow,
+        string group, IReadOnlyList<(Market Market, string Ticker)>? list)
+    {
+        var snapshotAt = published.ListedCapturedAt ?? localNow;
+        var tickers = (list ?? []).Select(item => item.Ticker).ToHashSet(StringComparer.Ordinal);
+        IntradayQuote[] quotes = [.. published.Quotes.Where(quote => tickers.Contains(quote.Ticker))];
+        refreshPlanner.Seed(tradeDate, quotes,
+            (published.Suspended ?? []).Select(item => item.Ticker).Where(tickers.Contains), snapshotAt);
+        return carryForward.Seed(group, tradeDate, quotes, snapshotAt);
+    }
+
+    // 盤中換棒的第一輪：把今天網站上最後一份快照放回來沿用。讀不到就照舊先問完全市場。
+    async Task SeedFromPublishedAsync(DateOnly tradeDate, DateTimeOffset localNow)
+    {
+        if (await LoadPublishedAsync(tradeDate, localNow) is not { Quotes.Count: > 0 } published)
+        {
+            Console.WriteLine($"{localNow:HH:mm:ss} 沒有今天已發布的快照可以接續，第一輪先問完全市場。");
+            return;
+        }
+
+        var seeded = SeedGroup(published, tradeDate, localNow, "stock", universe)
+            + SeedGroup(published, tradeDate, localNow, "etf", etfRoster.Universe)
+            + SeedGroup(published, tradeDate, localNow, "tdr", tdrUniverse);
+
+        Console.WriteLine(
+            $"{localNow:HH:mm:ss} 接續今天 {TimeZoneInfo.ConvertTime(published.ListedCapturedAt ?? localNow, taipei):HH:mm} "
+            + $"已發布的快照 {seeded} 檔，第一輪只等熱門股。");
     }
 
     // ETF、TDR 整路都讀不到時，當成「全部整批失敗」交給補洞沿用，不能讓整批從這一輪的快照消失。
@@ -1442,7 +1449,8 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
             try
             {
                 IntradaySnapshot snapshot;
-                var etfDegraded = false;
+                // 這一輪 ETF 不完整的原因；null 代表完整。
+                string? etfGap = null;
                 var stockCoverageWarning = false;
                 // 全市場個股是否齊全。熱門個股夠就發布，但冷門股缺一塊時不寫量能曲線（見 IntradayStockCoverage.WholeMarketComplete）。
                 var wholeMarketComplete = true;
@@ -1514,7 +1522,9 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
                             .Select(quote => (quote.Market, quote.Ticker))];
                         Console.WriteLine($"{localTime:HH:mm:ss} 六碼 TDR 清單共 {tdrUniverse.Count} 檔。");
 
-                        etfUniverse = await TryLoadEtfUniverseAsync(capturedAt, localTime);
+                        previousDayEtfs = [.. (latestDaily?.Quotes ?? [])
+                            .Where(quote => quote.Kind == StockKind.Etf)
+                            .Select(quote => (quote.Market, quote.Ticker))];
 
                         // 開盤初期今天的成交值還排不出名次，先用最近一個交易日的成交值決定哪些是熱門。
                         refreshPlanner.SeedPreviousDay((latestDaily?.Quotes ?? [])
@@ -1545,11 +1555,13 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
                         }
                     }
 
-                    // 名冊上一次讀失敗就在這裡定期重試，不要整棒都沒有 ETF。
-                    if (etfUniverse is null && capturedAt >= etfRosterRetryAt)
+                    // 第一輪讀名冊；有任一邊讀不到就在這裡定期重試，讀到官方名冊就換掉備援清單。
+                    if (etfRoster.ShouldRead(capturedAt))
                     {
-                        etfUniverse = await TryLoadEtfUniverseAsync(capturedAt, localTime);
+                        await RefreshEtfRosterAsync(today, capturedAt, localTime);
                     }
+
+                    var etfUniverse = etfRoster.Universe;
 
                     if (capturedAt >= holdingsRefreshAt)
                     {
@@ -1643,8 +1655,12 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
                         }
                     }
 
-                    // 這一輪 ETF 是否不完整：名冊讀不到、查詢失敗、日期不符或覆蓋率偏低都算。
-                    etfDegraded = etfUniverse is not { Count: > 0 };
+                    // 這一輪 ETF 是否不完整：連備援清單都沒有、查詢失敗、日期不符或覆蓋率偏低都算。
+                    // 用備援清單而報價齊全不算缺漏。
+                    if (etfUniverse is not { Count: > 0 } || etfRoster.HasMissingMarket)
+                    {
+                        etfGap = etfRoster.FailureSummary ?? "沒有 ETF 清單";
+                    }
 
                     if (etfUniverse is { Count: > 0 })
                     {
@@ -1654,7 +1670,10 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
                                 ? await AskOrCarryAsync("ETF", plan.Etfs, snapshot.TradeDate, localTime,
                                     () => quoteClient.GetEtfQuotesAsync(plan.Etfs, cts.Token, retryOnce: !plan.Full))
                                 : new IntradaySnapshot { TradeDate = snapshot.TradeDate, Quotes = [] };
-                            etfDegraded |= plan.Etfs.Count > 0 && etfSnapshot.MissingTickers.Count == plan.Etfs.Count;
+                            if (plan.Etfs.Count > 0 && etfSnapshot.MissingTickers.Count == plan.Etfs.Count)
+                            {
+                                etfGap ??= "ETF 報價整批查詢失敗";
+                            }
 
                             if (etfSnapshot.TradeDate == snapshot.TradeDate)
                             {
@@ -1682,7 +1701,7 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
 
                                 if (etfCurrent < etfUniverse.Count * minEtfCoverage)
                                 {
-                                    etfDegraded = true;
+                                    etfGap ??= $"只有 {etfCurrent}/{etfUniverse.Count} 檔有夠新的報價";
                                     Console.WriteLine(
                                         $"{localTime:HH:mm:ss} ETF 盤中報價只有 {etfCurrent}/{etfUniverse.Count} 檔，"
                                         + $"低於 {minEtfCoverage:P0}。");
@@ -1690,7 +1709,7 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
                             }
                             else
                             {
-                                etfDegraded = true;
+                                etfGap ??= "ETF 報價日期與個股不同";
                                 Console.WriteLine(
                                     $"{localTime:HH:mm:ss} ETF API 日期 {etfSnapshot.TradeDate:yyyy-MM-dd} "
                                     + $"與個股 {snapshot.TradeDate:yyyy-MM-dd} 不同，本輪不併入 ETF。");
@@ -1701,7 +1720,7 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
                         {
                             // ETF 是額外資料源；個股快照已通過健康檢查時，不能因 ETF 端點抖動
                             // 丟掉整個市場的盤中輪次。
-                            etfDegraded = true;
+                            etfGap ??= "ETF 報價查詢失敗";
                             Console.WriteLine(
                                 $"{localTime:HH:mm:ss} ETF 盤中報價失敗，本輪保留個股：{exception.Message}");
                         }
@@ -1925,11 +1944,12 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
                                     adjustment,
                                     snapshot,
                                     roundPlan?.Stocks ?? universe,
-                                    etfRoundMerged ? roundPlan?.Etfs ?? etfUniverse : null,
+                                    etfRoundMerged ? roundPlan?.Etfs : null,
                                     tdrRoundMerged ? roundPlan?.Tdrs ?? tdrUniverse : null,
                                     // 冷門股在發布後才問到「沒有報價」的，不在這一輪的清單裡，另外帶進來判斷。
                                     refreshPlanner.AbsentTickers,
-                                    roundFailed,
+                                    // 備援清單的 ETF 不確定還在不在名冊上，沒有報價時不判斷。
+                                    roundFailed.Union(etfRoster.BackupTickers).ToHashSet(StringComparer.Ordinal),
                                     universeIsOfficial,
                                     localTime)
                             };
@@ -2038,9 +2058,20 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
 
                         writtenRounds++;
 
-                        if (etfDegraded)
+                        // 興櫃尾段的 ETF 是凍結的，不能拿來判斷恢復。
+                        if (!tail)
                         {
-                            etfDegradedRounds++;
+                            var (updateEtfAlert, etfWarning) = etfGaps.Record(etfGap, localTime);
+
+                            if (etfWarning is not null)
+                            {
+                                Console.WriteLine($"{localTime:HH:mm:ss} {etfWarning}");
+                            }
+
+                            if (updateEtfAlert)
+                            {
+                                await etfAlert.UpdateAsync(etfWarning, cts.Token);
+                            }
                         }
 
                         Console.WriteLine(
@@ -2088,9 +2119,10 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
 
                 if (shouldStop)
                 {
-                    throw new InvalidOperationException(
+                    throw SessionFailure(
                         $"連續 {failureCircuitBreaker.ConsecutiveFailures} 輪盤中收集失敗，立即結束讓下一個 runner 接手："
                         + exception.Message,
+                        $"連續 {failureCircuitBreaker.ConsecutiveFailures} 輪盤中收集失敗（{exception.GetType().Name}），已交給下一棒接手。",
                         exception);
                 }
             }
@@ -2112,7 +2144,7 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
     Console.WriteLine(
         $"收工：寫入 {writtenRounds} 輪、日期對不上 {staleRounds} 輪、"
         + $"失敗 {failedRounds} 輪、金額倒退丟掉 {rejectedRounds} 輪、"
-        + $"CDN 發佈失敗 {cdnPublishFailures} 輪、ETF 缺漏 {etfDegradedRounds} 輪。");
+        + $"CDN 發佈失敗 {cdnPublishFailures} 輪、ETF 缺漏 {etfGaps.DegradedRounds} 輪。");
     if (withheldCoverageRounds > 0)
     {
         Console.WriteLine($"盤中報價不足以產生全市場排行 {withheldCoverageRounds} 輪，網站沿用有效排行。");
@@ -2143,20 +2175,13 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
 
         if (rejectedRounds > 0)
         {
-            throw new InvalidOperationException(
+            throw SessionFailure(
                 $"有 {rejectedRounds} 輪的全市場累計成交金額比上一輪還少而被丟掉。"
                 + "累計金額不可能倒退，代表這些輪的報價有問題，要去看收集器的日誌。");
         }
 
-        // ETF 是額外資料源，偶爾一輪缺漏不算故障；但超過兩成輪次缺漏，代表 ETF 頁的盤中資料
-        // 整體不可信。2026-09-15 起 ETF 盤中只收到 58/355 檔卻沒有人發現，就是因為這種半殘狀態
-        // 畫面照樣顯示得出來。所以讓這一場紅掉，鈴鐺才會亮。
-        if (etfDegradedRounds * 5 > writtenRounds)
-        {
-            throw new InvalidOperationException(
-                $"ETF 盤中報價在 {etfDegradedRounds}/{writtenRounds} 輪缺漏（名冊讀不到、查詢失敗，"
-                + $"或覆蓋率低於 {minEtfCoverage:P0}）。ETF 頁的盤中資料不完整，要去看收集器的日誌。");
-        }
+        // ETF 缺漏在收集途中就由獨立的黃色警報通知（IntradayEtfGapMonitor），不讓整場紅燈：
+        // 個股與收盤價是完整的。
 
         return;
     }
@@ -2165,7 +2190,7 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
     // 只要中間有任何一輪連不上或寫不進去，就不能拿休市當藉口，得讓這一場紅掉。
     if (failedRounds > 0 || rejectedRounds > 0)
     {
-        throw new InvalidOperationException(
+        throw SessionFailure(
             $"整場沒有寫進任何一輪，而且有 {failedRounds} 輪失敗、{rejectedRounds} 輪金額倒退"
             + "——這不是休市，是收集失敗。");
     }

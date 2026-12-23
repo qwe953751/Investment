@@ -43,6 +43,22 @@ public sealed class TaiwanEtfCatalogClient(HttpClient httpClient, ILogger<Taiwan
         return catalog;
     }
 
+    /// <summary>
+    /// 只讀一個市場的名冊，給盤中收集用：櫃買中心出錯時，上市 ETF 不必跟著停收
+    /// （2026-12-23 櫃買回 HTTP 525，全部 366 檔 ETF 從盤中快照消失 25 分鐘）。
+    /// 盤後回補與配息仍用 <see cref="GetAsync"/>，要求兩邊都完整，避免存進殘缺的資料。
+    /// </summary>
+    public async Task<IReadOnlyList<TaiwanEtf>> GetMarketAsync(Market market, CancellationToken cancellationToken = default)
+    {
+        IReadOnlyList<TaiwanEtf> securities = market == Market.Twse
+            ? await GetTwseAsync(cancellationToken)
+            : [.. (await Task.WhenAll(TpexTypes.Select(type => GetTpexAsync(type, cancellationToken)))).SelectMany(rows => rows)];
+
+        return securities.Count > 0
+            ? securities
+            : throw new InvalidDataException("官方 ETF 名冊是空的。");
+    }
+
     private async Task<IReadOnlyList<TaiwanEtf>> GetTwseAsync(CancellationToken cancellationToken)
     {
         using var body = new FormUrlEncodedContent(
