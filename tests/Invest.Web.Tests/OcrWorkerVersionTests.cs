@@ -13,8 +13,8 @@ public sealed class OcrWorkerVersionTests
 {
     // 目前版本對應的 Worker 端 AI OCR 程式指紋。不可只改指紋：指紋與版本必須一起改，
     // 否則網站不會發現兩台 Worker 還在跑舊程式。
-    private const int RecordedVersion = 5;
-    private const string RecordedFingerprint = "61abfec46291c237ff522f9464ad35f81eb194207e786c89196793101e712eff";
+    private const int RecordedVersion = 6;
+    private const string RecordedFingerprint = "4a078d5b57a037d9468d62db71ef3c4dbc547095ddefa7283ed2f700ebac63ea";
 
     [Fact]
     public void 網站要求的AI_OCR版本與Worker相同()

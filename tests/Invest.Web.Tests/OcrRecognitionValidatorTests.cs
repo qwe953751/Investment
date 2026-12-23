@@ -188,6 +188,26 @@ public sealed class OcrRecognitionValidatorTests
         Assert.Empty(row.Warnings);
     }
 
+    [Theory]
+    [InlineData("5 shares", "410.63", "2,053.15", 5, true)]
+    [InlineData("0.125 share", "400.00", "50.00", 0.125, true)]
+    [InlineData("59 SHARES", "77.83", "4,592.26", 59, true)]
+    [InlineData("12 shares", "410.63", "2,053.15", 12, false)]
+    public void 美股Shares保留原股數並用成本標示矛盾(
+        string shares, string unit, string total, double quantity, bool verified)
+    {
+        var json = JsonSerializer.Serialize(new
+        {
+            imageReadable = true, visibleRowCount = 1,
+            rows = new[] { new { rowIndex = 1, tickerText = "AMD", quantityText = shares, unitCostText = unit, totalCostText = total } }
+        });
+        var row = ValidateSingleRow(json);
+        Assert.Equal((decimal)quantity, row.Quantity);
+        Assert.Equal(verified, row.Verified);
+        if (!verified)
+            Assert.Contains(row.Warnings, warning => warning.Contains("不一致", StringComparison.Ordinal));
+    }
+
     [Fact]
     public void 辨識契約要求三欄照抄且正式Worker與POC共用同一份()
     {
@@ -206,6 +226,9 @@ public sealed class OcrRecognitionValidatorTests
         Assert.Contains("今賣成", OcrRecognitionContract.QuantityColumnsPrompt, StringComparison.Ordinal);
         Assert.Contains("不得自行加總", OcrRecognitionContract.QuantityColumnsPrompt, StringComparison.Ordinal);
         Assert.Contains("不得補 0", OcrRecognitionContract.QuantityColumnsPrompt, StringComparison.Ordinal);
+        Assert.Contains("N share 或 N shares", OcrRecognitionContract.QuantityColumnsPrompt, StringComparison.Ordinal);
+        Assert.Contains("unitCostText", OcrRecognitionContract.QuantityColumnsPrompt, StringComparison.Ordinal);
+        Assert.Contains("\"unitCostText\"", OcrRecognitionContract.Schema, StringComparison.Ordinal);
 
         var services = Path.Combine(
             FindRepositoryRoot(), "src", "Invest.Web", "Features", "Assets", "Ocr", "Services");

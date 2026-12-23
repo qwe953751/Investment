@@ -595,7 +595,7 @@ public sealed class OcrWorkerRunner(
                 : "帳戶市場未限定；只能抄錄畫面，不得自行推測市場。";
         return new(
             imagePath,
-            $"{context} 圖片是券商持倉截圖。從上到下完整擷取每一列可見持股，排除頁首、時間、按鈕、合計與彈窗。只輸出股票身份、股數與總成本；不要輸出幣別或逐列證據欄位。{OcrRecognitionContract.QuantityColumnsPrompt} 代號缺少時保留名稱，名稱缺少時保留代號；看不清楚填 null 並加入 warnings，不得猜測或由市值、損益反推。",
+            $"{context} 圖片是券商持倉截圖。從上到下完整擷取每一列可見持股，排除頁首、時間、按鈕、合計與彈窗。只輸出股票身份、股數與成本；不要輸出幣別或逐列證據欄位。{OcrRecognitionContract.QuantityColumnsPrompt} 代號缺少時保留名稱，名稱缺少時保留代號；看不清楚填 null 並加入 warnings，不得猜測或由市值、損益反推。",
             schemaPath,
             workingDirectory,
             OutputPath: Path.Combine(workingDirectory, "ai-result.json"),
@@ -783,7 +783,10 @@ public static class OcrRecognitionContract
         + "(2) 畫面把股數拆成「昨日餘額」「今買成」（或今日買進）「今賣成」（或今日賣出）等多欄："
         + "把各欄數字原樣抄進 yesterdayBalanceText、todayBuyText、todaySellText，quantityText 填 null；"
         + "不得自行加總、相減或換算，某一欄沒有入鏡、標題被截斷或數字看不到就填 null，不得補 0。"
-        + "投資成本、市值等金額欄不是股數，不可填進任何股數欄位。";
+        + "美股 Positions 的 SYMBOL 下方若顯示 N share 或 N shares，N 就是該代號同列的股數，填入 quantityText 並保留小數。"
+        + "逐字核對每列代號，尤其是畫面最下方一列及容易混淆的 O／Q、I／L；只依文字抄錄，勿依圖示或熟悉的代號改字。"
+        + "美股同列明確顯示 UNIT COST 與 TOTAL COST 時，分別照抄到 unitCostText 與 totalCostText；可疑或缺少的欄位填 null。"
+        + "其他畫面的 unitCostText 填 null。投資成本、市值等金額欄不是股數，不可填進任何股數欄位。";
 
     public const string Schema = """
         {
@@ -808,10 +811,11 @@ public static class OcrRecognitionContract
                   "yesterdayBalanceText": { "type": ["string", "null"] },
                   "todayBuyText": { "type": ["string", "null"] },
                   "todaySellText": { "type": ["string", "null"] },
+                  "unitCostText": { "type": ["string", "null"] },
                   "totalCostText": { "type": ["string", "null"] },
                   "rowObscured": { "type": "boolean" }
                 },
-                "required": ["rowIndex", "tickerText", "nameText", "quantityText", "yesterdayBalanceText", "todayBuyText", "todaySellText", "totalCostText", "rowObscured"]
+                "required": ["rowIndex", "tickerText", "nameText", "quantityText", "yesterdayBalanceText", "todayBuyText", "todaySellText", "unitCostText", "totalCostText", "rowObscured"]
               }
             },
             "warnings": { "type": "array", "items": { "type": "string" } }

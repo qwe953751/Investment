@@ -1407,6 +1407,10 @@ Free 方案每期 100 GB（＝ log 寫入額度 1 GB 的 100 倍），不另外�
 
 [↑ 回到 TODO 列表](#快速跳轉)
 
+### 🟡 2026-12-23：美股 Positions 股數辨識待發布
+
+本機已修正 Tesseract 的 Positions 欄位裁切與同列配對。用回報圖逐列核對 8 筆代號、股數與總成本，另遮住 AMZN 股數確認其餘列仍正確。美股截圖的移除項目預設不勾選。Worker v6 支援 `N share(s)` 及單位成本核對。正式發布後須重建 Windows／Mac 兩台 Worker 並核對啟動版本。
+
 ### 🟡 2026-10-26：手機切到別的 App，前端把還在辨識的 AI 工作自己取消、改跑 Tesseract——已修（只改網站前端），待 iPhone 實機驗收
 
 2026-10-25 22:59 使用者在 iPhone Chrome 上傳 5 張截圖後立刻切到別的 App，前 3 張被前端取消並改走 Tesseract；Worker、Codex、Claude 都沒問題（Mac 整晚沒有工作、Windows 在接件），留在前景重測就正常。

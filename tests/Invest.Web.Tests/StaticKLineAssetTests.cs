@@ -1873,7 +1873,8 @@ public sealed class StaticKLineAssetTests
         Assert.Contains("const ASSET_OCR_TIMEOUT_MS = 10_000;", script, StringComparison.Ordinal);
         Assert.Contains("function warmAssetOcrWorker()", script, StringComparison.Ordinal);
         Assert.Contains("function getAssetOcrWorker()", script, StringComparison.Ordinal);
-        Assert.Contains("assetOcrDeadline(worker.recognize(canvas), remainingForRecognition)", script, StringComparison.Ordinal);
+        Assert.Matches(@"assetOcrDeadline\(\s*worker\.recognize\(canvas, \{\}, \{ blocks: true \}\), remainingForRecognition\)", script);
+        Assert.Contains("worker.recognize(crop, {}, { blocks: true }), remaining()", script, StringComparison.Ordinal);
         Assert.Contains("await resetAssetOcrWorker();", script, StringComparison.Ordinal);
         Assert.Contains("assetOcrWorker === null", script, StringComparison.Ordinal);
         Assert.Contains("重新準備 Tesseract 備援", script, StringComparison.Ordinal);
@@ -1940,7 +1941,8 @@ public sealed class StaticKLineAssetTests
         Assert.Contains("'SHARES'", script, StringComparison.Ordinal);
         Assert.Contains("const ASSET_OCR_LANGUAGE = 'chi_tra+eng';", script, StringComparison.Ordinal);
         Assert.Contains("'昨日餘額'", script, StringComparison.Ordinal);
-        Assert.Contains("const lines = data?.lines ?? [];", script, StringComparison.Ordinal);
+        Assert.Contains("const lines = data?.lines ?? (includeBlocks ? (data?.blocks ?? [])", script, StringComparison.Ordinal);
+        Assert.Contains("assetOcrLines(data, true)", script, StringComparison.Ordinal);
         Assert.Contains("const nextText = words[index + 1]?.text", script, StringComparison.Ordinal);
         Assert.Contains("function assetOcrIsHoldingRow(draft)", script, StringComparison.Ordinal);
         Assert.Contains(".filter(assetOcrIsHoldingRow)", script, StringComparison.Ordinal);

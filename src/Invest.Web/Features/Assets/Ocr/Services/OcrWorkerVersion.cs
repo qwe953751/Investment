@@ -16,8 +16,9 @@ public static class OcrWorkerVersion
     /// 3＝2026-10-16 Agent 改成「沒成功就換」（Codex 失敗改跑 Claude、全部失敗才接力給另一台），背景評估只用主要 Agent；
     /// 4＝2026-10-17 修正送給 Claude 的 Schema（移除被 CLI 拒絕的 `$schema`），Claude 備援才真正能用，失敗原因附上診斷訊息；
     /// 5＝2026-10-17 CLI 的 stdout／stderr 一律以 UTF-8 解讀（Windows 預設用主控台字碼頁 950，Claude 的中文結果被讀壞成 invalid_json）。
+    /// 6＝美股 Positions 的 shares 辨識與單位成本核對。
     /// </summary>
-    public const int Current = 5;
+    public const int Current = 6;
 
     public static string Label => $"AI OCR v{Current}";
 

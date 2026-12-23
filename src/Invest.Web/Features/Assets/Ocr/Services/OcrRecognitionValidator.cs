@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Invest.Web.Infrastructure.Ai.Cli;
 
 namespace Invest.Web.Features.Assets.Ocr.Services;
@@ -24,6 +25,7 @@ public sealed record OcrRecognitionDraftRow(
 /// </summary>
 public sealed class OcrRecognitionValidator
 {
+    private static readonly Regex SharesSuffix = new(@"(?<=\d)\s*shares?\s*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
     public OcrRecognitionDraft Validate(OcrSinglePassResult result)
@@ -89,6 +91,16 @@ public sealed class OcrRecognitionValidator
             needsReview = true;
         }
 
+        if (quantity is > 0 && cost is >= 0 && !string.IsNullOrWhiteSpace(row.UnitCostText))
+        {
+            var unit = ParseNumber(row.UnitCostText);
+            if (unit is null or <= 0 || !CostsAgree(quantity.Value, unit.Value, cost.Value))
+            {
+                rowWarnings.Add("股數、單位成本與總成本不一致，請對照券商畫面核對。");
+                needsReview = true;
+            }
+        }
+
         var verified = imageReadable
             && (ticker.Length > 0 || name.Length > 0)
             && quantity is > 0
@@ -96,6 +108,19 @@ public sealed class OcrRecognitionValidator
             && !row.RowObscured
             && !needsReview;
         return new(ticker, name, quantity, cost, verified, rowWarnings);
+    }
+
+    private static bool CostsAgree(decimal quantity, decimal unit, decimal total)
+    {
+        try
+        {
+            // 截圖中的美元單價和總成本各自四捨五入到分。
+            return Math.Abs(quantity * unit - total) <= 0.005m * quantity + 0.005m;
+        }
+        catch (OverflowException)
+        {
+            return false;
+        }
     }
 
     /// <summary>
@@ -108,7 +133,7 @@ public sealed class OcrRecognitionValidator
     private static decimal? ResolveQuantity(PassRow row, List<string> warnings, out bool needsReview)
     {
         needsReview = false;
-        var listed = ParseNumber(row.QuantityText);
+        var listed = row.QuantityText is { } text ? ParseNumber(SharesSuffix.Replace(text, "")) : null;
         var hasYesterday = !string.IsNullOrWhiteSpace(row.YesterdayBalanceText);
 
         if (!hasYesterday)
@@ -211,6 +236,7 @@ public sealed class OcrRecognitionValidator
         string? TodayBuyText,
         string? TodaySellText,
         string? TotalCostText,
+        string? UnitCostText,
         string? Currency,
         bool RowObscured,
         string? Evidence);

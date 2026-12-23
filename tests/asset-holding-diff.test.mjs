@@ -315,6 +315,25 @@ test('OCR 差異預設自動選取覆蓋、新增與移除', () => {
     });
 });
 
+test('美股 OCR 的移除與須校對的 Tesseract 列預設不勾選', () => {
+    const select = screenshotSelectionDefaults();
+    const selections = select({
+        updates: [{ kind: 'update', key: 'update:AMD' }],
+        additions: [{
+            kind: 'addition',
+            key: 'addition:AMZN',
+            draft: { recognitionEngine: 'tesseract', aiWarnings: ['未能確認代號下方的股數。'] }
+        }],
+        removals: [{ kind: 'removal', key: 'removal:GOOG' }]
+    }, true);
+
+    assert.deepEqual(JSON.parse(JSON.stringify(selections)), {
+        'update:AMD': true,
+        'addition:AMZN': false,
+        'removal:GOOG': false
+    });
+});
+
 test('辨識中可從載入圖片旁強制取消並停止背景 OCR 工作', () => {
     assert.match(siteScript, /className = 'asset-file-picker-row'/);
     assert.match(siteScript, /assetButton\('強制取消辨識', 'asset-danger-button', cancelAssetScreenshotScan\)/);

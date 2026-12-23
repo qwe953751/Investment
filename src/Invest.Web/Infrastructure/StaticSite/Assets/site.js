@@ -16942,6 +16942,9 @@ function makeAssetDraftRow(draft) {
         row.title = draft.aiVerified
             ? 'D+ 單一 AI Agent 的欄位與數值通過確定性檢查；套用前仍需人工勾選。'
             : (draft.aiWarnings ?? []).join(' ') || 'D+ 單一 AI Agent 的結果需要人工校對。';
+    } else if (draft.recognitionEngine === 'tesseract' && (draft.aiWarnings?.length ?? 0) > 0) {
+        row.className = 'asset-ai-row-review';
+        row.title = draft.aiWarnings.join(' ');
     }
 
     for (const field of ASSET_DRAFT_FIELDS) {
@@ -17033,10 +17036,11 @@ function makeAssetHoldingDiffItem(change, market, selected, onSelectionChange) {
     title.textContent = `${assetHoldingTicker(row)} ${String(row.name ?? '').trim()}`.trim();
     content.append(title);
 
-    if (row.recognitionEngine === 'ai') {
+    if (row.recognitionEngine === 'ai' || (row.recognitionEngine === 'tesseract' && (row.aiWarnings?.length ?? 0) > 0)) {
         const badge = document.createElement('small');
         badge.className = row.aiVerified ? 'asset-ai-badge is-verified' : 'asset-ai-badge needs-review';
-        badge.textContent = row.aiVerified ? 'D+ AI 已辨識' : 'D+ 需人工校對';
+        badge.textContent = row.aiVerified ? 'D+ AI 已辨識'
+            : row.recognitionEngine === 'tesseract' ? 'OCR 需人工校對' : 'D+ 需人工校對';
         if (row.aiWarnings?.length > 0) {
             badge.title = row.aiWarnings.join(' ');
         }
@@ -17176,15 +17180,18 @@ function refreshAssetScreenshotDiff(holdings, rows) {
     assetScreenshotDraft.rows = rows;
     assetScreenshotDraft.diff = buildAssetHoldingDiff(holdings, rows);
     assetScreenshotDraft.confirmedFingerprint = assetScreenshotRowsFingerprint(rows);
-    assetScreenshotDraft.selections = assetScreenshotSelectionDefaults(assetScreenshotDraft.diff);
+    assetScreenshotDraft.selections = assetScreenshotSelectionDefaults(
+        assetScreenshotDraft.diff, assetScreenshotDraft.reviewRemovals);
     assetScreenshotDraft.diffStale = false;
 }
 
-function assetScreenshotSelectionDefaults(diff) {
+function assetScreenshotSelectionDefaults(diff, reviewRemovals = false) {
     const selections = {};
 
     for (const change of [...(diff?.updates ?? []), ...(diff?.additions ?? []), ...(diff?.removals ?? [])]) {
-        selections[change.key] = true;
+        selections[change.key] = change.kind === 'removal'
+            ? !reviewRemovals
+            : !(change.draft?.recognitionEngine === 'tesseract' && (change.draft.aiWarnings?.length ?? 0) > 0);
     }
 
     return selections;
@@ -17227,7 +17234,7 @@ const ASSET_AI_OCR_CONCURRENCY = 3;
 // AI OCR Worker 的版本，必須和 C# OcrWorkerVersion.Current 相同（OcrWorkerVersionTests 會比對）。
 // Worker 是常駐在各台機器上的程式，不會跟著網站發布更新；改了 Worker 端 AI OCR 就兩邊一起 +1，
 // 上傳時若負責的 Worker 比這個舊，畫面直接警告（2026-10-13：公司 Windows 沒重建卻毫無徵兆）。
-const ASSET_AI_OCR_WORKER_VERSION = 5;
+const ASSET_AI_OCR_WORKER_VERSION = 6;
 const ASSET_AI_PENDING_JOBS_KEY = 'invest.assetAiOcrJobs.v1';
 const ASSET_AI_OCR_TERMINAL_STATUSES = ['succeeded', 'fallback_required', 'failed', 'expired', 'cancelled'];
 // 2026-10-25：手機上傳截圖後立刻切到別的 App，作業系統會凍結這個頁面，進行中的連線跟著中斷
@@ -18055,6 +18062,7 @@ async function resumeAssetAiJobs(accountId) {
                 + '<rect width="100%" height="100%" fill="#eef2f7"/><text x="50%" y="50%" '
                 + 'text-anchor="middle" fill="#52606d">重新整理後的私有 OCR 工作</text></svg>');
         assetScreenshotDraft = {
+            reviewRemovals: view.market === '美股',
             accountId,
             capturedAt: pending[0].createdAt ?? new Date().toISOString(),
             screenshots: pending.map(job => ({
@@ -18577,6 +18585,7 @@ function assetOcrCanvas(bitmap, options = {}) {
     canvas.dataset.assetOcrLegacyWhite = String(legacyWhite);
     canvas.dataset.assetOcrTallTable = String(tallTable);
     canvas.dataset.assetOcrTopCropped = String(sourceTop > 0);
+    canvas.dataset.assetOcrSourceTop = String(sourceTop);
     return canvas;
 }
 
@@ -18702,9 +18711,10 @@ function assetOcrNumber(text) {
     return Number.isFinite(value) ? sign * value : null;
 }
 
-function assetOcrLines(data) {
+function assetOcrLines(data, includeBlocks = false) {
     // Tesseract 的 AUTO 模式能保留券商表格的一列，這比 Sparse Text 拆成單字後再猜分列可靠。
-    const lines = data?.lines ?? [];
+    const lines = data?.lines ?? (includeBlocks ? (data?.blocks ?? [])
+        .flatMap(block => block.paragraphs.flatMap(paragraph => paragraph.lines)) : []);
 
     return lines
         .map(line => {
@@ -20618,6 +20628,122 @@ function assetOcrDeadline(promise, remainingMs) {
     });
 }
 
+
+function assetOcrPositionsLayout(data, canvas) {
+    const textLines = String(data?.text ?? '').split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+    const header = assetOcrHeaderOrderFromText(textLines);
+    if (header?.fields.join(',') !== 'ticker,costPrice,cost') {
+        return null;
+    }
+
+    const words = assetOcrLines(data, true).flat();
+    const symbol = words.find(word => /^SYMBOL$/i.test(word.text));
+    if (!symbol) {
+        return null;
+    }
+
+    const wordHeight = symbol.bottom - symbol.top;
+    const nearHeader = words.filter(word => Math.abs(word.top - symbol.top) <= wordHeight * 1.5);
+    const unit = nearHeader.find(word => /^UNIT(?:COST)?$/i.test(word.text));
+    const total = nearHeader.find(word => /^TOTAL(?:COST)?$/i.test(word.text));
+    if (!unit || !total || !(symbol.right < unit.left && unit.right < total.left)) {
+        return null;
+    }
+
+    // 用標題間距找文字區，避開左側圖示及右側手機介面。
+    const gap = unit.left - symbol.left;
+    const priceWidth = total.right - unit.left;
+    const headerBottom = Math.max(symbol.bottom, unit.bottom, total.bottom, ...nearHeader
+        .filter(word => /^COST$/i.test(word.text) && word.center >= unit.left && word.center <= total.right)
+        .map(word => word.bottom));
+    const footer = words.find(word => /^POSITIONS$/i.test(word.text) && word.top > headerBottom + wordHeight * 3);
+    return {
+        top: headerBottom + wordHeight * 0.8,
+        bottom: footer ? footer.top - wordHeight * 2.5 : canvas.height,
+        symbolLeft: symbol.left + gap * 0.185,
+        symbolRight: symbol.left + gap * 0.66,
+        unitLeft: unit.left - priceWidth * 0.27,
+        totalRight: Math.min(canvas.width, total.right + priceWidth * 0.09),
+        costBoundary: (unit.right + total.left) / 2
+    };
+}
+
+async function recognizeAssetPositions(bitmap, canvas, layout, worker, remaining, signal) {
+    const xScale = bitmap.width / canvas.width;
+    const sourceTop = Number(canvas.dataset.assetOcrSourceTop);
+    const y = sourceTop + Math.floor(layout.top * xScale);
+    const height = Math.min(bitmap.height - y, Math.ceil((layout.bottom - layout.top) * xScale));
+    if (height <= 0) {
+        return [];
+    }
+
+    async function readColumn(left, right, width, maxPixels) {
+        assetOcrThrowIfCancelled(signal);
+        const x = Math.floor(left * xScale);
+        const sourceWidth = Math.min(bitmap.width - x, Math.ceil((right - left) * xScale));
+        const crop = assetOcrCanvasRegion(bitmap, x, y, sourceWidth, height, width, maxPixels);
+        try {
+            const { data } = await assetOcrDeadline(worker.recognize(crop, {}, { blocks: true }), remaining());
+            return assetOcrLines(data, true).map(words => ({
+                text: words.map(word => word.text).join(' '),
+                y: words.centerY * height / crop.height,
+                height: (words.bottom - words.top) * height / crop.height,
+                words: words.map(word => ({
+                    text: word.text,
+                    x: (x + word.center * sourceWidth / crop.width) / xScale
+                }))
+            }));
+        } finally {
+            crop.width = 1;
+            crop.height = 1;
+        }
+    }
+
+    const symbols = await readColumn(layout.symbolLeft, layout.symbolRight, 520, 1_750_000);
+    const costs = await readColumn(layout.unitLeft, layout.totalRight, 800, 2_300_000);
+    const positions = symbols.filter(line => /^[A-Z][A-Z0-9]{0,4}(?:[.-][A-Z]{1,2})?$/i.test(line.text)
+        && !/^(?:SYMBOL|SHARES?|UNIT|COST|TOTAL|ORDER)$/i.test(line.text))
+        .sort((a, b) => a.y - b.y);
+    const sharesPattern = /^((?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?)\s+shares?$/i;
+    const rows = [];
+    for (const [index, line] of positions.entries()) {
+        const ticker = line.text.toUpperCase();
+        const rowEnd = positions[index + 1]?.y ?? Infinity;
+        // 以代號的字高與下一列的座標限制範圍，缺欄時不向下一筆借值。
+        const sameRowCosts = costs.filter(cost => cost.y >= line.y
+            && cost.y <= line.y + line.height * 1.8 && cost.y < rowEnd);
+        const shares = symbols.filter(candidate => candidate.y > line.y
+            && candidate.y <= line.y + line.height * 2.5 && candidate.y < rowEnd
+            && sharesPattern.test(candidate.text));
+        // 美股可能有小數股，使用小數點原義，不能把三位小數當千分位。
+        const quantity = shares.length === 1 ? assetNumber(sharesPattern.exec(shares[0].text)[1]) : null;
+        const money = sameRowCosts.length === 1 ? sameRowCosts[0].words
+            .filter(word => /^\$[\d,]+\.\d{2}[.,]?$/.test(word.text)) : [];
+        const units = money.filter(word => word.x < layout.costBoundary);
+        const totals = money.filter(word => word.x >= layout.costBoundary);
+        const unit = units.length === 1 ? assetOcrNumber(units[0].text) : null;
+        const cost = totals.length === 1 ? assetOcrNumber(totals[0].text) : null;
+        // 排除導覽列和孤立殘字。仍保留有持倉證據但股數或成本缺漏的代號。
+        if (quantity === null && unit === null && cost === null) {
+            continue;
+        }
+
+        const warnings = [];
+        if (quantity === null) warnings.push('未能確認代號下方的股數。');
+        if (quantity === 0) warnings.push('股數為 0，請對照截圖。');
+        if (cost === null) warnings.push('未能確認此列的總成本。');
+        if (quantity !== null && cost !== null && unit !== null
+            && Math.abs(quantity * unit - cost) > 0.005 * (quantity + 1) + 1e-8) {
+            warnings.push('股數、單位成本與總成本不一致，請對照截圖。');
+        }
+        rows.push(assetDraftRowFrom({
+            ticker, name: assetKnownStockName(ticker), quantity, cost,
+            recognitionEngine: 'tesseract', aiWarnings: warnings
+        }));
+    }
+    return rows;
+}
+
 async function recognizeAssetScreenshot(file, index, total, signal = null) {
     const startedAt = performance.now();
     assetOcrThrowIfCancelled(signal);
@@ -20653,7 +20779,8 @@ async function recognizeAssetScreenshot(file, index, total, signal = null) {
             throw new Error('辨識超過 10 秒，已停止這張圖片。');
         }
 
-        let data = (await assetOcrDeadline(worker.recognize(canvas), remainingForRecognition)).data;
+        let data = (await assetOcrDeadline(
+            worker.recognize(canvas, {}, { blocks: true }), remainingForRecognition)).data;
         let remainingAfterRecognition = ASSET_OCR_TIMEOUT_MS - (performance.now() - startedAt);
 
         if (remainingAfterRecognition <= 0) {
@@ -20671,6 +20798,13 @@ async function recognizeAssetScreenshot(file, index, total, signal = null) {
             }
         }
 
+        const remaining = () => ASSET_OCR_TIMEOUT_MS - (performance.now() - startedAt);
+        const positionsLayout = assetOcrPositionsLayout(data, canvas);
+        if (positionsLayout !== null) {
+            const rows = await recognizeAssetPositions(bitmap, canvas, positionsLayout, worker, remaining, signal);
+            return { rows, matchedHeader: true, elapsedMs: Math.round(performance.now() - startedAt) };
+        }
+
         let parsed = await assetOcrDeadline(assetDraftRowsFromOcr(data), remainingAfterRecognition);
 
         // 頂部 12% 裁切假設有 App 導覽列可以裁；有些券商截圖是直接從表格標題列開始，
@@ -20684,10 +20818,17 @@ async function recognizeAssetScreenshot(file, index, total, signal = null) {
             if (remainingBeforeRetry > 0) {
                 const retryCanvas = assetOcrCanvas(bitmap, { skipTopCrop: true });
                 const retryData = (await assetOcrDeadline(
-                    worker.recognize(retryCanvas), remainingBeforeRetry)).data;
+                    worker.recognize(retryCanvas, {}, { blocks: true }), remainingBeforeRetry)).data;
                 const remainingAfterRetry = ASSET_OCR_TIMEOUT_MS - (performance.now() - startedAt);
 
                 if (remainingAfterRetry > 0) {
+                    const retryLayout = assetOcrPositionsLayout(retryData, retryCanvas);
+                    if (retryLayout !== null) {
+                        canvas = retryCanvas;
+                        const rows = await recognizeAssetPositions(bitmap, canvas, retryLayout, worker, remaining, signal);
+                        return { rows, matchedHeader: true, elapsedMs: Math.round(performance.now() - startedAt) };
+                    }
+
                     const retryParsed = await assetOcrDeadline(
                         assetDraftRowsFromOcr(retryData), remainingAfterRetry);
 
@@ -21026,6 +21167,7 @@ async function scanAssetScreenshots(files, accountId, holdings, market) {
     // 幾秒內對同一帳戶開新一批，accountId 完全相同，物件比較擋不住舊批次殘留的回呼。
     const myGeneration = assetScreenshotGeneration;
     assetScreenshotDraft = {
+        reviewRemovals: market === '美股',
         accountId,
         capturedAt: new Date().toISOString(),
         screenshots: files.map(file => ({
@@ -21594,7 +21736,9 @@ function makeAssetScreenshotFlow(view) {
             'addition'),
         makeAssetHoldingDiffSection(
             '移除持倉',
-            '帳戶有、截圖沒有的代號；已自動勾選，請人工確認是否確實要移除。',
+            assetScreenshotDraft.reviewRemovals
+                ? '帳戶有、截圖沒有的代號。請確認截圖沒有漏列，再手動勾選要移除的持股。'
+                : '帳戶有、截圖沒有的代號；已自動勾選，請人工確認是否確實要移除。',
             sortByTicker(diff.removals),
             view.market,
             assetScreenshotDraft.selections,

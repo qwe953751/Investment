@@ -1678,6 +1678,7 @@ AI 以 JSON Schema 限制形狀，數值先以字串保存，避免模型或反�
       "yesterdayBalanceText": null,
       "todayBuyText": null,
       "todaySellText": null,
+      "unitCostText": null,
       "totalCostText": "87,200",
       "rowObscured": false
     }
@@ -1690,18 +1691,19 @@ AI 以 JSON Schema 限制形狀，數值先以字串保存，避免模型或反�
 不得補猜；模型自報 `confidence` 不列入通過條件。模型不得取得目前持倉名單，以免錨定。
 共用的 `OcrRecognitionContract.Schema` 頂層有 `$schema`（2020-12）：Codex 照原樣使用；**送給 Claude CLI 前會先移除 `$schema`**（`ClaudeCodeCliRunner.PrepareSchema`），否則 CLI 在呼叫模型之前就拒絕（[§4.17](#ocr-incident-1017-claude-schema)）。
 
-**股數有兩種版型（2026-10-13 起，[§4.15](#ocr-incident-1013-quantity-columns)；指令文字在 `OcrRecognitionContract.QuantityColumnsPrompt`，正式 Worker 與 `ocr-poc` 共用）**：
+**股數辨識（2026-10-13 起，[§4.15](#ocr-incident-1013-quantity-columns)；指令文字在 `OcrRecognitionContract.QuantityColumnsPrompt`，正式 Worker 與 `ocr-poc` 共用）**：
 
 | 版型 | AI 填寫 | C# 驗證器怎麼得到股數 |
 |---|---|---|
 | 畫面只有單一庫存／持有股數欄 | `quantityText`；三個新欄位填 `null` | 直接解析 `quantityText` |
+| 美股 Positions 的代號下方顯示 `N share(s)` | 抄錄股數，保留小數。畫面明示 `UNIT COST`、`TOTAL COST` 時分別填入 `unitCostText`、`totalCostText` | 解析股數及選用的英文單位。成本比對容許單價及總額顯示到分的進位差，超出時標示人工校對 |
 | 券商拆成「昨日餘額／今買成（今日買進）／今賣成（今日賣出）」 | 三欄逐欄**原樣照抄**到 `yesterdayBalanceText`／`todayBuyText`／`todaySellText`，`quantityText` 填 `null`；不得自行加總，沒入鏡、被截斷、看不到就填 `null`，不得補 `0` | 昨日餘額＋今買成－今賣成；今買成／今賣成為 `null` 視為 0（使用者定案，見 [§3.4](#ocr-known-risks) #9） |
 
 ```json
 {
   "rowIndex": 1, "tickerText": "2330", "nameText": "台積電", "quantityText": null,
   "yesterdayBalanceText": "1,000", "todayBuyText": "250", "todaySellText": null,
-  "totalCostText": "87,200", "rowObscured": false
+  "unitCostText": null, "totalCostText": "87,200", "rowObscured": false
 }
 ```
 
