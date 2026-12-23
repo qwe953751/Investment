@@ -21606,21 +21606,44 @@ async function applyAssetOcrHoldings(view, selected, effectiveDate, today) {
     }
 }
 
+function assetOcrApplyMode(effectiveDate, today, selectedCount, canSaveUnchanged) {
+    if (selectedCount > 0) return 'apply';
+    if (effectiveDate !== '' && effectiveDate < today) return 'overwrite-review-snapshots';
+    if (canSaveUnchanged) return 'save-current-snapshot';
+    return 'blocked';
+}
+
+function makeAssetOcrHelp(view) {
+    const help = document.createElement('details');
+    help.className = 'asset-ocr-help';
+    const toggle = document.createElement('summary');
+    toggle.textContent = 'ⓘ';
+    toggle.setAttribute('aria-label', 'OCR 詳細說明');
+    const bubble = document.createElement('div');
+    bubble.className = 'asset-ocr-help-bubble';
+    const title = document.createElement('strong');
+    title.textContent = '辨識與持股更新說明';
+    const processing = document.createElement('p');
+    processing.textContent = 'D+ 採 AI-first。Worker 與至少一個已登入且額度可用的訂閱 Agent 在線時，圖片會暫存在 Supabase 私有空間，由 Codex／Claude CLI 辨識；主要 Agent 不可用時自動切換另一個，完成後立即清除，最長保存 60 分鐘。Worker 或 Agent 不可用時不會上傳圖片；已建立工作重新整理後仍有效時會從佇列恢復，AI 失敗才改用這個瀏覽器內的 Tesseract。';
+    const capture = document.createElement('p');
+    capture.textContent = `請把欄位標題一起截進來，一次可選 1–${ASSET_OCR_MAX_FILES} 張；Tesseract 備援每張最多 10 秒。${view.market === '美股' ? '美股金額以美元保存，最新收盤價與 USD/TWD 匯率由資料庫帶入。' : '台股金額以台幣保存。'}`;
+    const update = document.createElement('p');
+    update.textContent = '勾選的差異會更新目前持股；選擇過去生效日，會把套用後的持股同步到該日至今天的選股復盤。若不勾任何差異，會以目前持股覆蓋這段復盤快照，帳戶持股不變；復盤比較與統計由下次持股復盤排程重算。';
+    bubble.append(title, processing, capture, update);
+    help.append(toggle, bubble);
+    return help;
+}
+
 function makeAssetScreenshotFlow(view) {
     const section = document.createElement('section');
     section.className = 'asset-screenshot-flow';
     const heading = document.createElement('h3');
     heading.textContent = '上傳截圖更新帳戶持倉';
+    const headingRow = document.createElement('div');
+    headingRow.className = 'asset-screenshot-heading';
+    headingRow.append(heading, makeAssetOcrHelp(view));
     const description = document.createElement('p');
-    description.textContent = 'D+ 採 AI-first：Worker 與至少一個訂閱 Agent 可用時，截圖會暫存於 Supabase 私有空間，'
-        + '並交給該電腦已登入且額度可用的 Codex／Claude CLI 執行一次辨識；主要 Agent 不可用時自動切換另一個，完成後立即刪除，最長保存 60 分鐘。'
-        + 'Worker 離線、Agent 未登入或額度不足時，圖片不會上傳；已建立工作若在重新整理後仍有效，'
-        + '會從佇列恢復，AI 失敗則以短效簽名網址取回後改用這個瀏覽器內的 Tesseract。請把欄位標題一起截進來。'
-        + (view.market === '美股'
-            ? '目前帳戶是美股，辨識金額以美元保存；最新收盤價與 USD/TWD 匯率由資料庫帶入。'
-            : '目前帳戶是台股，辨識金額以台幣保存。')
-        + `一次可選 1–${ASSET_OCR_MAX_FILES} 張；Tesseract 備援每張最多 10 秒。`
-        + '辨識完成後請核對勾選項目，再選擇持股生效日期。';
+    description.textContent = '上傳持股截圖，核對辨識差異後更新持股與選股復盤。';
     const inputLabel = document.createElement('label');
     inputLabel.className = 'asset-file-input';
     const inputText = document.createElement('span');
@@ -21666,7 +21689,7 @@ function makeAssetScreenshotFlow(view) {
         filePickerRow.append(cancelScan);
     }
 
-    section.append(heading, description, filePickerRow);
+    section.append(headingRow, description, filePickerRow);
 
     if (assetOcrWorker === null && assetScreenshotDraft?.accountId !== view.id) {
         const warmup = document.createElement('p');
@@ -21804,21 +21827,32 @@ function makeAssetScreenshotFlow(view) {
     const refreshSelectionSummary = () => {
         const selectedCount = selectedChanges().length;
         const validDate = dateInput.value !== '' && dateInput.value <= today;
-        apply.textContent = canSaveUnchanged ? '儲存持股快照' : `套用到持倉（${selectedCount} 項）`;
+        const mode = assetOcrApplyMode(dateInput.value, today, selectedCount, canSaveUnchanged);
+        if (mode === 'overwrite-review-snapshots') {
+            apply.textContent = '覆蓋復盤快照';
+        } else if (mode === 'save-current-snapshot') {
+            apply.textContent = '儲存持股快照';
+        } else {
+            apply.textContent = `套用到持倉（${selectedCount} 項）`;
+        }
         apply.disabled = assetsBusy || assetScreenshotDraft.diffStale || !validDate
-            || (selectedCount === 0 && !canSaveUnchanged);
+            || mode === 'blocked';
         dateRange.textContent = !validDate
             ? '請選擇今天或更早的日期。'
             : dateInput.value === today
                 ? `更新今天（${today}）的持股快照與目前持倉。`
-                : `${dateInput.value} 至今天（${today}）都套用同一份持股，並更新目前持倉。`;
-        selectionSummary.textContent = assetScreenshotDraft.diffStale
-            ? '辨識結果已修改，請先按「確認修改並更新差異」。'
-            : canSaveUnchanged
-                ? '截圖與目前持倉相同，可以儲存這段期間的持股快照。'
                 : selectedCount === 0
-                    ? '請勾選已人工核對、要套用的項目。'
-                    : '';
+                    ? `${dateInput.value} 至今天（${today}）以目前持股更新復盤快照；目前持倉不變。`
+                    : `${dateInput.value} 至今天（${today}）都套用更新後持股，並更新目前持倉。`;
+        if (assetScreenshotDraft.diffStale) {
+            selectionSummary.textContent = '辨識結果已修改，請先按「確認修改並更新差異」。';
+        } else if (mode === 'overwrite-review-snapshots') {
+            selectionSummary.textContent = '不變更目前持股；以目前持股覆蓋指定日期至今天的選股復盤快照。';
+        } else if (mode === 'save-current-snapshot') {
+            selectionSummary.textContent = '截圖與目前持股相同，可以儲存今天的持股快照。';
+        } else {
+            selectionSummary.textContent = selectedCount === 0 ? '請勾選已人工核對、要套用的項目。' : '';
+        }
     };
     dateInput.addEventListener('input', () => {
         assetScreenshotDraft.effectiveDate = dateInput.value;
@@ -21943,22 +21977,27 @@ function makeAssetScreenshotFlow(view) {
         const selected = submittedChanges
             .filter(change => assetScreenshotDraft.selections[change.key] === true);
 
-        if (selected.length === 0 && !canSaveUnchanged) {
+        const submittedCanSaveUnchanged = submittedChanges.length === 0
+            && submittedDiff.invalid.length === 0 && currentRows.length > 0;
+        const submittedMode = assetOcrApplyMode(effectiveDate, today, selected.length, submittedCanSaveUnchanged);
+        if (submittedMode === 'blocked') {
             assetScreenshotDraft.notice = '請至少勾選一項已核對的差異。';
             renderAssetsDashboard();
             return;
         }
 
         const reviewedRows = currentRows;
-        const truthGroups = assetAiEvaluationTruthGroups(
-            reviewedRows,
-            selected,
-            assetScreenshotDraft.screenshots);
+        const truthGroups = selected.length === 0 && submittedChanges.length > 0
+            ? []
+            : assetAiEvaluationTruthGroups(reviewedRows, selected, assetScreenshotDraft.screenshots);
         const dates = effectiveDate === today ? today : `${effectiveDate} 至 ${today}`;
+        const successNotice = submittedMode === 'overwrite-review-snapshots'
+            ? `已用目前持股更新 ${dates} 的選股復盤快照；目前持倉未變動。`
+            : `已儲存 ${dates} 的持股快照，套用 ${selected.length} 項持倉差異。`;
         const done = await runAssetAction(
             '儲存持股更新中…',
             () => applyAssetOcrHoldings(view, selected, effectiveDate, today),
-            `已儲存 ${dates} 的持股快照，套用 ${selected.length} 項持倉差異。`);
+            successNotice);
 
         if (done) {
             discardAssetScreenshotDraft();

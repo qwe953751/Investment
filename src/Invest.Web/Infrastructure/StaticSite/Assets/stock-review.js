@@ -402,7 +402,7 @@ globalThis.assetStockReviewPreview = (() => {
         function renderHoldingDetails(row) {
             const section = el('div');
             const body = el('div', '', 'stock-review-holdings');
-            const caption = el('p', row.comparisonPending ? '持股異動待下次同步計算'
+            const caption = el('p', row.comparisonPending ? '持倉已更新，異動待下次排程重算'
                 : row.previousDate ? '與 ' + row.previousDate + ' 持股比較' : '首份持股紀錄', 'stock-review-copy');
             const previous = report.days.find(entry => entry.day.date === row.previousDate)?.day
                 ?? (report.baseline?.date === row.previousDate ? report.baseline : null);

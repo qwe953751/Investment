@@ -58,3 +58,25 @@ test('成本含零值，股數變動依正負差排序，缺值固定排在最�
     assert.deepEqual(sorted('change', false), ['OUT', 'DOWN', 'NEW', 'UP', 'OLD']);
     assert.deepEqual(sorted('change', true), ['UP', 'NEW', 'DOWN', 'OUT', 'OLD']);
 });
+
+test('OCR 寫入的復盤持股立即可見，並標示異動等下次排程重算', async () => {
+    const current = [{ ticker: '2330', name: '台積電', quantity: 2, cost: 100 }];
+    const { productionReport } = review({
+        fetchAuthenticatedAllRows: async (table, select) => {
+            assert.equal(table, 'asset_stock_review');
+            if (select === 'snapshot_date,reason') return [{ snapshot_date: '2026-12-23', reason: '' }];
+            assert.match(select, /ocr_applied/);
+            return [{
+                snapshot_date: '2026-12-23', captured_at: '2026-12-23T05:00:00Z',
+                holdings: current, reason: '', note: null, comparison: null, summaries: null, ocr_applied: true
+            }];
+        }
+    });
+    const report = await productionReport({
+        accountId: 'account-a', market: '台股', range: 7, through: '2026-12-23'
+    });
+    assert.equal(report.days[0].day.holdings[0].ticker, '2330');
+    assert.equal(report.days[0].day.holdings[0].quantity, 2);
+    assert.equal(report.days[0].comparisonPending, true);
+    assert.match(source, /持倉已更新，異動待下次排程重算/);
+});
