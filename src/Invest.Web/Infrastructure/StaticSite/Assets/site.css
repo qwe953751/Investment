@@ -8541,6 +8541,11 @@ body.revenue-kline-preview-active .kline-popover {
     color: var(--warning);
 }
 
+.podcast-preview-stance.is-neutral {
+    background: var(--surface-alt);
+    color: var(--text-secondary);
+}
+
 .podcast-preview-my-card {
     position: relative;
     padding: 20px 22px;
@@ -9380,12 +9385,49 @@ button.podcast-preview-database-row:hover {
 
 .podcast-preview-macro-point-list {
     display: grid;
-    gap: 8px;
+    gap: 10px;
     margin: 16px 0 0;
-    padding-left: 20px;
+    padding: 0;
     color: var(--text-secondary);
     font-size: 14px;
     line-height: 1.65;
+    list-style: none;
+}
+
+.podcast-preview-macro-point-list li {
+    display: grid;
+    grid-template-columns: 56px minmax(0, 1fr);
+    gap: 10px;
+}
+
+.podcast-preview-episode-link {
+    justify-self: start;
+    align-self: start;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--accent-strong);
+    font: inherit;
+    font-size: 12px;
+    font-weight: 750;
+    line-height: 23px;
+    cursor: pointer;
+}
+
+.podcast-preview-episode-link:hover,
+.podcast-preview-episode-link:focus-visible {
+    text-decoration: underline;
+}
+
+/* 觀點分布跟左側結論卡等高時，四列平均分配，不在底部留一塊空白。 */
+.podcast-preview-macro-stance {
+    display: flex;
+    flex-direction: column;
+}
+
+.podcast-preview-macro-stance .podcast-preview-macro-stance-row {
+    flex: 1;
+    align-content: center;
 }
 
 .podcast-preview-macro-stance-row {
@@ -9424,6 +9466,10 @@ button.podcast-preview-database-row:hover {
 
 .podcast-preview-macro-stance-fill.is-verify {
     background: var(--warning);
+}
+
+.podcast-preview-macro-stance-fill.is-neutral {
+    background: var(--text-muted);
 }
 
 .podcast-preview-macro-dashboard {
@@ -9722,7 +9768,35 @@ button.podcast-preview-database-row:hover {
     grid-template-columns: minmax(0, 1.1fr) repeat(2, minmax(0, 1fr));
     gap: 14px;
     margin-top: 18px;
-    align-items: start;
+    align-items: stretch;
+}
+
+/* 三欄等高：高度由「研究概念」決定，市場情境與待追蹤清單在自己的欄內捲動，
+   不會因為集數越來越多而把旁邊兩欄下方撐成一大片空白。 */
+.podcast-preview-thesis-panel.is-scroll {
+    display: flex;
+    flex-direction: column;
+    min-height: 440px;
+}
+
+.podcast-preview-thesis-panel.is-scroll > .podcast-preview-thesis-scroll {
+    flex: 1 1 0;
+    height: 0;
+    min-height: 0;
+    margin-top: 14px;
+    padding-right: 8px;
+    overflow-y: auto;
+    scrollbar-width: thin;
+}
+
+.podcast-preview-thesis-follow-group + .podcast-preview-thesis-follow-group {
+    margin-top: 14px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+}
+
+.podcast-preview-thesis-follow-group .podcast-preview-thesis-follow-list {
+    margin-top: 6px;
 }
 
 .podcast-preview-thesis-panel {
@@ -9747,6 +9821,11 @@ button.podcast-preview-database-row:hover {
 .podcast-preview-thesis-field {
     display: grid;
     gap: 8px;
+    margin-top: 18px;
+}
+
+.podcast-preview-thesis-field + .podcast-preview-generated-label {
+    display: block;
     margin-top: 18px;
 }
 
@@ -10534,6 +10613,18 @@ button.podcast-preview-database-row:hover {
         grid-template-columns: repeat(2, minmax(0, 1fr));
     }
 
+    /* 兩欄時待追蹤自己佔一整列，旁邊沒有欄位撐高度，清單改用自己的上限。 */
+    .podcast-preview-thesis-panel.is-followups {
+        grid-column: 1 / -1;
+        min-height: 0;
+    }
+
+    .podcast-preview-thesis-panel.is-followups > .podcast-preview-thesis-scroll {
+        flex: none;
+        height: auto;
+        max-height: 460px;
+    }
+
     .podcast-preview-fusion-story-grid,
     .podcast-preview-fusion-hub,
     .podcast-preview-fusion-card-grid.is-two,
@@ -10791,6 +10882,16 @@ button.podcast-preview-database-row:hover {
     .podcast-preview-workbench-board,
     .podcast-preview-thesis-matrix {
         grid-template-columns: 1fr;
+    }
+
+    .podcast-preview-thesis-panel.is-scroll {
+        min-height: 0;
+    }
+
+    .podcast-preview-thesis-panel.is-scroll > .podcast-preview-thesis-scroll {
+        flex: none;
+        height: auto;
+        max-height: 460px;
     }
 
     .podcast-preview-fusion-heading {

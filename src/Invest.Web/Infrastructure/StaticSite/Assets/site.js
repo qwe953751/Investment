@@ -9033,14 +9033,46 @@ async function analyzePodcastYouTubeRemote(youtubeUrl, retryAuthentication = tru
     return payload;
 }
 
+// 早期匯入的分析會把小標題整行存進 coreTheme／market（例如「【核心主題與市場背景】」、
+// 「本集探討的主要市場現象與核心議題：」）。這裡只整理顯示文字：去掉小標籤與引用編號，
+// 剩下空白時改取原文小標題後面那一段；資料庫內容不改寫。
+function podcastPreviewDisplayText(value) {
+    return podcastPreviewCleanText(value)
+        .replace(/\s*\[\d+(?:\s*[-,–]\s*\d+)*\]/g, '')
+        .replace(/^(?:核心探討議題|本集探討的主要市場現象與核心議題|核心議題|核心主題|市場背景變化|市場背景|市場內容)\s*[：:]\s*/, '')
+        .replace(/^(?:【.*】|待整理)$/, '')
+        .trim();
+}
+
+function podcastPreviewSectionText(analysis, labels) {
+    const lines = String(analysis ?? '').split(/\r?\n/).map(podcastPreviewCleanText).filter(Boolean);
+    const pattern = new RegExp('^(?:' + labels.join('|') + ')\\s*[：:]\\s*(.*)$');
+
+    for (let index = 0; index < lines.length; index += 1) {
+        const match = lines[index].match(pattern);
+        if (match) {
+            return podcastPreviewDisplayText(match[1] || lines[index + 1] || '');
+        }
+    }
+
+    return '';
+}
+
 function podcastPreviewSourceToEpisode(source) {
     const generated = source.generated || podcastPreviewGenerateAnalysis(source.analysis);
+    const title = podcastPreviewDisplayText(generated.coreTheme)
+        || podcastPreviewSectionText(source.analysis,
+            ['核心探討議題', '本集探討的主要市場現象與核心議題', '核心議題', '核心主題'])
+        || '尚未辨識核心議題';
+    const market = podcastPreviewDisplayText(generated.market)
+        || podcastPreviewSectionText(source.analysis, ['市場背景變化', '市場背景', '市場內容']);
     return {
         id: source.id,
         episode: source.episode,
         date: source.date,
-        title: generated.coreTheme,
-        takeaway: generated.coreTheme,
+        title,
+        takeaway: title,
+        market,
         stance: generated.stance,
         tags: [...generated.groups, ...generated.targets].slice(0, 8),
         conclusions: generated.points.length,
@@ -9547,7 +9579,7 @@ function podcastPreviewMakeMyNotes() {
 }
 
 function podcastPreviewStanceClass(stance) {
-    return stance === '偏多' ? 'up' : stance === '偏空' ? 'down' : 'verify';
+    return stance === '偏多' ? 'up' : stance === '偏空' ? 'down' : stance === '中性' ? 'neutral' : 'verify';
 }
 
 function podcastPreviewMakeBulletSection(title, items, className) {
@@ -10579,12 +10611,12 @@ function podcastPreviewMakeThesisPanel(summary) {
 }
 
 function podcastPreviewMakeMarketMatrix(summary) {
-    const panel = podcastPreviewElement('section', 'podcast-preview-thesis-panel');
+    const panel = podcastPreviewElement('section', 'podcast-preview-thesis-panel is-scroll');
     panel.append(
         podcastPreviewElement('h2', '', '市場情境'),
         podcastPreviewElement('p', 'podcast-preview-thesis-description',
             '依集數保留市場背景，點選任一列查看完整分析。'));
-    const list = podcastPreviewElement('div', 'podcast-preview-thesis-market-list');
+    const list = podcastPreviewElement('div', 'podcast-preview-thesis-market-list podcast-preview-thesis-scroll');
 
     for (const row of summary.rows) {
         const item = podcastPreviewElement('button', 'podcast-preview-thesis-market-row');
@@ -10596,7 +10628,7 @@ function podcastPreviewMakeMarketMatrix(summary) {
             podcastPreviewElement('span', '', row.source.episode));
         item.append(
             meta,
-            podcastPreviewElement('p', '', row.generated.market || '待分析'),
+            podcastPreviewElement('p', '', row.episode.market || '待分析'),
             podcastPreviewElement('span', 'podcast-preview-stance is-' + podcastPreviewStanceClass(
                 row.generated.stance), row.generated.stance));
         list.append(item);
@@ -10623,16 +10655,53 @@ function podcastPreviewMakeInsightList(title, items, emptyMessage) {
     return panel;
 }
 
+// 待追蹤事項依集數分組並標明出處；只列最近幾集，更早的在各集完整分析裡。
+function podcastPreviewMakeFollowUpPanel(summary) {
+    const panel = podcastPreviewElement('section', 'podcast-preview-thesis-panel is-scroll is-followups');
+    panel.append(
+        podcastPreviewElement('h2', '', '待驗證與追蹤'),
+        podcastPreviewElement('p', 'podcast-preview-thesis-description',
+            '最近 6 集依集數分組，點集數查看完整分析。'));
+    const groups = podcastPreviewElement('div', 'podcast-preview-thesis-scroll');
+
+    for (const row of summary.rows.filter(item => item.generated.followUps.length > 0).slice(0, 6)) {
+        const list = podcastPreviewElement('ul', 'podcast-preview-thesis-follow-list');
+        for (const item of row.generated.followUps) {
+            list.append(podcastPreviewElement('li', '', podcastPreviewDisplayText(item)));
+        }
+        const group = podcastPreviewElement('div', 'podcast-preview-thesis-follow-group');
+        group.append(
+            podcastPreviewButton(`${row.episode.episode}・${row.episode.date}`,
+                'podcast-preview-episode-link', () => podcastPreviewOpenEpisode(row.episode.id)),
+            list);
+        groups.append(group);
+    }
+
+    if (groups.children.length === 0) {
+        groups.append(podcastPreviewElement('p', 'podcast-preview-empty-state',
+            podcastPreviewSourcesStatusText() ?? '尚未辨識待追蹤事項。'));
+    }
+
+    panel.append(groups);
+    return panel;
+}
+
 function podcastPreviewMakeMacroSummary(summary) {
     const section = podcastPreviewElement('section', 'podcast-preview-macro-summary');
     const lead = podcastPreviewElement('div', 'podcast-preview-macro-lead');
     lead.append(
         podcastPreviewElement('h2', '', '跨集宏觀結論'),
         podcastPreviewElement('p', 'podcast-preview-thesis-description',
-            '將目前所有來源的主要論點集中閱讀；這是研究整理，不是買賣訊號。'));
+            '最近 6 集各取第一個關鍵觀點，由新到舊；這是研究整理，不是買賣訊號。'));
     const points = podcastPreviewElement('ul', 'podcast-preview-macro-point-list');
-    for (const point of summary.points.slice(0, 5)) {
-        points.append(podcastPreviewElement('li', '', point));
+    for (const row of summary.rows.filter(item => item.generated.points.length > 0).slice(0, 6)) {
+        const item = podcastPreviewElement('li', '');
+        item.append(
+            podcastPreviewButton(row.episode.episode, 'podcast-preview-episode-link',
+                () => podcastPreviewOpenEpisode(row.episode.id)),
+            podcastPreviewElement('span', '', row.generated.points[0]
+                .replace(/^(?:關鍵觀點|觀點)\s*[一二三四五六七八九十\d]*\s*[：:]\s*/, '')));
+        points.append(item);
     }
     if (points.children.length === 0) {
         points.append(podcastPreviewElement('li', 'podcast-preview-empty-state',
@@ -10645,8 +10714,9 @@ function podcastPreviewMakeMacroSummary(summary) {
         podcastPreviewElement('h2', '', '觀點分布'),
         podcastPreviewElement('p', 'podcast-preview-thesis-description',
             '依每集分析中的節目觀點統計。'));
-    for (const [label, className] of [['偏多', 'up'], ['偏空', 'down'], ['待驗證', 'verify']]) {
-        const count = summary.stanceCounts[label] || 0;
+    for (const [label, className] of [['偏多', 'up'], ['中性', 'neutral'], ['偏空', 'down'], ['待驗證', 'verify']]) {
+        const count = summary.episodes
+            .filter(episode => podcastPreviewStanceClass(episode.stance) === className).length;
         const row = podcastPreviewElement('div', 'podcast-preview-macro-stance-row');
         const meta = podcastPreviewElement('div', 'podcast-preview-macro-stance-meta');
         meta.append(
@@ -11025,11 +11095,12 @@ function podcastPreviewRenderVariantE(host) {
     const summary = podcastPreviewAggregate();
     const page = podcastPreviewElement('main', 'podcast-preview-thesis-page podcast-preview-fusion-page');
     const heading = podcastPreviewElement('header', 'podcast-preview-thesis-heading');
+    const dates = summary.episodes.map(item => item.date);
     heading.append(
-        podcastPreviewElement('span', 'podcast-preview-rail-eyebrow', '宏觀三欄＋集數演進'),
         podcastPreviewElement('h1', '', '跨集宏觀研究總覽'),
-        podcastPreviewElement('p', 'podcast-preview-workspace-description',
-            '上方看跨集結論與權重分布，中段拆解概念、市場和待驗證，下方回到每一集。'));
+        podcastPreviewElement('p', 'podcast-preview-thesis-description', dates.length > 0
+            ? `共 ${dates.length} 集・${dates[dates.length - 1]} – ${dates[0]}`
+            : '尚未匯入集數'));
     page.append(heading);
     page.append(podcastPreviewMakeMacroSummary(summary));
 
@@ -11037,8 +11108,7 @@ function podcastPreviewRenderVariantE(host) {
     matrix.append(
         podcastPreviewMakeThesisPanel(summary),
         podcastPreviewMakeMarketMatrix(summary),
-        podcastPreviewMakeInsightList('待驗證與追蹤', summary.followUps,
-            podcastPreviewSourcesStatusText() ?? '尚未辨識待追蹤事項。'));
+        podcastPreviewMakeFollowUpPanel(summary));
     page.append(matrix);
     page.append(podcastPreviewMakeVerticalTimeline(summary, '集數演進',
         '每個節點都保留一句話結論、關聯標籤與節目觀點。', true));
