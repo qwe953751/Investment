@@ -59,7 +59,7 @@ test('成本含零值，股數變動依正負差排序，缺值固定排在最�
     assert.deepEqual(sorted('change', true), ['UP', 'NEW', 'DOWN', 'OUT', 'OLD']);
 });
 
-test('OCR 寫入的復盤持股立即可見，並標示異動等下次排程重算', async () => {
+test('OCR 寫入的復盤持股立即可見，並標示異動計算中', async () => {
     const current = [{ ticker: '2330', name: '台積電', quantity: 2, cost: 100 }];
     const { productionReport } = review({
         fetchAuthenticatedAllRows: async (table, select) => {
@@ -78,5 +78,5 @@ test('OCR 寫入的復盤持股立即可見，並標示異動等下次排程重�
     assert.equal(report.days[0].day.holdings[0].ticker, '2330');
     assert.equal(report.days[0].day.holdings[0].quantity, 2);
     assert.equal(report.days[0].comparisonPending, true);
-    assert.match(source, /持倉已更新，異動待下次排程重算/);
+    assert.match(source, /持倉已更新，異動計算中/);
 });

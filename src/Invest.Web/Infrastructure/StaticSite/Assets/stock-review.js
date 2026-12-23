@@ -310,6 +310,8 @@ globalThis.assetStockReviewPreview = (() => {
         let holdingSortDescending = true;
         let editingDay;
         let request;
+        let pollTimer;
+        let pollUntil = 0;
         let refreshingAt = 0;
         let snapshotFingerprint = '';
         let draft = false;
@@ -402,7 +404,7 @@ globalThis.assetStockReviewPreview = (() => {
         function renderHoldingDetails(row) {
             const section = el('div');
             const body = el('div', '', 'stock-review-holdings');
-            const caption = el('p', row.comparisonPending ? '持倉已更新，異動待下次排程重算'
+            const caption = el('p', row.comparisonPending ? '持倉已更新，異動計算中'
                 : row.previousDate ? '與 ' + row.previousDate + ' 持股比較' : '首份持股紀錄', 'stock-review-copy');
             const previous = report.days.find(entry => entry.day.date === row.previousDate)?.day
                 ?? (report.baseline?.date === row.previousDate ? report.baseline : null);
@@ -509,11 +511,11 @@ globalThis.assetStockReviewPreview = (() => {
                         else timelineBody.querySelector('[aria-pressed="true"]')?.focus({ preventScroll: true });
                     });
                     button.setAttribute('aria-pressed', String(selected === row.day.date));
-                    const movement = row.comparisonPending ? '待計算'
+                    const movement = row.comparisonPending ? '計算中'
                         : row.previousDate ? '+' + row.added.length + ' ／ −' + row.removed.length : '首份紀錄';
                     const outcome = el('span', '', assetSignClass(row.outcome.excess));
-                    outcome.append(el('span', outcomeText(row.outcome), 'stock-review-return-full'),
-                        el('span', row.outcome.excess != null ? percent(row.outcome.excess, '')
+                    outcome.append(el('span', row.comparisonPending ? '計算中' : outcomeText(row.outcome), 'stock-review-return-full'),
+                        el('span', row.comparisonPending ? '計算中' : row.outcome.excess != null ? percent(row.outcome.excess, '')
                             : row.outcome.status === 'pending' ? '待行情'
                                 : row.outcome.status === 'missing' ? '資料不足'
                                     : row.outcome.status === 'empty' ? '空倉' : '無交易', 'stock-review-return-compact'));
@@ -546,7 +548,26 @@ globalThis.assetStockReviewPreview = (() => {
             }
         }
 
+        function pollWhenPending() {
+            if (localPreview || !report.days.some(row => row.comparisonPending)) {
+                pollUntil = 0;
+                return;
+            }
+
+            if (!pollUntil) pollUntil = Date.now() + 6 * 60_000;
+            if (Date.now() >= pollUntil) {
+                showStatus('異動仍待重算，定期復盤會繼續處理。');
+                return;
+            }
+
+            showStatus('持倉已儲存，正在等待異動與統計更新。');
+            pollTimer = setTimeout(() => {
+                if (card.isConnected && reviewAccess()) void load(true);
+            }, 10_000);
+        }
+
         async function load(silent = false) {
+            clearTimeout(pollTimer);
             for (const [value, button] of rangeButtons) button.setAttribute('aria-pressed', String(value === range));
             exampleButton.textContent = example ? '隱藏模擬資料' : '加入 30 天模擬';
             request?.abort();
@@ -565,6 +586,8 @@ globalThis.assetStockReviewPreview = (() => {
                 showStatus(example ? '已加入 30 天模擬紀錄。標示「模擬」的名單與股數為測試資料，報酬使用正式行情。' : '');
             } catch (error) {
                 if (request === current && !current.signal.aborted) showStatus(error.message);
+            } finally {
+                if (request === current && report) pollWhenPending();
             }
         }
 

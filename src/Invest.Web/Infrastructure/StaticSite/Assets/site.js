@@ -21606,6 +21606,24 @@ async function applyAssetOcrHoldings(view, selected, effectiveDate, today) {
     }
 }
 
+async function requestAssetStockReview(accountId) {
+    for (const retry of [true, false]) {
+        const response = await fetch(`${supabase.url}/functions/v1/stock-review-dispatch`, {
+            method: 'POST',
+            headers: {
+                apikey: supabase.anonKey,
+                Authorization: `Bearer ${authAccessToken}`,
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({ account_id: accountId }),
+            signal: AbortSignal.timeout(10_000)
+        });
+        if (response.ok) return;
+        if (response.status === 401 && retry && await refreshAuthAccessToken()) continue;
+        throw new Error(`HTTP ${response.status}`);
+    }
+}
+
 function assetOcrApplyMode(effectiveDate, today, selectedCount, canSaveUnchanged) {
     if (selectedCount > 0) return 'apply';
     if (effectiveDate !== '' && effectiveDate < today) return 'overwrite-review-snapshots';
@@ -21628,7 +21646,7 @@ function makeAssetOcrHelp(view) {
     const capture = document.createElement('p');
     capture.textContent = `請把欄位標題一起截進來，一次可選 1–${ASSET_OCR_MAX_FILES} 張；Tesseract 備援每張最多 10 秒。${view.market === '美股' ? '美股金額以美元保存，最新收盤價與 USD/TWD 匯率由資料庫帶入。' : '台股金額以台幣保存。'}`;
     const update = document.createElement('p');
-    update.textContent = '勾選的差異會更新目前持股；選擇過去生效日，會把套用後的持股同步到該日至今天的選股復盤。若不勾任何差異，會以目前持股覆蓋這段復盤快照，帳戶持股不變；復盤比較與統計由下次持股復盤排程重算。';
+    update.textContent = '勾選的差異會更新目前持股；選擇過去生效日，會把套用後的持股同步到該日至今天的選股復盤。若不勾任何差異，會以目前持股覆蓋這段復盤快照，帳戶持股不變；儲存後會啟動復盤重算，開啟選股復盤可查看進度。';
     bubble.append(title, processing, capture, update);
     help.append(toggle, bubble);
     return help;
@@ -21996,7 +22014,13 @@ function makeAssetScreenshotFlow(view) {
             : `已儲存 ${dates} 的持股快照，套用 ${selected.length} 項持倉差異。`;
         const done = await runAssetAction(
             '儲存持股更新中…',
-            () => applyAssetOcrHoldings(view, selected, effectiveDate, today),
+            async () => {
+                await applyAssetOcrHoldings(view, selected, effectiveDate, today);
+                void requestAssetStockReview(view.id).catch(() => {
+                    // 快照已保存，定期復盤會補算。
+                    console.warn('無法立即啟動持倉復盤，將由定期排程處理。');
+                });
+            },
             successNotice);
 
         if (done) {

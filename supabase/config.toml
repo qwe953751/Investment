@@ -35,3 +35,7 @@ verify_jwt = false
 [functions.podcast-youtube-analyze]
 entrypoint = './functions/podcast-youtube-analyze/index.js'
 verify_jwt = true
+
+[functions.stock-review-dispatch]
+entrypoint = './functions/stock-review-dispatch/index.js'
+verify_jwt = true

@@ -11,7 +11,7 @@ on:
       market:
         description: '同步市場'
         type: choice
-        options: [all, tw, us]
+        options: [all, tw, us, pending]
         default: all
 
 permissions:
@@ -19,6 +19,7 @@ permissions:
 
 concurrency:
   group: asset-stock-review
+  queue: max
   cancel-in-progress: false
 
 jobs:

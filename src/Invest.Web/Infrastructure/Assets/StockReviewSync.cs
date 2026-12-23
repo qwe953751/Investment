@@ -16,8 +16,8 @@ internal static class StockReviewSync
     internal static async Task RunAsync(string[] args, CancellationToken token = default)
     {
         var import = args is ["import", _, _];
-        if (!import && args is not ["all" or "tw" or "us"])
-            throw new ArgumentException("stock-review-sync <all|tw|us> or import <date> <private-local-file>");
+        if (!import && args is not ["all" or "tw" or "us" or "pending"])
+            throw new ArgumentException("stock-review-sync <all|tw|us|pending> or import <date> <private-local-file>");
         if (import && !DateOnly.TryParseExact(args[1], "yyyy-MM-dd", out _))
             throw new ArgumentException("An explicit date is required for historical import.");
 
@@ -26,26 +26,35 @@ internal static class StockReviewSync
         var instant = DateTimeOffset.UtcNow;
         if (import)
             await ImportAsync(connection, accounts, DateOnly.ParseExact(args[1], "yyyy-MM-dd"), args[2], instant, token);
-        else if (args[0] != "all")
+        else if (args[0] is "tw" or "us")
             accounts = accounts.Where(row => row.Market == (args[0] == "tw" ? "台股" : "美股")).ToArray();
 
         using var http = new HttpClient(new HttpClientHandler { AutomaticDecompression = DecompressionMethods.All })
             { Timeout = TimeSpan.FromSeconds(25) };
         using var calculator = new StockReviewPreview(http, "");
+        var processed = 0;
         foreach (var account in accounts)
         {
             var today = DayOf(instant, account.Market);
-            if (!import) await CaptureAsync(connection, account.Id, today, instant, token);
-            var reportFrom = await ReportStartAsync(connection, account.Id, today, token);
+            var pendingOnly = args[0] == "pending";
+            if (!import && !pendingOnly) await CaptureAsync(connection, account.Id, today, instant, token);
+            var (pendingFrom, pendingThrough) = await PendingDatesAsync(connection, account.Id, token);
+            if (pendingOnly && pendingFrom is null) continue;
+
+            // OCR uses the Taipei date, which can already be tomorrow in New York.
+            var reportThrough = pendingThrough > today ? pendingThrough.Value : today;
+            var usualStart = today.AddDays(-60);
+            var reportFrom = pendingFrom is { } first && (pendingOnly || first < usualStart) ? first : usualStart;
             var lookback = DateOnly.FromDayNumber(Math.Max(0, reportFrom.DayNumber - 60));
-            var days = await ReadAsync(connection, account.Id, lookback, token);
+            var days = await ReadAsync(connection, account.Id, lookback, reportThrough, token);
             if (days.Length > 0)
             {
                 var report = await calculator.AnalyzeDaysAsync(account.Market == "美股", days, days[0].Date, token);
-                await SaveReportsAsync(connection, account.Id, reportFrom, today, report.Days, token);
+                await SaveReportsAsync(connection, account.Id, reportFrom, reportThrough, report.Days, token);
+                processed++;
             }
         }
-        Console.WriteLine($"持倉復盤已處理 {accounts.Length} 個帳戶。");
+        Console.WriteLine($"持倉復盤已處理 {processed} 個帳戶。");
     }
 
     private static async Task<ReviewAccount[]> AccountsAsync(NpgsqlConnection connection, CancellationToken token)
@@ -146,28 +155,27 @@ internal static class StockReviewSync
         await insert.ExecuteNonQueryAsync(token);
     }
 
-    private static async Task<DateOnly> ReportStartAsync(NpgsqlConnection connection, Guid account, DateOnly today,
-        CancellationToken token)
+    private static async Task<(DateOnly? From, DateOnly? Through)> PendingDatesAsync(
+        NpgsqlConnection connection, Guid account, CancellationToken token)
     {
-        var usualStart = today.AddDays(-60);
         await using var command = new NpgsqlCommand("""
-            select coalesce(min(snapshot_date), @usual_start)
+            select min(snapshot_date), max(snapshot_date)
             from public.asset_stock_review
-            where account_id = @account and ocr_applied and comparison is null and snapshot_date < @usual_start
+            where account_id = @account and ocr_applied and captured_at is not null and comparison is null
             """, connection);
         command.Parameters.AddWithValue("account", account);
-        command.Parameters.AddWithValue("usual_start", usualStart);
         await using var reader = await command.ExecuteReaderAsync(token);
-        return await reader.ReadAsync(token) ? reader.GetFieldValue<DateOnly>(0) : usualStart;
+        return await reader.ReadAsync(token) && !reader.IsDBNull(0)
+            ? (reader.GetFieldValue<DateOnly>(0), reader.GetFieldValue<DateOnly>(1)) : (null, null);
     }
 
     private static async Task<Day[]> ReadAsync(NpgsqlConnection connection, Guid account, DateOnly from,
-        CancellationToken token)
+        DateOnly through, CancellationToken token)
     {
         await using var command = new NpgsqlCommand("""
             select snapshot_date, captured_at, reason, holdings, comparison->'outcome'
             from public.asset_stock_review
-            where account_id = @account and captured_at is not null and (
+            where account_id = @account and captured_at is not null and snapshot_date <= @through and (
                 snapshot_date >= @from or snapshot_date = (
                     select max(snapshot_date) from public.asset_stock_review
                     where account_id = @account and captured_at is not null and snapshot_date < @from))
@@ -175,6 +183,7 @@ internal static class StockReviewSync
             """, connection);
         command.Parameters.AddWithValue("account", account);
         command.Parameters.AddWithValue("from", from);
+        command.Parameters.AddWithValue("through", through);
         await using var reader = await command.ExecuteReaderAsync(token);
         var days = new List<Day>();
         while (await reader.ReadAsync(token))
@@ -205,6 +214,7 @@ internal static class StockReviewSync
                 comparison = row is null ? null : new { row.PreviousDate, row.Added, row.Removed, row.Adjusted, row.Outcome }
             });
         }
+        await using var transaction = await connection.BeginTransactionAsync(token);
         await using var command = new NpgsqlCommand("""
             insert into public.asset_stock_review (account_id, snapshot_date, comparison, summaries)
             select @account, r.date, r.comparison, r.summaries
@@ -214,11 +224,12 @@ internal static class StockReviewSync
             where asset_stock_review.captured_at is not distinct from (
                 select r."capturedAt" from jsonb_to_recordset(@rows) as r(date date, "capturedAt" timestamptz)
                 where r.date = excluded.snapshot_date)
-            """, connection);
+            """, connection, transaction);
         command.Parameters.AddWithValue("account", account);
         command.Parameters.AddWithValue("rows", NpgsqlDbType.Jsonb, JsonSerializer.Serialize(rows, Json));
         if (await command.ExecuteNonQueryAsync(token) != rows.Count)
             throw new InvalidOperationException("A newer holdings snapshot arrived during calculation; retry the job.");
+        await transaction.CommitAsync(token);
     }
 
     private sealed record ReviewAccount(Guid Id, string Name, string Market);
