@@ -36,11 +36,13 @@ internal static class StockReviewSync
         {
             var today = DayOf(instant, account.Market);
             if (!import) await CaptureAsync(connection, account.Id, today, instant, token);
-            var days = await ReadAsync(connection, account.Id, today.AddDays(-120), token);
+            var reportFrom = await ReportStartAsync(connection, account.Id, today, token);
+            var lookback = DateOnly.FromDayNumber(Math.Max(0, reportFrom.DayNumber - 60));
+            var days = await ReadAsync(connection, account.Id, lookback, token);
             if (days.Length > 0)
             {
                 var report = await calculator.AnalyzeDaysAsync(account.Market == "美股", days, days[0].Date, token);
-                await SaveReportsAsync(connection, account.Id, today, report.Days, token);
+                await SaveReportsAsync(connection, account.Id, reportFrom, today, report.Days, token);
             }
         }
         Console.WriteLine($"持倉復盤已處理 {accounts.Length} 個帳戶。");
@@ -134,7 +136,7 @@ internal static class StockReviewSync
             set captured_at = excluded.captured_at, holdings = excluded.holdings,
                 reason = case when asset_stock_review.captured_at is null then excluded.reason else asset_stock_review.reason end,
                 comparison = case when asset_stock_review.holdings = excluded.holdings then asset_stock_review.comparison end
-            where not asset_stock_review.imported and
+            where not asset_stock_review.imported and not asset_stock_review.ocr_applied and
                 (asset_stock_review.captured_at is null or asset_stock_review.captured_at <= excluded.captured_at)
             """, connection);
         insert.Parameters.AddWithValue("account", account);
@@ -144,13 +146,32 @@ internal static class StockReviewSync
         await insert.ExecuteNonQueryAsync(token);
     }
 
+    private static async Task<DateOnly> ReportStartAsync(NpgsqlConnection connection, Guid account, DateOnly today,
+        CancellationToken token)
+    {
+        var usualStart = today.AddDays(-60);
+        await using var command = new NpgsqlCommand("""
+            select coalesce(min(snapshot_date), @usual_start)
+            from public.asset_stock_review
+            where account_id = @account and ocr_applied and comparison is null and snapshot_date < @usual_start
+            """, connection);
+        command.Parameters.AddWithValue("account", account);
+        command.Parameters.AddWithValue("usual_start", usualStart);
+        await using var reader = await command.ExecuteReaderAsync(token);
+        return await reader.ReadAsync(token) ? reader.GetFieldValue<DateOnly>(0) : usualStart;
+    }
+
     private static async Task<Day[]> ReadAsync(NpgsqlConnection connection, Guid account, DateOnly from,
         CancellationToken token)
     {
         await using var command = new NpgsqlCommand("""
             select snapshot_date, captured_at, reason, holdings, comparison->'outcome'
-            from public.asset_stock_review where account_id = @account and captured_at is not null
-                and snapshot_date >= @from order by snapshot_date
+            from public.asset_stock_review
+            where account_id = @account and captured_at is not null and (
+                snapshot_date >= @from or snapshot_date = (
+                    select max(snapshot_date) from public.asset_stock_review
+                    where account_id = @account and captured_at is not null and snapshot_date < @from))
+            order by snapshot_date
             """, connection);
         command.Parameters.AddWithValue("account", account);
         command.Parameters.AddWithValue("from", from);
@@ -163,11 +184,11 @@ internal static class StockReviewSync
         return [.. days];
     }
 
-    private static async Task SaveReportsAsync(NpgsqlConnection connection, Guid account, DateOnly today,
-        Comparison[] comparisons, CancellationToken token)
+    private static async Task SaveReportsAsync(NpgsqlConnection connection, Guid account, DateOnly reportFrom,
+        DateOnly today, Comparison[] comparisons, CancellationToken token)
     {
         var byDate = comparisons.ToDictionary(row => row.Day.Date);
-        var from = DateOnly.FromDayNumber(Math.Max(comparisons.Min(row => row.Day.Date).DayNumber, today.DayNumber - 60));
+        var from = DateOnly.FromDayNumber(Math.Max(comparisons.Min(row => row.Day.Date).DayNumber, reportFrom.DayNumber));
         var rows = new List<object>();
         for (var date = from; date <= today; date = date.AddDays(1))
         {
@@ -175,7 +196,7 @@ internal static class StockReviewSync
             var summaries = new[] { 7, 30, 60 }.ToDictionary(range => range, range =>
             {
                 var report = ReportFor(comparisons.Where(entry => entry.Day.Date <= date
-                    && entry.Day.Date >= date.AddDays(1 - range)).ToArray());
+                    && entry.Day.Date.DayNumber >= date.DayNumber + 1 - range).ToArray());
                 return new { report.Summary, report.Strategies };
             });
             rows.Add(new

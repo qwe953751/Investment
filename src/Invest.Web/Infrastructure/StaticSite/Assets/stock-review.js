@@ -49,22 +49,25 @@ globalThis.assetStockReviewPreview = (() => {
 
     async function productionReport(payload) {
         if (!reviewAccess()) throw new Error('請以最高權限登入選股復盤。');
-        const today = new Intl.DateTimeFormat('sv-SE', {
+        const filter = '&account_id=eq.' + encodeURIComponent(payload.accountId);
+        const [latest] = await reviewRows(filter + '&captured_at=not.is.null&order=snapshot_date.desc&limit=1',
+            'snapshot_date,reason');
+        const marketToday = new Intl.DateTimeFormat('sv-SE', {
             timeZone: payload.market === '美股' ? 'America/New_York' : 'Asia/Taipei'
         }).format(new Date());
+        // OCR 補登採台北曆日。美股市場換日前仍要能看到剛儲存的台北日期。
+        const today = latest?.snapshot_date > marketToday ? latest.snapshot_date : marketToday;
         const through = payload.through && payload.through < today ? payload.through : today;
         const first = new Date(through + 'T00:00:00Z');
         first.setUTCDate(first.getUTCDate() + 1 - payload.range);
         const from = first.toISOString().slice(0, 10);
-        const filter = '&account_id=eq.' + encodeURIComponent(payload.accountId);
-        const [rows, latest] = await Promise.all([
-            reviewRows(filter + '&snapshot_date=gte.' + from + '&snapshot_date=lte.' + through + '&order=snapshot_date.desc',
-                'snapshot_date,captured_at,holdings,reason,note,comparison,summaries'),
-            reviewRows(filter + '&captured_at=not.is.null&order=snapshot_date.desc&limit=1', 'snapshot_date,reason')
-        ]);
+        const rows = await reviewRows(
+            filter + '&snapshot_date=gte.' + from + '&snapshot_date=lte.' + through + '&order=snapshot_date.desc',
+            'snapshot_date,captured_at,holdings,reason,note,comparison,summaries,ocr_applied');
         const facts = rows.find(row => row.snapshot_date === through)?.summaries?.[payload.range];
         const days = rows.filter(row => row.captured_at).map(row => ({
             day: { date: row.snapshot_date, capturedAt: row.captured_at, holdings: row.holdings, reason: row.reason, note: row.note },
+            comparisonPending: row.ocr_applied && row.comparison == null,
             previousDate: row.comparison?.previousDate ?? null,
             added: row.comparison?.added ?? [], removed: row.comparison?.removed ?? [],
             adjusted: row.comparison?.adjusted ?? [], outcome: row.comparison?.outcome ?? pendingReviewOutcome
@@ -77,7 +80,7 @@ globalThis.assetStockReviewPreview = (() => {
             if (prior) baseline = { date: baselineDate, holdings: prior.holdings };
         }
         return { from, through, days, baseline, summary: facts?.summary ?? null, strategies: facts?.strategies ?? [],
-            reason: latest[0]?.reason ?? '', reasonDate: latest[0]?.snapshot_date ?? null };
+            reason: latest?.reason ?? '', reasonDate: latest?.snapshot_date ?? null };
     }
 
     async function api(payload, signal) {
@@ -399,7 +402,8 @@ globalThis.assetStockReviewPreview = (() => {
         function renderHoldingDetails(row) {
             const section = el('div');
             const body = el('div', '', 'stock-review-holdings');
-            const caption = el('p', row.previousDate ? '與 ' + row.previousDate + ' 持股比較' : '首份持股紀錄', 'stock-review-copy');
+            const caption = el('p', row.comparisonPending ? '持股異動待下次同步計算'
+                : row.previousDate ? '與 ' + row.previousDate + ' 持股比較' : '首份持股紀錄', 'stock-review-copy');
             const previous = report.days.find(entry => entry.day.date === row.previousDate)?.day
                 ?? (report.baseline?.date === row.previousDate ? report.baseline : null);
             const rows = holdingDetailRows(row, previous?.holdings ?? []);
@@ -505,7 +509,8 @@ globalThis.assetStockReviewPreview = (() => {
                         else timelineBody.querySelector('[aria-pressed="true"]')?.focus({ preventScroll: true });
                     });
                     button.setAttribute('aria-pressed', String(selected === row.day.date));
-                    const movement = row.previousDate ? '+' + row.added.length + ' ／ −' + row.removed.length : '首份紀錄';
+                    const movement = row.comparisonPending ? '待計算'
+                        : row.previousDate ? '+' + row.added.length + ' ／ −' + row.removed.length : '首份紀錄';
                     const outcome = el('span', '', assetSignClass(row.outcome.excess));
                     outcome.append(el('span', outcomeText(row.outcome), 'stock-review-return-full'),
                         el('span', row.outcome.excess != null ? percent(row.outcome.excess, '')

@@ -3261,8 +3261,54 @@ body {
     line-height: 1.5;
 }
 
+.asset-ocr-effective-date {
+    display: grid;
+    gap: 8px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface-alt);
+}
+
+.asset-ocr-effective-date label {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 12px;
+    font-weight: 600;
+}
+
+.asset-ocr-effective-date input {
+    box-sizing: border-box;
+    min-height: 38px;
+    max-width: 100%;
+    padding: 5px 8px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    color: var(--text);
+    background: var(--surface);
+    font: inherit;
+}
+
+.asset-ocr-effective-date p {
+    margin: 0;
+    color: var(--text-secondary);
+    font-size: 13px;
+    line-height: 1.5;
+}
+
 .asset-holding-diff-actions {
     align-items: center;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+}
+
+.asset-holding-diff-selection:empty {
+    display: none;
+}
+
+.asset-holding-diff-actions .asset-button {
+    min-height: 40px;
 }
 
 .asset-screenshot-feedback {

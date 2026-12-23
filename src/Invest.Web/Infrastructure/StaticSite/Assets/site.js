@@ -13957,6 +13957,17 @@ function cancelAssetScreenshotScan() {
     renderAssetsDashboard();
 }
 
+function cancelAssetScreenshotUpdate() {
+    if (assetsBusy || !assetScreenshotDraft || assetScreenshotDraft.scanning) {
+        return;
+    }
+
+    discardAssetScreenshotDraft();
+    assetActionNotice = '已取消更新持股。';
+    renderAssetsDashboard();
+    document.querySelector('.asset-screenshot-flow input[type="file"]')?.focus({ preventScroll: true });
+}
+
 function openAssetAccount(accountId) {
     if (assetFindAccount(accountId) === null) {
         return;
@@ -21517,6 +21528,84 @@ function assetAiEvaluationTruthGroups(rows, changes, screenshots) {
         }));
 }
 
+function assetOcrHoldingChanges(holdings, selected) {
+    const updates = new Map(selected.filter(change => change.kind === 'update')
+        .map(change => [change.holding.id, change.draft]));
+    const removalIds = new Set(selected.filter(change => change.kind === 'removal')
+        .map(change => change.holding.id));
+    const additions = selected.filter(change => change.kind === 'addition')
+        .map(change => ({ ...change.draft, id: crypto.randomUUID(), source: 'ocr' }));
+    const remaining = holdings.filter(holding => !removalIds.has(holding.id));
+    const finalRows = remaining.map(holding => updates.has(holding.id)
+        ? { ...holding, ...updates.get(holding.id), source: 'ocr' }
+        : holding).concat(additions);
+    const orderById = new Map(assetHoldingSortOrders(finalRows).map(row => [row.id, row.sortOrder]));
+    const changes = [];
+
+    for (const holding of remaining) {
+        const sortOrder = orderById.get(holding.id);
+        if (updates.has(holding.id)) {
+            changes.push({ id: holding.id, kind: 'update',
+                ...assetHoldingWriteBody(updates.get(holding.id), sortOrder) });
+        } else if (holding.sortOrder !== sortOrder) {
+            changes.push({ id: holding.id, kind: 'reorder', sort_order: sortOrder });
+        }
+    }
+
+    for (const addition of additions) {
+        changes.push({ id: addition.id, kind: 'addition',
+            ...assetHoldingWriteBody(addition, orderById.get(addition.id)) });
+    }
+    for (const id of removalIds) {
+        changes.push({ id, kind: 'removal' });
+    }
+    return changes;
+}
+
+async function applyAssetOcrHoldings(view, selected, effectiveDate, today) {
+    if (!supabase || (!authAccessToken && !await refreshAuthAccessToken())) {
+        throw new Error('請重新登入最高權限帳號');
+    }
+
+    const body = JSON.stringify({
+        p_account_id: view.id,
+        p_effective_date: effectiveDate,
+        p_through_date: today,
+        p_expected: view.holdings.map(holding => ({ id: holding.id, updated_at: holding.updatedAt })),
+        p_changes: selected.length === 0 ? [] : assetOcrHoldingChanges(view.holdings, selected)
+    });
+
+    for (const retry of [true, false]) {
+        const response = await fetch(`${supabase.url}/rest/v1/rpc/apply_asset_ocr_holdings`, {
+            method: 'POST',
+            headers: {
+                apikey: supabase.anonKey,
+                Authorization: `Bearer ${authAccessToken}`,
+                'Content-Type': 'application/json'
+            },
+            body,
+            cache: 'no-store'
+        });
+        if (response.ok) return;
+        if (response.status === 401 && retry && await refreshAuthAccessToken()) continue;
+
+        const error = await response.json().catch(() => null);
+        if (response.status === 403 && error?.code === '42501') {
+            throw new Error('請使用 Frank 最高權限登入後更新持股');
+        }
+        if (error?.message === 'asset_ocr_holdings_changed') {
+            throw new Error('帳戶持股已更新，請重新核對差異');
+        }
+        if (error?.message === 'asset_ocr_invalid_date') {
+            throw new Error('請重新確認持股生效日期');
+        }
+        if (response.status === 404 && error?.code === 'PGRST202') {
+            throw new Error('持股日期更新尚未啟用');
+        }
+        throw new Error(`HTTP ${response.status}`);
+    }
+}
+
 function makeAssetScreenshotFlow(view) {
     const section = document.createElement('section');
     section.className = 'asset-screenshot-flow';
@@ -21531,7 +21620,7 @@ function makeAssetScreenshotFlow(view) {
             ? '目前帳戶是美股，辨識金額以美元保存；最新收盤價與 USD/TWD 匯率由資料庫帶入。'
             : '目前帳戶是台股，辨識金額以台幣保存。')
         + `一次可選 1–${ASSET_OCR_MAX_FILES} 張；Tesseract 備援每張最多 10 秒。`
-        + '辨識完成後會先列出和目前持倉的差異；覆蓋與新增會自動勾選，請人工核對後套用，移除項目預設不勾選。';
+        + '辨識完成後請核對勾選項目，再選擇持股生效日期。';
     const inputLabel = document.createElement('label');
     inputLabel.className = 'asset-file-input';
     const inputText = document.createElement('span');
@@ -21687,20 +21776,54 @@ function makeAssetScreenshotFlow(view) {
     diffDescription.textContent = '覆蓋、新增與移除均已自動勾選；請人工核對，取消不確定的項目後再套用。沒有勾選的持倉維持原樣。';
     const selectionSummary = document.createElement('p');
     selectionSummary.className = 'asset-holding-diff-selection';
-    const apply = assetButton('套用到持倉（0 項）', 'asset-primary-button');
+    const apply = assetButton('套用到持倉', 'asset-primary-button');
     apply.type = 'submit';
+    const cancel = assetButton('取消更新持股', 'asset-secondary-button', cancelAssetScreenshotUpdate);
+    cancel.disabled = assetsBusy;
+
+    const today = TAIPEI_DATE.format(new Date());
+    const dateBlock = document.createElement('div');
+    dateBlock.className = 'asset-ocr-effective-date';
+    const dateLabel = document.createElement('label');
+    dateLabel.textContent = '持股生效日期（台北）';
+    const dateInput = document.createElement('input');
+    dateInput.type = 'date';
+    dateInput.required = true;
+    dateInput.max = today;
+    dateInput.value = assetScreenshotDraft.effectiveDate ?? today;
+    dateInput.disabled = assetsBusy;
+    dateInput.setAttribute('aria-describedby', 'asset-ocr-date-range');
+    dateLabel.append(dateInput);
+    const dateRange = document.createElement('p');
+    dateRange.id = 'asset-ocr-date-range';
+    dateRange.setAttribute('aria-live', 'polite');
+    dateBlock.append(dateLabel, dateRange);
+
     const selectedChanges = () => changes.filter(change => assetScreenshotDraft.selections[change.key] === true);
+    const canSaveUnchanged = changes.length === 0 && diff.invalid.length === 0 && assetScreenshotDraft.rows.length > 0;
     const refreshSelectionSummary = () => {
         const selectedCount = selectedChanges().length;
-        const draftSummary = `辨識草稿 ${assetScreenshotDraft.rows.length} 列／可套用差異 ${changes.length} 項`;
-        apply.textContent = `套用到持倉（${selectedCount} 項）`;
-        apply.disabled = assetsBusy || assetScreenshotDraft.diffStale || selectedCount === 0;
+        const validDate = dateInput.value !== '' && dateInput.value <= today;
+        apply.textContent = canSaveUnchanged ? '儲存持股快照' : `套用到持倉（${selectedCount} 項）`;
+        apply.disabled = assetsBusy || assetScreenshotDraft.diffStale || !validDate
+            || (selectedCount === 0 && !canSaveUnchanged);
+        dateRange.textContent = !validDate
+            ? '請選擇今天或更早的日期。'
+            : dateInput.value === today
+                ? `更新今天（${today}）的持股快照與目前持倉。`
+                : `${dateInput.value} 至今天（${today}）都套用同一份持股，並更新目前持倉。`;
         selectionSummary.textContent = assetScreenshotDraft.diffStale
-            ? `${draftSummary}；辨識結果已修改，請先按「確認修改並更新差異」。`
-            : selectedCount === 0
-                ? `${draftSummary}；請勾選已人工核對、要套用的項目。`
-                : `${draftSummary}；已選 ${selectedCount} 項變更，按下按鈕後才會寫入帳戶。`;
+            ? '辨識結果已修改，請先按「確認修改並更新差異」。'
+            : canSaveUnchanged
+                ? '截圖與目前持倉相同，可以儲存這段期間的持股快照。'
+                : selectedCount === 0
+                    ? '請勾選已人工核對、要套用的項目。'
+                    : '';
     };
+    dateInput.addEventListener('input', () => {
+        assetScreenshotDraft.effectiveDate = dateInput.value;
+        refreshSelectionSummary();
+    });
 
     const draftSummary = document.createElement('p');
     draftSummary.className = 'asset-holding-diff-summary';
@@ -21754,8 +21877,8 @@ function makeAssetScreenshotFlow(view) {
 
     const diffActions = document.createElement('div');
     diffActions.className = 'asset-editor-actions asset-holding-diff-actions';
-    diffActions.append(selectionSummary, apply);
-    diffPanel.append(diffActions);
+    diffActions.append(selectionSummary, cancel, apply);
+    diffPanel.append(dateBlock, diffActions);
 
     const editor = document.createElement('details');
     editor.className = 'asset-screenshot-editor';
@@ -21786,16 +21909,15 @@ function makeAssetScreenshotFlow(view) {
             refreshAssetScreenshotDiff(view.holdings, rows);
             assetScreenshotDraft.notice = '已依目前人工修正重新列出差異；覆蓋、新增與移除均已自動勾選，請人工核對再套用。';
             renderAssetsDashboard();
-        }),
-        assetButton('取消', 'asset-secondary-button', () => {
-            discardAssetScreenshotDraft();
-            assetActionNotice = '已取消這次截圖，持倉沒有變動。';
-            renderAssetsDashboard();
         }));
     editor.append(editorHeading, editorHint, table, editorActions);
 
     review.addEventListener('submit', async event => {
         event.preventDefault();
+        if (apply.disabled || !dateInput.reportValidity()) {
+            return;
+        }
+        const effectiveDate = dateInput.value;
         const currentRows = assetScreenshotDraftRowsFromBody(body);
         const submittedDiff = assetScreenshotConfirmedDiff(
             view.holdings,
@@ -21821,7 +21943,7 @@ function makeAssetScreenshotFlow(view) {
         const selected = submittedChanges
             .filter(change => assetScreenshotDraft.selections[change.key] === true);
 
-        if (selected.length === 0) {
+        if (selected.length === 0 && !canSaveUnchanged) {
             assetScreenshotDraft.notice = '請至少勾選一項已核對的差異。';
             renderAssetsDashboard();
             return;
@@ -21832,75 +21954,17 @@ function makeAssetScreenshotFlow(view) {
             reviewedRows,
             selected,
             assetScreenshotDraft.screenshots);
-        const updates = selected.filter(change => change.kind === 'update');
-        const additions = selected.filter(change => change.kind === 'addition');
-        const removals = selected.filter(change => change.kind === 'removal');
-        const accountId = view.id;
+        const dates = effectiveDate === today ? today : `${effectiveDate} 至 ${today}`;
         const done = await runAssetAction(
-            `套用 ${selected.length} 項差異中…`,
-            async () => {
-                // 先更新、再新增、最後才移除。網路若中斷，最保守的結果是留下舊持倉，
-                // 而不是先清空帳戶；runAssetAction 失敗時也會重新讀取實際資料庫狀態。
-                const updatesById = new Map(updates.map(change => [change.holding.id, change]));
-                const removalIds = new Set(removals.map(change => change.holding.id));
-                const additionsWithId = additions.map(change => ({
-                    id: crypto.randomUUID(),
-                    draft: change.draft
-                }));
-                const finalRows = [
-                    ...view.holdings
-                        .filter(holding => !removalIds.has(holding.id))
-                        .map(holding => {
-                            const change = updatesById.get(holding.id);
-                            return change === undefined
-                                ? holding
-                                : { ...holding, ...change.draft, source: 'ocr' };
-                        }),
-                    ...additionsWithId.map(item => ({ ...item.draft, id: item.id, source: 'ocr' }))
-                ];
-                const sortOrderById = new Map(assetHoldingSortOrders(finalRows)
-                    .map(order => [order.id, order.sortOrder]));
-
-                for (const holding of view.holdings) {
-                    if (removalIds.has(holding.id)) {
-                        continue;
-                    }
-
-                    const change = updatesById.get(holding.id);
-                    const sortOrder = sortOrderById.get(holding.id) ?? 0;
-
-                    if (change !== undefined) {
-                        await assetUpdate(
-                            ASSET_HOLDINGS_TABLE,
-                            holding.id,
-                            assetHoldingWriteBody(change.draft, sortOrder, 'ocr'));
-                    } else if ((assetNumber(holding.sortOrder) ?? 0) !== sortOrder) {
-                        await assetUpdate(ASSET_HOLDINGS_TABLE, holding.id, { sort_order: sortOrder });
-                    }
-                }
-
-                for (const addition of additionsWithId) {
-                    await assetInsert(ASSET_HOLDINGS_TABLE, {
-                        id: addition.id,
-                        account_id: accountId,
-                        ...assetHoldingWriteBody(
-                            addition.draft,
-                            sortOrderById.get(addition.id) ?? 0,
-                            'ocr')
-                    });
-                }
-
-                for (const change of removals) {
-                    await assetRemove(
-                        ASSET_HOLDINGS_TABLE,
-                        `?id=eq.${encodeURIComponent(change.holding.id)}`);
-                }
-
-                await assetUpdate(ASSET_ACCOUNTS_TABLE, accountId, {});
-            },
-            `已套用 ${selected.length} 項差異：覆蓋 ${updates.length}、新增 ${additions.length}、移除 ${removals.length}。`);
+            '儲存持股更新中…',
+            () => applyAssetOcrHoldings(view, selected, effectiveDate, today),
+            `已儲存 ${dates} 的持股快照，套用 ${selected.length} 項持倉差異。`);
 
         if (done) {
+            discardAssetScreenshotDraft();
+            assetHoldingSortKey = 'ticker';
+            assetHoldingSortDirection = 'asc';
+            renderAssetsDashboard();
             const truthFailures = [];
             await Promise.all(truthGroups.map(async group => {
                 try {
@@ -21913,17 +21977,13 @@ function makeAssetScreenshotFlow(view) {
                     truthFailures.push(group.jobId);
                 }
             }));
-            if (truthFailures.length > 0) {
+            if (truthFailures.length > 0 && assetSelectedAccountId === view.id && !assetScreenshotDraft) {
                 assetActionNotice = `${assetActionNotice} 持倉已套用，但 OCR 評估答案未完整保存。`;
+                renderAssetsDashboard();
             }
-            discardAssetScreenshotDraft();
-            assetHoldingSortKey = 'ticker';
-            assetHoldingSortDirection = 'asc';
-            renderAssetsDashboard();
         } else if (assetScreenshotDraft?.accountId === view.id) {
             if (assetsLoadError === null) {
-                // 失敗前可能已有部分更新成功；清掉舊差異快照，讓下一次畫面一定以剛重讀
-                // 到的持倉重算，避免重試時把已成功新增的同代號再插入一次。
+                // 持倉可能已被其他裝置更新，或已儲存但瀏覽器未收到回應，以重讀結果重算。
                 assetScreenshotDraft.diff = null;
                 assetScreenshotDraft.selections = {};
                 assetScreenshotDraft.diffStale = false;

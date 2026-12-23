@@ -2918,6 +2918,8 @@ downloading→回報 ai_recognition（成功，證明新階段合法）→模擬
 
 **本機預覽**：在工作副本的 src/Invest.Web 執行 dotnet run -c Release -- asset-preview，開啟 [本機預覽](http://127.0.0.1:5263/?view=assets&access=admin&preview=stock-review-v1&section=stock-review)。可按「加入 30 天模擬」驗收日期和日備註。模擬持倉留在本機預覽，正式站讀取正式資料庫。
 
+**OCR 持股生效日期待正式網站驗收**　辨識後可直接取消，或指定台北曆日為生效日。勾選差異套用到目前持倉後，將結果整份保存到生效日與當天之間的每一天，保留原有備註和策略理由。可用 12/21～12/23 範例驗收。`db/080_asset_ocr_effective_holdings.sql` 已套用正式資料庫；待網站與復盤程式發布後，以最高權限帳號驗證正式寫入及下次排程重算。
+
 **持股明細介面已發布**　右側持股依異動分類篩選，移出列帶原成本與股數，成本和股數變動皆可排序。按鈕已分組：新增、移出、股數變動與全部異動同組，當日持股獨立。正式驗收含選定期間最早一筆，確認讀到區間外的比較快照。
 
 **發布與待驗收**：子頁籤記憶與持倉預設已正式發布；匯出流程新增無增量建置與實際 `site.js` 內容檢查。[純發布 49545238288](https://github.com/qwe953751/Investment/actions/runs/49545238288) 與 [Pages 部署 49549068163](https://github.com/frank-invest/frank-invest.github.io/actions/runs/49549068163) 成功，公開 manifest 為 `1797339612`，公開 JS 已核對含兩個子頁籤邏輯。持股明細更新由程式 commit `19fcf9ebce` 的[純發布 run 49926539414](https://github.com/qwe953751/Investment/actions/runs/49926539414) 成功發布；公開 manifest 為 `1797462108`（最新交易日 2026/12/16），公開 JS、CSS 已核對含異動篩選、當日持股切換與排序樣式。仍待用最高權限帳號檢視三個帳戶、儲存多行備註及等候下一次台股和美股排程。異常請提供帳戶名稱、日期和畫面狀態。

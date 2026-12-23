@@ -630,3 +630,38 @@ test('K 線尾端日期沿用各頁籤交易日', () => {
     context.klineUseLatestDate = true;
     assert.equal(context.klineEndDate(), '2026-09-07');
 });
+
+test('生效日期套用只傳已勾選的持股異動，未勾選的列只可能重排', () => {
+    const context = {
+        crypto: { randomUUID: () => 'new-id' },
+        assetHoldingSortOrders: rows => [...rows].sort((left, right) => left.ticker.localeCompare(right.ticker))
+            .map((row, sortOrder) => ({ id: row.id, sortOrder })),
+        assetKnownStockName: () => ''
+    };
+    vm.runInNewContext([
+        functionSource('assetHoldingTicker'),
+        functionSource('assetHoldingComparable'),
+        functionSource('assetNumber'),
+        functionSource('assetHoldingWriteBody'),
+        functionSource('assetOcrHoldingChanges')
+    ].join('\n'), context);
+    const holdings = [
+        { id: 'apple', ticker: 'AAPL', quantity: 4, sortOrder: 0 },
+        { id: 'google', ticker: 'GOOG', quantity: 2, sortOrder: 1 },
+        { id: 'vt', ticker: 'VT', quantity: 6, sortOrder: 2 }
+    ];
+    const edits = [
+        { kind: 'update', holding: holdings[1], draft: { ticker: 'GOOG', name: 'Alphabet', quantity: 3, cost: 440 } },
+        { kind: 'removal', holding: holdings[0] },
+        { kind: 'addition', draft: { ticker: 'ZZZ', name: 'Example', quantity: 1, cost: null } }
+    ];
+    const changes = JSON.parse(JSON.stringify(context.assetOcrHoldingChanges(holdings, edits)));
+    assert.deepEqual(changes, [
+        { id: 'google', kind: 'update', ticker: 'GOOG', name: 'Alphabet', quantity: 3, cost: 440,
+            market_value: null, unrealized: null, source: 'ocr', sort_order: 0 },
+        { id: 'vt', kind: 'reorder', sort_order: 1 },
+        { id: 'new-id', kind: 'addition', ticker: 'ZZZ', name: 'Example', quantity: 1, cost: null,
+            market_value: null, unrealized: null, source: 'ocr', sort_order: 2 },
+        { id: 'apple', kind: 'removal' }
+    ]);
+});
