@@ -3451,7 +3451,7 @@ static async Task RunUsFreshnessCheckAsync(IServiceProvider services)
     var expected = UsMarketCalendar.ExpectedLatestTradingDate(DateTimeOffset.UtcNow);
     var healthy = true;
 
-    Console.WriteLine($"預期最新交易日（依美東時間換算，不含美股假日）：{expected:yyyy-MM-dd}");
+    Console.WriteLine($"預期最新交易日（依美東時間換算，已排除美股休市日）：{expected:yyyy-MM-dd}");
     Console.WriteLine();
 
     // 個股觀察清單：只看「那一天的檔案在不在」，不要求每一檔都到齊。觀察清單大小、

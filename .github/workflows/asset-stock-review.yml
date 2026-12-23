@@ -1,7 +1,10 @@
 name: 持倉復盤快照
+# 接力鏈靠標題分辨 tw／us／pending（見 intraday.yml 的 maybe_kick_market），改名要兩邊一起改。
+run-name: 持倉復盤快照（${{ inputs.market || 'cron' }}）
 
 on:
   schedule:
+    # 備援。平常由盤中接力鏈準時派工；晚到隔天凌晨時，程式仍會記到最近一個已收盤的交易日。
     - cron: '17 18,23 * * *'
       timezone: Asia/Taipei
     - cron: '23 18,23 * * *'

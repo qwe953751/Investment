@@ -17,23 +17,63 @@ namespace Invest.Web.Infrastructure.MarketData.UsStocks;
 /// </summary>
 public sealed class YahooFinanceDailyQuoteClient(
     HttpClient httpClient,
-    ILogger<YahooFinanceDailyQuoteClient> logger)
+    ILogger<YahooFinanceDailyQuoteClient> logger,
+    TimeProvider? timeProvider = null)
 {
+    public const string FullRange = "2y";
+
+    private readonly TimeProvider clock = timeProvider ?? TimeProvider.System;
+
     public async Task<IReadOnlyDictionary<DateOnly, DailyQuote>> GetDailyTimeSeriesAsync(
         string ticker,
         string name,
         CancellationToken cancellationToken = default)
+        => await GetDailyTimeSeriesAsync(ticker, name, FullRange, completedOnly: false, cancellationToken);
+
+    /// <param name="completedOnly">只回傳已收盤的交易日；交易時段中執行時，今天那根還在變動的棒不會被當成收盤。</param>
+    public async Task<IReadOnlyDictionary<DateOnly, DailyQuote>> GetDailyTimeSeriesAsync(
+        string ticker,
+        string name,
+        string range,
+        bool completedOnly,
+        CancellationToken cancellationToken = default)
+    {
+        if (await FetchSeriesAsync(ticker, range, cancellationToken) is not { } series)
+        {
+            return new Dictionary<DateOnly, DailyQuote>();
+        }
+
+        var bars = ReadBars(series);
+
+        // 日 K 有時只給開高低量、收盤是 null，而且一整天都不補（2026-12-22 美股全部如此，12-18 拖了四天）。
+        // 收盤價在同一份回應的 meta 裡；已經隔了一個交易日的，則是 range=1d 回應的「前一日收盤」。
+        FillLatestClose(ticker, series, bars);
+
+        if (bars.Count >= 2 && bars[^2].IsMissingClose)
+        {
+            await FillPreviousCloseAsync(ticker, bars, cancellationToken);
+        }
+
+        if (completedOnly && bars.Count > 0 && !IsSessionCompleted(series, bars[^1].Date))
+        {
+            bars.RemoveAt(bars.Count - 1);
+        }
+
+        return ToQuotes(ticker, name, bars);
+    }
+
+    private async Task<JsonElement?> FetchSeriesAsync(string ticker, string range, CancellationToken cancellationToken)
     {
         var url = "https://query1.finance.yahoo.com/v8/finance/chart/"
             + Uri.EscapeDataString(ticker)
-            + "?range=2y&interval=1d";
+            + $"?range={range}&interval=1d";
 
         using var response = await httpClient.GetAsync(url, cancellationToken);
 
         if (response.StatusCode == HttpStatusCode.NotFound)
         {
             logger.LogWarning("Yahoo Finance 查無 {Ticker} 的資料（404）。", ticker);
-            return new Dictionary<DateOnly, DailyQuote>();
+            return null;
         }
 
         if (response.StatusCode == HttpStatusCode.TooManyRequests)
@@ -57,7 +97,7 @@ public sealed class YahooFinanceDailyQuoteClient(
                 error.TryGetProperty("description", out var description)
                     ? description.GetString()
                     : error.ToString());
-            return new Dictionary<DateOnly, DailyQuote>();
+            return null;
         }
 
         if (!chart.TryGetProperty("result", out var result)
@@ -65,19 +105,26 @@ public sealed class YahooFinanceDailyQuoteClient(
             || result.GetArrayLength() == 0)
         {
             logger.LogWarning("Yahoo Finance 回應中找不到 result（{Ticker}）。", ticker);
-            return new Dictionary<DateOnly, DailyQuote>();
+            return null;
         }
 
-        return ParseSeries(ticker, name, result[0]);
+        // document 在離開方法時釋放，要帶出去的節點先複製一份。
+        return result[0].Clone();
     }
 
-    private static Dictionary<DateOnly, DailyQuote> ParseSeries(string ticker, string name, JsonElement series)
+    private sealed record Bar(DateOnly Date, decimal? Open, decimal? High, decimal? Low, decimal? Close, decimal? Volume)
     {
-        var quotes = new Dictionary<DateOnly, DailyQuote>();
+        /// <summary>有成交、有高低價，只差收盤價。整根都是 null 的休市佔位棒不算。</summary>
+        public bool IsMissingClose => Close is null && High is > 0m && Low is > 0m && Volume is > 0m;
+    }
+
+    private static List<Bar> ReadBars(JsonElement series)
+    {
+        var bars = new List<Bar>();
 
         if (!series.TryGetProperty("timestamp", out var timestamps) || timestamps.ValueKind != JsonValueKind.Array)
         {
-            return quotes;
+            return bars;
         }
 
         // 這支端點沒有官方文件，`indicators.quote` 這層形狀理論上可能改版或缺漏；
@@ -88,7 +135,7 @@ public sealed class YahooFinanceDailyQuoteClient(
             || quoteArray.ValueKind != JsonValueKind.Array
             || quoteArray.GetArrayLength() == 0)
         {
-            return quotes;
+            return bars;
         }
 
         var quote = quoteArray[0];
@@ -98,35 +145,128 @@ public sealed class YahooFinanceDailyQuoteClient(
         var closes = ReadDecimalArray(quote, "close");
         var volumes = ReadDecimalArray(quote, "volume");
         var timeZone = ResolveExchangeTimeZone(series);
-
         var index = 0;
 
-        foreach (var timestampElement in timestamps.EnumerateArray())
+        foreach (var timestamp in timestamps.EnumerateArray())
         {
-            var closePrice = index < closes.Length ? closes[index] : null;
+            bars.Add(new Bar(
+                ToExchangeDate(timestamp.GetInt64(), timeZone),
+                opens.ElementAtOrDefault(index),
+                highs.ElementAtOrDefault(index),
+                lows.ElementAtOrDefault(index),
+                closes.ElementAtOrDefault(index),
+                volumes.ElementAtOrDefault(index)));
+            index++;
+        }
 
-            if (closePrice is { } close)
+        return bars;
+    }
+
+    private void FillLatestClose(string ticker, JsonElement series, List<Bar> bars)
+    {
+        if (bars.Count == 0 || !bars[^1].IsMissingClose
+            || !IsSessionCompleted(series, bars[^1].Date)
+            || ReadMetaNumber(series, "regularMarketTime") is not { } time
+            || ToExchangeDate((long)time, ResolveExchangeTimeZone(series)) != bars[^1].Date)
+        {
+            return;
+        }
+
+        bars[^1] = WithClose(ticker, bars[^1], ReadMetaNumber(series, "regularMarketPrice"));
+    }
+
+    private async Task FillPreviousCloseAsync(string ticker, List<Bar> bars, CancellationToken cancellationToken)
+    {
+        // chartPreviousClose 是「這段區間開始之前」的收盤價，所以只有 range=1d 的那一份才等於前一個交易日。
+        if (await FetchSeriesAsync(ticker, "1d", cancellationToken) is not { } today
+            || ReadBars(today) is not [var only]
+            || only.Date != bars[^1].Date)
+        {
+            return;
+        }
+
+        bars[^2] = WithClose(ticker, bars[^2], ReadMetaNumber(today, "chartPreviousClose"));
+    }
+
+    /// <summary>補上的收盤價必須落在當天高低價之間，對不上就維持缺漏，不猜。</summary>
+    private Bar WithClose(string ticker, Bar bar, decimal? close)
+    {
+        // 日 K 的高低價是單精度浮點（136.19999…），與 meta 的 136.2 會差在末位；容許萬分之一。
+        const decimal tolerance = 0.0001m;
+
+        if (close is not > 0m || close > bar.High * (1m + tolerance) || close < bar.Low * (1m - tolerance))
+        {
+            logger.LogWarning(
+                "Yahoo Finance 的 {Ticker} {Date} 沒有收盤價，替代值 {Close} 也不在當天高低價內，略過。",
+                ticker, bar.Date, close);
+            return bar;
+        }
+
+        logger.LogInformation("Yahoo Finance 的 {Ticker} {Date} 日 K 沒有收盤價，改用正式收盤 {Close}。", ticker, bar.Date, close);
+        return bar with
+        {
+            Close = close,
+            High = Math.Max(bar.High!.Value, close.Value),
+            Low = Math.Min(bar.Low!.Value, close.Value)
+        };
+    }
+
+    /// <summary>
+    /// 那一天的正常交易時段是否已結束。用回應自己的時段判斷，不寫死 16:00：
+    /// 美股半日市（例如 12-24）13:00 就收盤，日韓的收盤時間也不同。
+    /// </summary>
+    private bool IsSessionCompleted(JsonElement series, DateOnly date)
+    {
+        var timeZone = ResolveExchangeTimeZone(series);
+
+        if (!series.TryGetProperty("meta", out var meta)
+            || !meta.TryGetProperty("currentTradingPeriod", out var periods)
+            || !periods.TryGetProperty("regular", out var regular)
+            || !regular.TryGetProperty("start", out var start)
+            || !regular.TryGetProperty("end", out var end))
+        {
+            // 沒有時段資訊時，只有「交易所當地日期已經過了那一天」才算收盤。
+            return ToExchangeDate(clock.GetUtcNow().ToUnixTimeSeconds(), timeZone) > date;
+        }
+
+        var sessionDate = ToExchangeDate(start.GetInt64(), timeZone);
+        return sessionDate > date
+            || (sessionDate == date && clock.GetUtcNow().ToUnixTimeSeconds() >= end.GetInt64());
+    }
+
+    private static decimal? ReadMetaNumber(JsonElement series, string name)
+        => series.TryGetProperty("meta", out var meta)
+            && meta.TryGetProperty(name, out var value)
+            && value.ValueKind == JsonValueKind.Number
+                ? value.GetDecimal()
+                : null;
+
+    private static Dictionary<DateOnly, DailyQuote> ToQuotes(string ticker, string name, IEnumerable<Bar> bars)
+    {
+        var quotes = new Dictionary<DateOnly, DailyQuote>();
+
+        foreach (var bar in bars)
+        {
+            if (bar.Close is not { } close)
             {
-                var tradingDate = ToExchangeDate(timestampElement.GetInt64(), timeZone);
-                var volume = index < volumes.Length ? volumes[index] ?? 0m : 0m;
-
-                quotes[tradingDate] = new DailyQuote
-                {
-                    Market = Market.Us,
-                    Ticker = ticker,
-                    Name = name,
-                    OpenPrice = index < opens.Length ? opens[index] : null,
-                    HighPrice = index < highs.Length ? highs[index] : null,
-                    LowPrice = index < lows.Length ? lows[index] : null,
-                    ClosePrice = close,
-                    TradingVolume = volume,
-                    // Yahoo 不直接提供成交金額，做法跟 AlphaVantageDailyQuoteClient 一致：
-                    // 用收盤價 × 成交量估算，見 DailyQuote.TradingValue 註解。
-                    TradingValue = decimal.Round(close * volume, 0)
-                };
+                continue;
             }
 
-            index++;
+            var volume = bar.Volume ?? 0m;
+            quotes[bar.Date] = new DailyQuote
+            {
+                Market = Market.Us,
+                Ticker = ticker,
+                Name = name,
+                OpenPrice = bar.Open,
+                HighPrice = bar.High,
+                LowPrice = bar.Low,
+                ClosePrice = close,
+                TradingVolume = volume,
+                // Yahoo 不直接提供成交金額，做法跟 AlphaVantageDailyQuoteClient 一致：
+                // 用收盤價 × 成交量估算，見 DailyQuote.TradingValue 註解。
+                TradingValue = decimal.Round(close * volume, 0)
+            };
         }
 
         return quotes;

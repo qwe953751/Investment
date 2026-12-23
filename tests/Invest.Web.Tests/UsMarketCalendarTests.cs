@@ -28,10 +28,10 @@ public sealed class UsMarketCalendarTests
     [Fact]
     public void 平日收盤前預期日期退回前一個平日()
     {
-        // ET 09-08 10:00（還沒收盤）＝ UTC 09-08 14:00。
-        var utcNow = new DateTimeOffset(2026, 9, 8, 14, 0, 0, TimeSpan.Zero);
+        // ET 09-09 10:00（還沒收盤）＝ UTC 09-09 14:00。
+        var utcNow = new DateTimeOffset(2026, 9, 9, 14, 0, 0, TimeSpan.Zero);
 
-        Assert.Equal(new DateOnly(2026, 9, 7), UsMarketCalendar.ExpectedLatestTradingDate(utcNow));
+        Assert.Equal(new DateOnly(2026, 9, 8), UsMarketCalendar.ExpectedLatestTradingDate(utcNow));
     }
 
     [Fact]
@@ -65,5 +65,15 @@ public sealed class UsMarketCalendarTests
         var utcNow = new DateTimeOffset(2026, 9, 14, 14, 0, 0, TimeSpan.Zero);
 
         Assert.Equal(new DateOnly(2026, 9, 11), UsMarketCalendar.ExpectedLatestTradingDate(utcNow));
+    }
+
+    [Fact]
+    public void 休市日不算預期交易日()
+    {
+        // 09-07 是勞動節、12-25 是耶誕節：休市當天收盤後仍以前一個交易日為準，流程才不會每個假日都白跑重試。
+        Assert.Equal(new DateOnly(2026, 9, 4),
+            UsMarketCalendar.ExpectedLatestTradingDate(new DateTimeOffset(2026, 9, 8, 14, 0, 0, TimeSpan.Zero)));
+        Assert.Equal(new DateOnly(2026, 12, 24),
+            UsMarketCalendar.ExpectedLatestTradingDate(new DateTimeOffset(2026, 12, 26, 2, 30, 0, TimeSpan.Zero)));
     }
 }

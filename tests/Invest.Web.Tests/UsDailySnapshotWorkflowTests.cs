@@ -64,6 +64,10 @@ public sealed class UsDailySnapshotWorkflowTests
         Assert.Contains("steps.freshness.outcome", workflow, StringComparison.Ordinal);
         Assert.Contains("alert \"美股資料新鮮度\" warning", workflow, StringComparison.Ordinal);
         Assert.Contains("alert-clear \"美股資料新鮮度\"", workflow, StringComparison.Ordinal);
+        // 沒拿到最新收盤要標成失敗（接力鏈只看成敗決定重派），而且必須是最後一步，前面的保存與警報不受影響。
+        var failStep = workflow.IndexOf("- name: 沒拿到最新收盤就標成失敗", StringComparison.Ordinal);
+        Assert.True(failStep > workflow.LastIndexOf("alert \"美股成交排行\"", StringComparison.Ordinal));
+        Assert.DoesNotContain("- name:", workflow[(failStep + 1)..], StringComparison.Ordinal);
     }
 
     private static string FindRepositoryRoot()

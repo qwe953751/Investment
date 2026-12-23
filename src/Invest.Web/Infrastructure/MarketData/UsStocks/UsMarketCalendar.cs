@@ -14,10 +14,8 @@ public static class UsMarketCalendar
     private static readonly TimeZoneInfo Eastern = TimeZoneInfo.FindSystemTimeZoneById("America/New_York");
 
     /// <summary>
-    /// 不接美股國定假日日曆——跟台股既有的休市判斷是同一種取捨（見
-    /// <see cref="CollectionSchedule.IntradayGiveUp"/> 的說明）：休市當天 Yahoo
-    /// 一樣不會有新日 K，這個函式會誤判成「還沒到」，需要人判斷是不是假日。
-    /// 一年只有約 9 個美股假日，寧可偶爾誤報也不要維護一份假日表。
+    /// 沒有拿到這一天的收盤時，流程會被標成失敗並自動重派一次，所以休市日要排除，
+    /// 否則每個美股假日都會白跑。休市日用 <see cref="MarketHolidayCalendar"/> 的同一份名單。
     /// </summary>
     public static DateOnly ExpectedLatestTradingDate(DateTimeOffset utcNow)
     {
@@ -30,7 +28,7 @@ public static class UsMarketCalendar
             date = date.AddDays(-1);
         }
 
-        while (date.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday)
+        while (!MarketHolidayCalendar.IsTradingDay("us", date))
         {
             date = date.AddDays(-1);
         }

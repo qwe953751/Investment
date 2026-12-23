@@ -259,7 +259,7 @@ jobs:
               dotnet run -c Release --project src/Invest.Web -- alert-clear "美股資料新鮮度"
           else
               dotnet run -c Release --project src/Invest.Web -- alert "美股資料新鮮度" warning \
-                  "美股個股或市場總覽還沒有今天預期的收盤資料，可能是 Yahoo Finance 還沒更新，也可能是美股假日（本檢查不接假日日曆）。" \
+                  "美股個股或市場總覽還沒有今天預期的收盤資料，可能是 Yahoo Finance 還沒更新；接力鏈當天會再自動重跑一次。" \
                   "$RUN_URL"
           fi
 
@@ -275,3 +275,11 @@ jobs:
               dotnet run -c Release --project src/Invest.Web -- alert "美股成交排行" warning \
                   "美股最近一個交易日的成交金額前 20 沒有收到，可用「補抓歷史資料」補上；個股與指數不受影響。" "$RUN_URL"
           fi
+
+      # 放在最後：資料照常保存、同步、更新警報之後，才把這一輪標成失敗。接力鏈的 market-run-gate
+      # 只看成功或失敗決定要不要重派，之前標成功就等於「今天不用再試」，2026-12-22 因此整天缺收盤。
+      - name: 沒拿到最新收盤就標成失敗，讓接力鏈重試
+        if: ${{ !cancelled() && steps.freshness.outcome == 'failure' }}
+        run: |
+          echo "::error::美股最新交易日的收盤還沒到齊，這一輪標成失敗，接力鏈稍後會再派工一次。"
+          exit 1

@@ -309,9 +309,14 @@ jobs:
           }
 
           # 美股、日韓流程準時派工（它們自己的 cron 常晚 3～23 小時，只當備援）。
-          # 參數：workflow 檔名、星期範圍（1＝週一）、派工起訖時刻、從幾點起的 run 算今天的、名稱。
+          # 參數：workflow 檔名、星期範圍（1＝週一）、派工起訖時刻、從幾點起的 run 算今天的、名稱；
+          # 選填：要帶的 market 輸入與對應的 run 標題（同一條流程分市場執行時用）。
           maybe_kick_market() {
-              local file=$1 first_day=$2 last_day=$3 from=$4 to=$5 since=$6 label=$7
+              local file=$1 first_day=$2 last_day=$3 from=$4 to=$5 since=$6 label=$7 market=${8:-} title=${9:-}
+              local marker="$RUNNER_TEMP/kicked-$file-$market"
+              local gate_args=() inputs=()
+              [ -n "$title" ] && gate_args=(--title "$title")
+              [ -n "$market" ] && inputs=(-f "inputs[market]=$market")
               local d h now last decision
               d=$(date +%u); h=$(date +%H%M)
               [ "$d" -ge "$first_day" ] && [ "$d" -le "$last_day" ] || return 0
@@ -319,11 +324,12 @@ jobs:
 
               # 剛派工的 run 不一定馬上查得到；20 分鐘內不重複問。
               now=$(date +%s)
-              last=$(cat "$RUNNER_TEMP/kicked-$file" 2>/dev/null || echo 0)
+              last=$(cat "$marker" 2>/dev/null || echo 0)
               [ $(( now - last )) -ge 1200 ] || return 0
 
               if ! decision=$(node scripts/market-run-gate.mjs --repository "$GITHUB_REPOSITORY" \
-                      --workflow "$file" --business-date "$(date +%F)" --since "$since") \
+                      --workflow "$file" --business-date "$(date +%F)" --since "$since" \
+                      ${gate_args[@]+"${gate_args[@]}"}) \
                   || [ -z "$decision" ]; then
                   echo "::warning::查不到${label}的執行狀態，下一次醒來再檢查。"
                   return 0
@@ -332,8 +338,9 @@ jobs:
 
               echo "台北 $(date '+%F %T')：派工${label}（$(echo "$decision" | jq -r '.reason')）。"
               if gh api --method POST \
-                  "repos/$GITHUB_REPOSITORY/actions/workflows/$file/dispatches" -f ref=main; then
-                  echo "$now" > "$RUNNER_TEMP/kicked-$file"
+                  "repos/$GITHUB_REPOSITORY/actions/workflows/$file/dispatches" -f ref=main \
+                  ${inputs[@]+"${inputs[@]}"}; then
+                  echo "$now" > "$marker"
               else
                   echo "::warning::派工${label}失敗，下一次醒來再試。"
               fi
@@ -347,6 +354,9 @@ jobs:
               maybe_kick_market asia-market-overview-intraday.yml 1 5 0730 1330 06:00 '日韓盤中快照'
               # 日韓盤後：兩地收盤後 3 小時。
               maybe_kick_market asia-market-overview-daily.yml 1 5 1730 2300 17:30 '日韓盤後快取'
+              # 持倉復盤：收盤當天就拍，不要拖到隔天。台股在盤後流程之後，美股在台北早上（美東收盤後）。
+              maybe_kick_market asset-stock-review.yml 1 5 1820 2350 18:00 '台股持倉復盤' tw '持倉復盤快照（tw）'
+              maybe_kick_market asset-stock-review.yml 2 6 0730 2000 05:00 '美股持倉復盤' us '持倉復盤快照（us）'
           }
 
           # 配息排程只看台北日曆與去重狀態，不看星期／休市日／行情收集模式。
@@ -408,6 +418,7 @@ jobs:
               # 必須在退場邊界先留一次派工機會，避免剛跨 07:30 就交給下一棒。
               maybe_kick_markets
               maybe_kick_etf_dividends
+              bash scripts/relay-side-dispatch.sh once
 
               if [ "$now" -ge "$retire" ]; then
                   if [ "$role" = collector ]; then
@@ -445,6 +456,14 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
+      # 收集會佔住這一棒幾個小時，等待迴圈的派工停擺；加密與月營收在這段時間改由背景程序每 5 分鐘檢查一次。
+      # 背景程序跟著 job 結束，不會留到下一棒。
+      - name: 收集期間照樣派工加密與月營收
+        if: steps.wait.outputs.collect == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: nohup bash scripts/relay-side-dispatch.sh loop > "$RUNNER_TEMP/side-dispatch.log" 2>&1 &
+
       # 直接進入實際收集。覆蓋率由同一輪資料判斷，缺漏告警不影響下一輪。
       # 收集器自己撐到 13:35；單輪失敗會在連續三輪後快速退出，
       # 讓警報步驟留下線索並交給下一個 runner。整場都問得到 MIS、只是日期一直停在上一個交易日，
@@ -473,6 +492,10 @@ jobs:
           INTRADAY_ALERT_DIAGNOSTIC: ${{ runner.temp }}/intraday-alert.txt
           IntradayCdn__SplitRankingBaseline: ${{ vars.INTRADAY_SPLIT_RANKING_BASELINE }}
         run: dotnet run -c Release --project src/Invest.Web -- intraday --tail
+
+      - name: 列出收集期間的派工紀錄
+        if: always() && steps.wait.outputs.collect == 'true'
+        run: tail -n 60 "$RUNNER_TEMP/side-dispatch.log" 2>/dev/null || true
 
       # 網站上那個鈴鐺。休市會正常結束、不會走到這裡的 else，
       # 所以颱風假不會每次都在畫面上留一個紅點。

@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 /** 失敗後最多再叫幾次：暫時性錯誤值得重試一次，持續性的錯誤交給警報，不要整天重跑。 */
 export const MAX_DISPATCHES = 2;
 
-export const RUN_PROJECTION = '[.workflow_runs[] | {id, event, status, conclusion, created_at}]';
+export const RUN_PROJECTION = '[.workflow_runs[] | {id, event, status, conclusion, created_at, display_title}]';
 
 /** 台灣沒有日光節約，固定 +08:00。 */
 export function sinceMs(businessDate, from) {
@@ -41,9 +41,13 @@ function main(args) {
     const workflow = option('workflow');
     if (!/^[a-z0-9-]+\.yml$/.test(workflow ?? '')) throw new TypeError('--workflow 格式不符。');
     const since = sinceMs(option('business-date'), option('since'));
-    const runs = JSON.parse(execFileSync('gh', ['api',
+    const all = JSON.parse(execFileSync('gh', ['api',
         `repos/${option('repository')}/actions/workflows/${workflow}/runs?per_page=30`, '--jq', RUN_PROJECTION],
     { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 }));
+    // 同一條流程有不同用途時（持倉復盤的 tw／us／pending），只看標題相同的那種，
+    // 否則上傳截圖觸發的 pending 會被當成今天的快照已經拍過。
+    const title = args.includes('--title') ? option('title') : null;
+    const runs = title === null ? all : all.filter(run => run.display_title === title);
     console.log(JSON.stringify(decide(runs, since)));
 }
 

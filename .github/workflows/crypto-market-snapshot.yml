@@ -2,7 +2,7 @@ name: 加密貨幣半小時快照
 
 on:
   schedule:
-    # 全天、週末執行；GitHub 排程可能延遲，網站以來源時間顯示過期。
+    # 備援。平常由盤中接力鏈每半小時派工（scripts/relay-side-dispatch.sh）；網站以來源時間顯示過期。
     - cron: '7,37 * * * *'
   workflow_dispatch:
     inputs:

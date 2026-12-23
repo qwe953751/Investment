@@ -2,6 +2,7 @@ using System.Net;
 using System.Text.Json;
 using Invest.Web.Features.Assets.Preview;
 using Invest.Web.Infrastructure.Database;
+using Invest.Web.Infrastructure.MarketData;
 using Npgsql;
 using NpgsqlTypes;
 using static Invest.Web.Features.Assets.Preview.StockReviewJournal;
@@ -31,13 +32,18 @@ internal static class StockReviewSync
 
         using var http = new HttpClient(new HttpClientHandler { AutomaticDecompression = DecompressionMethods.All })
             { Timeout = TimeSpan.FromSeconds(25) };
+        var closedDates = await TaiwanClosedDatesAsync(http, token);
         using var calculator = new StockReviewPreview(http, "");
         var processed = 0;
         foreach (var account in accounts)
         {
             var today = DayOf(instant, account.Market);
             var pendingOnly = args[0] == "pending";
-            if (!import && !pendingOnly) await CaptureAsync(connection, account.Id, today, instant, token);
+            if (!import && !pendingOnly)
+            {
+                var (session, late) = SessionFor(instant, account.Market, closedDates);
+                await CaptureAsync(connection, account.Id, session, instant, late, token);
+            }
             var (pendingFrom, pendingThrough) = await PendingDatesAsync(connection, account.Id, token);
             if (pendingOnly && pendingFrom is null) continue;
 
@@ -55,6 +61,47 @@ internal static class StockReviewSync
             }
         }
         Console.WriteLine($"持倉復盤已處理 {processed} 個帳戶。");
+    }
+
+    /// <summary>
+    /// 這一刻的持股屬於哪個交易日：最近一個已收盤的交易日，不是執行當下的日期。
+    /// 排程常拖到隔天凌晨，用執行日期會把 D 日收盤的持股記成 D+1，週五的記成週六（2026-12-17 起發生）。
+    /// Late＝下一個交易日已經開盤，持股可能已含新的買賣；那一天已有快照時不覆蓋。
+    /// </summary>
+    internal static (DateOnly Date, bool Late) SessionFor(DateTimeOffset instant, string market, IReadOnlySet<DateOnly> taiwanClosed)
+    {
+        var us = market == "美股";
+        var local = LocalTime(instant, market);
+        var today = DateOnly.FromDateTime(local.DateTime);
+        var time = TimeOnly.FromDateTime(local.DateTime);
+        var (open, close) = us ? (new TimeOnly(9, 30), new TimeOnly(16, 0)) : (new TimeOnly(9, 0), new TimeOnly(13, 30));
+        if (IsTradingDay(today) && time >= close) return (today, false);
+
+        var date = today.AddDays(-1);
+        while (!IsTradingDay(date)) date = date.AddDays(-1);
+        return (date, IsTradingDay(today) && time >= open);
+
+        bool IsTradingDay(DateOnly day) => us
+            ? MarketHolidayCalendar.IsTradingDay("us", day)
+            : day.DayOfWeek is not (DayOfWeek.Saturday or DayOfWeek.Sunday) && !taiwanClosed.Contains(day);
+    }
+
+    /// <summary>證交所休市日（daily-snapshot 每天更新到 data 分支）。讀不到就只排除週末，不擋快照。</summary>
+    private static async Task<IReadOnlySet<DateOnly>> TaiwanClosedDatesAsync(HttpClient http, CancellationToken token)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(await http.GetStringAsync(
+                "https://raw.githubusercontent.com/qwe953751/Investment/data/market-calendar.json", token));
+            return document.RootElement.GetProperty("closedDates").EnumerateArray()
+                .Select(item => DateOnly.ParseExact(item.GetString()!, "yyyy-MM-dd")).ToHashSet();
+        }
+        catch (Exception exception) when (exception is HttpRequestException or JsonException or KeyNotFoundException
+            or FormatException or TaskCanceledException && !token.IsCancellationRequested)
+        {
+            Console.WriteLine($"::warning::讀不到證交所休市日，這次只排除週末：{exception.Message}");
+            return new HashSet<DateOnly>();
+        }
     }
 
     private static async Task<ReviewAccount[]> AccountsAsync(NpgsqlConnection connection, CancellationToken token)
@@ -122,7 +169,7 @@ internal static class StockReviewSync
     }
 
     private static async Task CaptureAsync(NpgsqlConnection connection, Guid account, DateOnly date,
-        DateTimeOffset instant, CancellationToken token)
+        DateTimeOffset instant, bool late, CancellationToken token)
     {
         await using var command = new NpgsqlCommand("""
             select upper(trim(ticker)), name, quantity, cost from public.asset_holdings
@@ -146,11 +193,12 @@ internal static class StockReviewSync
                 reason = case when asset_stock_review.captured_at is null then excluded.reason else asset_stock_review.reason end,
                 comparison = case when asset_stock_review.holdings = excluded.holdings then asset_stock_review.comparison end
             where not asset_stock_review.imported and not asset_stock_review.ocr_applied and
-                (asset_stock_review.captured_at is null or asset_stock_review.captured_at <= excluded.captured_at)
+                (asset_stock_review.captured_at is null or (not @late and asset_stock_review.captured_at <= excluded.captured_at))
             """, connection);
         insert.Parameters.AddWithValue("account", account);
         insert.Parameters.AddWithValue("date", date);
         insert.Parameters.AddWithValue("at", instant);
+        insert.Parameters.AddWithValue("late", late);
         insert.Parameters.AddWithValue("holdings", NpgsqlDbType.Jsonb, JsonSerializer.Serialize(Normalize(positions), Json));
         await insert.ExecuteNonQueryAsync(token);
     }

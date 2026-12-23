@@ -67,6 +67,109 @@ public sealed class YahooFinanceDailyQuoteClientTests
         Assert.Single(series);
     }
 
+    // 2026-12-22（二）09:30 ET＝1797949800、16:00 ET＝1797973200；12-23 各加 86400；12-21 各減 86400。
+    private const long Open22 = 1797949800, Close22 = 1797973200, Day = 86400;
+
+    private static string Chart(string bars, long periodStart, long periodEnd, long regularTime, decimal regularPrice,
+        decimal previousClose = 1m) => $$$"""
+        {"chart":{"result":[{"meta":{"exchangeTimezoneName":"America/New_York",
+            "regularMarketTime":{{{regularTime}}},"regularMarketPrice":{{{regularPrice}}},"chartPreviousClose":{{{previousClose}}},
+            "currentTradingPeriod":{"regular":{"start":{{{periodStart}}},"end":{{{periodEnd}}} } } },{{{bars}}} }],"error":null} }
+        """;
+
+    private const string TwoBarsMissingLastClose = """
+        "timestamp":[1797863400,1797949800],"indicators":{"quote":[{
+            "open":[140,138],"high":[142,139],"low":[139,134],"close":[141.44,null],"volume":[100,200]}]}
+        """;
+
+    private static YahooFinanceDailyQuoteClient Client(long now, params string[] bodies) => new(
+        new HttpClient(new SequenceHandler(bodies)),
+        NullLogger<YahooFinanceDailyQuoteClient>.Instance,
+        new FixedClock(DateTimeOffset.FromUnixTimeSeconds(now)));
+
+    [Fact]
+    public async Task 收盤後日K缺收盤價時改用同一天的正式收盤()
+    {
+        var client = Client(Close22 + 3600, Chart(TwoBarsMissingLastClose, Open22, Close22, Close22, 134.93m));
+
+        var series = await client.GetDailyTimeSeriesAsync("NVDA", "NVIDIA");
+
+        Assert.Equal(134.93m, series[new DateOnly(2026, 12, 22)].ClosePrice);
+        Assert.Equal(134m, series[new DateOnly(2026, 12, 22)].LowPrice);
+        Assert.Equal(141.44m, series[new DateOnly(2026, 12, 21)].ClosePrice);
+    }
+
+    [Fact]
+    public async Task 半日市提早收盤也能補()
+    {
+        var earlyClose = Close22 - 3 * 3600;
+        var client = Client(earlyClose + 60, Chart(TwoBarsMissingLastClose, Open22, earlyClose, earlyClose, 134.93m));
+
+        Assert.Contains(new DateOnly(2026, 12, 22), await client.GetDailyTimeSeriesAsync("NVDA", "NVIDIA"));
+    }
+
+    [Theory]
+    [InlineData(-3600, -3600, 134.93)] // 還在交易
+    [InlineData(3600, -86400, 134.93)] // 最新價是前一天的
+    [InlineData(3600, 0, 150.00)]      // 不在當天高低價之間
+    public async Task 不能確認是當天正式收盤時維持缺漏(long nowOffset, long timeOffset, decimal price)
+    {
+        var client = Client(Close22 + nowOffset,
+            Chart(TwoBarsMissingLastClose, Open22, Close22, Close22 + timeOffset, price));
+
+        Assert.DoesNotContain(new DateOnly(2026, 12, 22), await client.GetDailyTimeSeriesAsync("NVDA", "NVIDIA"));
+    }
+
+    [Fact]
+    public async Task 隔了一個交易日仍缺收盤時用一日區間的前日收盤補()
+    {
+        const string threeBars = """
+            "timestamp":[1797863400,1797949800,1798036200],"indicators":{"quote":[{
+                "open":[140,138,135],"high":[142,139,137],"low":[139,134,134],"close":[141.44,null,136],"volume":[100,200,300]}]}
+            """;
+        const string oneBar = """
+            "timestamp":[1798036200],"indicators":{"quote":[{"open":[135],"high":[137],"low":[134],"close":[136],"volume":[300]}]}
+            """;
+        var client = Client(Close22 + Day + 60,
+            Chart(threeBars, Open22 + Day, Close22 + Day, Close22 + Day, 136m, previousClose: 90m),
+            Chart(oneBar, Open22 + Day, Close22 + Day, Close22 + Day, 136m, previousClose: 134.93m));
+
+        var series = await client.GetDailyTimeSeriesAsync("NVDA", "NVIDIA");
+
+        Assert.Equal(134.93m, series[new DateOnly(2026, 12, 22)].ClosePrice);
+        Assert.Equal(136m, series[new DateOnly(2026, 12, 23)].ClosePrice);
+    }
+
+    [Fact]
+    public async Task 只要已收盤資料時不回傳交易中的當天()
+    {
+        const string bars = """
+            "timestamp":[1797863400,1797949800],"indicators":{"quote":[{
+                "open":[140,138],"high":[142,139],"low":[139,134],"close":[141.44,135],"volume":[100,200]}]}
+            """;
+        var open = Client(Close22 - 60, Chart(bars, Open22, Close22, Close22 - 60, 135m));
+        var closed = Client(Close22, Chart(bars, Open22, Close22, Close22, 135m));
+
+        Assert.Single(await open.GetDailyTimeSeriesAsync("NVDA", "NVIDIA", "1mo", completedOnly: true));
+        Assert.Equal(2, (await closed.GetDailyTimeSeriesAsync("NVDA", "NVIDIA", "1mo", completedOnly: true)).Count);
+    }
+
+    private sealed class FixedClock(DateTimeOffset now) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => now;
+    }
+
+    private sealed class SequenceHandler(string[] bodies) : HttpMessageHandler
+    {
+        private int next;
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(bodies[next++], Encoding.UTF8, "application/json")
+            });
+    }
+
     [Fact]
     public async Task indicators或quote缺漏時回傳空字典而不拋例外()
     {
