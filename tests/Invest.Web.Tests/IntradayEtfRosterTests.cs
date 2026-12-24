@@ -127,7 +127,10 @@ public sealed class IntradayEtfRosterTests
         await alert.UpdateAsync("還是缺漏", default);
         await alert.UpdateAsync(null, default);
         await alert.UpdateAsync(null, default);
-        Assert.Equal(["缺漏", "resolved"], log);
+        await alert.UpdateAsync("又缺漏", default);
+        await alert.UpdateAsync("又缺漏", default);
+        // 內容變了要更新同一則（舊版只發第一次，訊息停在幾小時前），內容一樣就不再寫資料庫。
+        Assert.Equal(["缺漏", "還是缺漏", "resolved", "又缺漏"], log);
 
         var broken = new IntradayCollectorAlert("x", (_, _) => throw new InvalidOperationException(), _ => Task.CompletedTask);
         await broken.UpdateAsync("缺漏", default);

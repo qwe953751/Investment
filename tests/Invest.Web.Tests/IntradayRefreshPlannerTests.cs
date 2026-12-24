@@ -1,4 +1,5 @@
 using Invest.Web.Domain.Stocks;
+using Invest.Web.Features.TradingValueRanking.Services;
 using Invest.Web.Infrastructure.MarketData;
 using Invest.Web.Infrastructure.MarketData.Intraday;
 using Microsoft.Extensions.Configuration;
@@ -156,7 +157,7 @@ public class IntradayRefreshPlannerTests(ITestOutputHelper output)
     // ───────── MIS 變慢時縮小熱門層 ─────────
 
     [Fact]
-    public void MIS變慢時只問合計前三百名與持倉_恢復後才放大()
+    public void MIS變慢時只問前段與持倉再加輪流的一份_恢復後才放大()
     {
         var planner = Warmed(ticker => ticker == "2900" ? 9m : 0m);
         IReadOnlySet<string> holdings = new HashSet<string> { "2950", "00890" };
@@ -167,8 +168,9 @@ public class IntradayRefreshPlannerTests(ITestOutputHelper output)
         planner.ObserveSpeed(500, TimeSpan.FromSeconds(250)); // 每秒 2 檔
         var slow = Next(4);
 
-        // 個股與 ETF 合計 300 檔加兩檔持倉；六碼 TDR 與大漲股改由冷門輪流問。
-        Assert.Equal(302, slow.Total);
+        // 個股 250 檔、ETF 50 檔；持倉算在名額內，但輪流的那一份每種至少 50 檔。六碼 TDR 與大漲股改由冷門輪流問。
+        Assert.Equal(250, slow.Stocks.Count);
+        Assert.InRange(slow.Etfs.Count, 50, 200);
         Assert.Equal(2, slow.HoldingCount);
         Assert.Empty(slow.Tdrs);
         Assert.Contains("2950", slow.Stocks.Select(item => item.Ticker));
@@ -181,13 +183,132 @@ public class IntradayRefreshPlannerTests(ITestOutputHelper output)
 
         // 每秒 3 檔還不夠快，維持縮小；熱門快、冷門慢時以慢的為準；都到 3.5 檔以上才恢復。
         planner.ObserveSpeed(300, TimeSpan.FromSeconds(100));
-        Assert.Equal(302, Next(8).Total);
+        Assert.Equal(slow.Total, Next(8).Total);
         planner.ObserveSpeed(300, TimeSpan.FromSeconds(30));
         planner.ObserveSpeed(50, TimeSpan.FromSeconds(60));
-        Assert.Equal(302, Next(10).Total);
-        Assert.Equal(302, Next(12).Total);
+        Assert.Equal(slow.Total, Next(10).Total);
+        Assert.Equal(slow.Total, Next(12).Total);
         planner.ObserveSpeed(300, TimeSpan.FromSeconds(60));
         Assert.True(Next(14).Total > 400);
+    }
+
+    /// <summary>
+    /// 2026-12-24：縮小後被丟進冷門隊伍的 24 檔個股與 75 檔 ETF 最久 62 分鐘沒更新。
+    /// 改成輪流後，平常每輪都問的每一檔都要在幾輪內輪到，前段則每輪都在。
+    /// </summary>
+    [Fact]
+    public void MIS變慢時其他熱門股輪流問_幾輪內每一檔都輪得到()
+    {
+        var planner = Warmed();
+        var seen = new HashSet<string>();
+        HashSet<string>? every = null;
+
+        for (var round = 0; round < 4; round++)
+        {
+            planner.ObserveSpeed(300, TimeSpan.FromSeconds(150));
+            var plan = planner.Plan(At(10, round * 5), Stocks, Etfs, Tdrs, NoHoldings);
+            var asked = plan.Hot.Select(item => item.Ticker).ToHashSet();
+            Assert.Equal(plan.Total, asked.Count);
+            Assert.Empty(asked.Intersect(plan.Cold.Select(item => item.Ticker)));
+            seen.UnionWith(asked);
+            every = every is null ? asked : [.. every.Intersect(asked)];
+            ServeHot(planner, plan, At(10, round * 5));
+        }
+
+        Assert.Superset(Stocks.Take(300).Concat(Etfs.Take(100)).Select(item => item.Ticker).ToHashSet(), seen);
+        Assert.True(every!.Count >= IntradayRefreshPlanner.SlowEveryRoundCount);
+    }
+
+    /// <summary>
+    /// 2026-12-24 使用者定案：09:30 後要重新決定誰是熱門股。沒問過的今天成交值是 0、選不進來，
+    /// 所以開盤後第一圈照前一交易日的名次問；舊版照代號，新變熱門的最久一小時才被發現。
+    /// </summary>
+    [Fact]
+    public void 開盤後第一圈照前一交易日名次問_九點半起只看今天重選熱門()
+    {
+        var planner = new IntradayRefreshPlanner(enabled: true);
+        // 昨天的名次跟代號順序相反：代號最大的最熱門。
+        planner.SeedPreviousDay(Stocks.Concat(Etfs).ToDictionary(
+            item => item.Ticker, item => 1_000_000m + Ranks[item.Ticker]));
+        foreach (var list in new[] { Stocks, Etfs, Tdrs })
+        {
+            planner.Observe(Day, At(8, 58), list, [.. list.Select(item => Turnover(item.Ticker, 0m))], []);
+        }
+
+        var first = planner.Plan(At(9, 0), Stocks, Etfs, Tdrs, NoHoldings);
+        var asked = first.Cold.Take(400).ToArray();
+
+        // 緊接在昨天前 300 名、前 100 名之後的先問，個股與 ETF 依比例穿插。
+        Assert.Equal("2699", asked.First(item => item.Kind == StockKind.CommonStock).Ticker);
+        Assert.Equal("00799", asked.First(item => item.Kind == StockKind.Etf).Ticker);
+        Assert.Equal(300, asked.Count(item => item.Kind == StockKind.CommonStock));
+        Assert.Equal(100, asked.Count(item => item.Kind == StockKind.Etf));
+
+        // 昨天第 400 名（2600）今天爆量；昨天第一名（2999）今天幾乎沒有成交。
+        ServeHot(planner, first, At(9, 0));
+        planner.Observe(Day, At(9, 10), [(Market.Twse, "2600"), (Market.Tpex, "2999")],
+            [Turnover("2600", 9_000_000m), Turnover("2999", 0m)], []);
+
+        Assert.Contains("2999", planner.Plan(At(9, 28), Stocks, Etfs, Tdrs, NoHoldings).Stocks.Select(item => item.Ticker));
+        var after = planner.Plan(At(9, 30), Stocks, Etfs, Tdrs, NoHoldings).Stocks.Select(item => item.Ticker).ToArray();
+        Assert.Contains("2600", after);
+        Assert.DoesNotContain("2999", after);
+    }
+
+    /// <summary>不同時間問到的累計成交值要換算到同一基準，否則越久沒問的名次越低、越輪不到。</summary>
+    [Fact]
+    public void 較早問到的成交值換算後才跟較晚問到的比()
+    {
+        var planner = Warmed();
+        // 09:15 已經 100（約全天 22.5%），比 10:00 的 150（約 45.3%）更熱門。
+        planner.Observe(Day, At(9, 15), [(Market.Twse, "2900")], [Turnover("2900", 100m)], []);
+        planner.Observe(Day, At(10, 0), [(Market.Twse, "2902")], [Turnover("2902", 150m)], []);
+
+        Assert.True(planner.TurnoverWeight("2900") > planner.TurnoverWeight("2902"));
+    }
+
+    /// <summary>名次剛好在熱門外面、15 分鐘沒更新的先補，後來才升上來的不必等一整圈冷門股。</summary>
+    [Fact]
+    public void 九點半後快要變熱門的超過十五分鐘就先補問()
+    {
+        var planner = Warmed();
+        var first = planner.Plan(At(9, 2), Stocks, Etfs, Tdrs, NoHoldings);
+        ServeHot(planner, first, At(10, 0));
+        ServeCold(planner, first.Cold.Where(item => Ranks[item.Ticker] < 1000), At(10, 0));
+        ServeCold(planner, first.Cold.Where(item => Ranks[item.Ticker] >= 1000), At(9, 40));
+        var near = Stocks.Skip(300).Take(100).Concat(Etfs.Skip(100).Take(50)).Select(item => item.Ticker).ToHashSet();
+
+        Assert.DoesNotContain(planner.Plan(At(10, 14), Stocks, Etfs, Tdrs, NoHoldings).Cold.Take(150), item => near.Contains(item.Ticker));
+        var due = planner.Plan(At(10, 15), Stocks, Etfs, Tdrs, NoHoldings).Cold;
+        Assert.Equal(near, due.Take(150).Select(item => item.Ticker).ToHashSet());
+        Assert.True(Ranks[due[150].Ticker] >= 1000);
+    }
+
+    private static IntradayQuote Turnover(string ticker, decimal value) => Quote(ticker) with { EstimatedTradingValue = value };
+
+    /// <summary>時間到沒問到的：下一輪排最前面；沒讀到的不影響別人。</summary>
+    [Fact]
+    public void 時間到沒問到的熱門股發布後先補_下一輪也排最前面()
+    {
+        var planner = Warmed();
+        var first = planner.Plan(At(9, 2), Stocks, Etfs, Tdrs, NoHoldings);
+        var unasked = first.Hot.Skip(first.Total - 60).Select(item => item.Ticker).ToHashSet();
+        var after = first.AfterPublish(new HashSet<string>(unasked) { "1005" }, unasked);
+
+        Assert.Equal(unasked, after.Take(60).Select(item => item.Ticker).ToHashSet());
+        Assert.Equal("1005", after[60].Ticker);
+        Assert.Equal(first.Cold, after.Skip(61));
+        Assert.Equal(first.Total - 60, new[] { first.Stocks, first.Etfs, first.Tdrs }
+            .Sum(list => IntradayRefreshPlan.Asked(list, unasked).Count));
+        Assert.DoesNotContain(first.Requested(first.Stocks, unasked)!, unasked.Contains);
+
+        foreach (var list in new[] { first.Stocks, first.Etfs, first.Tdrs })
+        {
+            var asked = IntradayRefreshPlan.Asked(list, unasked);
+            planner.Observe(Day, At(9, 2), asked, [.. asked.Select(item => Quote(item.Ticker, at: At(9, 2)))], []);
+        }
+
+        Assert.Equal(unasked, planner.Plan(At(9, 6), Stocks, Etfs, Tdrs, NoHoldings).Hot.Take(60).Select(item => item.Ticker).ToHashSet());
     }
 
     // ───────── 確認停牌就不再查詢 ─────────
@@ -241,7 +362,9 @@ public class IntradayRefreshPlannerTests(ITestOutputHelper output)
     {
         var planner = new IntradayRefreshPlanner(enabled: true);
         var quotes = Stocks.Concat(Etfs).Concat(Tdrs).Where(item => item.Ticker != "2950")
-            .Select(item => Quote(item.Ticker) with { QuotedAt = item.Ticker == "2940" ? At(10, 2) : null });
+            .Select(item => item.Ticker == "2940"
+                ? Quote(item.Ticker, at: At(10, 2)) with { QuotedAt = At(10, 2) }
+                : Quote(item.Ticker, at: At(10, 20)));
         planner.Seed(Day, quotes, ["2950"], At(10, 20));
 
         var plan = planner.Plan(At(10, 30), Stocks, Etfs, Tdrs, NoHoldings);
@@ -433,7 +556,7 @@ public class IntradayRefreshPlannerTests(ITestOutputHelper output)
         // 前 50 檔整批失敗：今天的名次裡沒有它們。
         var failed = plan.Stocks.Take(50).ToArray();
         var received = plan.Stocks.Skip(50).ToArray();
-        planner.Observe(Day, At(10, 30), plan.Stocks, [.. received.Select(item => Quote(item.Ticker))], failed);
+        planner.Observe(Day, At(10, 30), plan.Stocks, [.. received.Select(item => Quote(item.Ticker, at: At(10, 30)))], failed);
 
         var gate = planner.PublishGateStocks(plan, Stocks, NoHoldings);
 
@@ -519,7 +642,7 @@ public class IntradayRefreshPlannerTests(ITestOutputHelper output)
         {
             var plan = planner.Plan(now, Stocks, Etfs, Tdrs, NoHoldings);
             oldestCold = plan.OldestColdAge > oldestCold ? plan.OldestColdAge : oldestCold;
-            slowRounds += plan.Total <= IntradayRefreshPlanner.SlowHotCount ? 1 : 0;
+            slowRounds += plan.Reason.Contains("MIS 變慢", StringComparison.Ordinal) ? 1 : 0;
             var answered = Ask(now, plan.Total);
             ServeHot(planner, plan, now, Change);
             var published = answered.AddSeconds(9);
@@ -538,7 +661,7 @@ public class IntradayRefreshPlannerTests(ITestOutputHelper output)
                 }
 
                 (Market, string)[] asked = [.. batch.Select(item => (item.Market, item.Ticker))];
-                planner.ObserveCold(Day, done, asked, [.. asked.Select(item => Quote(item.Item2, Change(item.Item2)))], []);
+                planner.ObserveCold(Day, done, asked, [.. asked.Select(item => Quote(item.Item2, Change(item.Item2), done))], []);
                 clock = done;
                 count += batch.Length;
             }
@@ -600,6 +723,12 @@ public class IntradayRefreshPlannerTests(ITestOutputHelper output)
             var plan = planner.Plan(now, Stocks, Etfs, Tdrs, NoHoldings);
             Assert.False(plan.Full);
             ServeHot(planner, plan, now);
+
+            foreach (var item in plan.Hot)
+            {
+                served[item.Ticker] = now;
+            }
+
             var published = Ask(now, plan.Total).AddSeconds(9);
             planner.MarkPublished(plan, now);
             publications.Add((now, published));
@@ -677,19 +806,23 @@ public class IntradayRefreshPlannerTests(ITestOutputHelper output)
     {
         foreach (var list in new[] { plan.Stocks, plan.Etfs, plan.Tdrs })
         {
-            planner.Observe(Day, at, list, [.. list.Select(item => Quote(item.Ticker, changeOf?.Invoke(item.Ticker)))], []);
+            planner.Observe(Day, at, list, [.. list.Select(item => Quote(item.Ticker, changeOf?.Invoke(item.Ticker), at))], []);
         }
     }
 
     private static void ServeCold(IntradayRefreshPlanner planner, IEnumerable<IntradayColdTicker> cold, DateTimeOffset at)
     {
         (Market, string)[] asked = [.. cold.Select(item => (item.Market, item.Ticker))];
-        planner.ObserveCold(Day, at, asked, [.. asked.Select(item => Quote(item.Item2))], []);
+        planner.ObserveCold(Day, at, asked, [.. asked.Select(item => Quote(item.Item2, at: at))], []);
     }
 
-    private static IntradayQuote Quote(string ticker, decimal? change = 0m)
+    // 成交值是今天的累計：同一檔越晚問到越大。給了時間就照正式的量能曲線累計，名次才不會因為問到的先後而改變。
+    private static IntradayQuote Quote(string ticker, decimal? change = 0m, DateTimeOffset? at = null)
     {
         var rank = Ranks.GetValueOrDefault(ticker, -1);
+        var elapsed = at is { } time
+            ? (decimal)Math.Max(0.05, IntradayTurnoverCalibration.Fallback.FractionAt(TimeOnly.FromDateTime(time.DateTime)))
+            : 1m;
 
         return new IntradayQuote
         {
@@ -699,7 +832,7 @@ public class IntradayRefreshPlannerTests(ITestOutputHelper output)
             Price = 10m,
             PriceSource = IntradayPriceSource.LastTrade,
             TradingVolume = 1000m,
-            EstimatedTradingValue = rank < 0 ? 1m : 1_000_000m - rank,
+            EstimatedTradingValue = (rank < 0 ? 1m : 1_000_000m - rank) * elapsed,
             ChangePercent = change
         };
     }

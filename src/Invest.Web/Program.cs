@@ -1464,7 +1464,7 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
                 // 這一輪 ETF 不完整的原因；null 代表完整。
                 string? etfGap = null;
                 var stockCoverageWarning = false;
-                // 全市場個股是否齊全。熱門個股夠就發布，但冷門股缺一塊時不寫量能曲線（見 IntradayStockCoverage.WholeMarketComplete）。
+                // 全市場個股是否齊全。熱門個股夠就發布，但報價夠新的個股占成交值不到 95% 時不寫量能曲線（見 IntradayStockCoverage.WholeMarketComplete）。
                 var wholeMarketComplete = true;
 
                 // 這一輪「查詢失敗」的代號，以及 ETF／TDR 這一路有沒有併進來。判斷停止交易時，
@@ -1473,6 +1473,8 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
                 var etfRoundMerged = false;
                 var tdrRoundMerged = false;
                 IntradayRefreshPlan? roundPlan = null;
+                // 時間到還沒問到的熱門股：不是失敗，沿用上一次的報價，發布後最先補問。
+                IReadOnlySet<string> hotUnasked = new HashSet<string>();
 
                 if (tail)
                 {
@@ -1596,12 +1598,19 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
                     roundPlan = plan;
                     var misWatch = System.Diagnostics.Stopwatch.StartNew();
 
+                    // 分層輪：個股、ETF、TDR 混在一起問，時間到就先發布（2026-12-24 使用者定案）。
                     // 三份清單都空代表熱門股的收盤價已經發布，這一輪只把剛補到的冷門股收盤價發布出去。
-                    snapshot = plan.Stocks.Count > 0
-                        ? await quoteClient.GetQuotesAsync(plan.Stocks, cts.Token, retryOnce: !plan.Full)
-                        : new IntradaySnapshot { TradeDate = today, Quotes = [] };
-                    refreshPlanner.Observe(snapshot.TradeDate, capturedAt, plan.Stocks, snapshot.Quotes, snapshot.MissingTickers);
-                    var hotStockCount = plan.Full ? 0 : plan.Stocks.Count;
+                    var hotRound = plan.Hot.Count > 0
+                        ? await quoteClient.CollectHotAsync(
+                            plan.Hot, CollectionSchedule.HotPhaseLastStart, CollectionSchedule.HotPhaseLimit, cts.Token)
+                        : null;
+                    hotUnasked = hotRound?.Unasked ?? hotUnasked;
+                    snapshot = hotRound?.Stocks ?? (plan.Stocks.Count > 0
+                        ? await quoteClient.GetQuotesAsync(plan.Stocks, cts.Token)
+                        : new IntradaySnapshot { TradeDate = today, Quotes = [] });
+                    var askedStocks = IntradayRefreshPlan.Asked(plan.Stocks, hotUnasked);
+                    refreshPlanner.Observe(snapshot.TradeDate, capturedAt, askedStocks, snapshot.Quotes, snapshot.MissingTickers);
+                    var hotStockCount = plan.Full ? 0 : askedStocks.Count;
                     var hotStockMissing = plan.Full ? 0 : snapshot.MissingTickers.Count;
 
                     // 先嘗試沿用同日剛收到的報價，再檢查能否產生全市場排行與量能。
@@ -1615,29 +1624,33 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
                             snapshot.Quotes,
                             snapshot.MissingTickers,
                             required: false,
-                            plan.Requested(plan.Stocks)),
+                            plan.Requested(plan.Stocks, hotUnasked)),
                         MarketIndices = carryForward.CompleteIndices(
                             snapshot.TradeDate, capturedAt, snapshot.MarketIndices)
                     };
                     ReportCarry(localTime, "個股", carryForward.LastReport);
                     roundFailed.UnionWith(snapshot.MissingTickers.Select(item => item.Ticker));
+                    var staleBefore = capturedAt - IntradayCarryForward.MaxAge;
 
                     // 發布只看熱門個股（2026-12-21 使用者定案）：冷門股輪不到、過期或整批失敗只通知，不擋整輪。
                     var hotCoverage = IntradayHotCoverage.Measure(
                         refreshPlanner.PublishGateStocks(plan, universe, holdingTickers),
                         snapshot.Quotes,
                         snapshot.MissingTickers,
-                        carryForward.KeptFailures);
+                        carryForward.KeptFailures,
+                        staleBefore);
                     var coverage = new IntradayStockCoverage(universe.Count,
                         snapshot.Quotes.Count(quote => quote.Kind == StockKind.CommonStock), carryForward.LastReport,
-                        plan.Stocks.Count, hotStockCount, hotStockMissing, hotCoverage);
+                        askedStocks.Count, hotStockCount, hotStockMissing, hotCoverage,
+                        IntradayStockCoverage.MeasureFreshTurnover(
+                            universe.Select(item => item.Ticker).Where(ticker => !refreshPlanner.SuspendedTickers.Contains(ticker)),
+                            snapshot.Quotes, refreshPlanner.TurnoverWeight, staleBefore, carryForward.KeptFailures));
                     wholeMarketComplete = coverage.WholeMarketComplete;
-                    if (snapshot.TradeDate == today && coverage.NeedsWarning)
+                    if (snapshot.TradeDate == today && coverage.NeedsNotice)
                     {
-                        stockCoverageWarning = true;
                         var loss = coverage.HasExcessiveBatchLoss
-                            ? $"整批取價缺漏 {coverage.Carry.Missing}/{plan.Stocks.Count} 檔，超過 {MisIntradayClient.BatchLossWarningShare:P0}。"
-                            : $"整批取價缺漏 {coverage.Carry.Missing}/{plan.Stocks.Count} 檔。";
+                            ? $"整批取價缺漏 {coverage.Carry.Missing}/{askedStocks.Count} 檔，超過 {MisIntradayClient.BatchLossWarningShare:P0}。"
+                            : $"整批取價缺漏 {coverage.Carry.Missing}/{askedStocks.Count} 檔。";
                         if (coverage.HasExcessiveHotLoss)
                         {
                             loss += $" 熱門層缺漏 {coverage.HotMissing}/{coverage.HotAsked} 檔，超過 {IntradayStockCoverage.HotLossWarningShare:P0}。";
@@ -1650,15 +1663,23 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
 
                         if (!coverage.WholeMarketComplete)
                         {
-                            loss += $" 全市場只有 {coverage.Current}/{coverage.Requested} 檔報價夠新，本輪不寫入量能曲線。";
+                            loss += (coverage.FreshTurnoverShare is { } share ? $" 報價夠新的個股占成交值 {share:P1}" : " 沒有成交值可以比較")
+                                + $"（{coverage.Current}/{coverage.Requested} 檔），本輪不寫入量能曲線。";
                         }
 
-                        var warning = $"{localTime:MM/dd HH:mm} {loss} 補回 {coverage.Carry.CarriedMissing} 檔，"
-                            + $"共取得 {coverage.Available} 檔個股報價；熱門個股 {hotCoverage.Available}/{hotCoverage.Count} 檔有報價。"
+                        Console.WriteLine($"{localTime:MM/dd HH:mm} {loss} 其中 {coverage.Carry.CarriedMissing} 檔沿用上一次的舊報價，"
+                            + $"共有 {coverage.Available} 檔個股報價；熱門個股 {hotCoverage.Available}/{hotCoverage.Count} 檔有夠新的報價。"
                             + (coverage.CanPublish ? "本輪繼續驗證並發布。"
-                                : "熱門個股報價不足，盤中繼續收集，網站沿用有效的盤中或盤後排行。");
-                        Console.WriteLine(warning);
-                        await UpdateCoverageAlertAsync(warning);
+                                : "熱門個股報價不足，盤中繼續收集，網站沿用有效的盤中或盤後排行。"));
+
+                        // 只有熱門股真的缺漏才亮黃色警報；冷門股過期只留在上面那行日誌。
+                        if (coverage.NeedsWarning)
+                        {
+                            stockCoverageWarning = true;
+                            var warning = coverage.DescribeWarning(localTime);
+                            await UpdateCoverageAlertAsync(warning);
+                        }
+
                         if (!coverage.CanPublish)
                         {
                             withheldCoverageRounds++;
@@ -1678,10 +1699,10 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
                     {
                         try
                         {
-                            var etfSnapshot = plan.Etfs.Count > 0
+                            var etfSnapshot = hotRound?.Etfs ?? (plan.Etfs.Count > 0
                                 ? await AskOrCarryAsync("ETF", plan.Etfs, snapshot.TradeDate, localTime,
-                                    () => quoteClient.GetEtfQuotesAsync(plan.Etfs, cts.Token, retryOnce: !plan.Full))
-                                : new IntradaySnapshot { TradeDate = snapshot.TradeDate, Quotes = [] };
+                                    () => quoteClient.GetEtfQuotesAsync(plan.Etfs, cts.Token))
+                                : new IntradaySnapshot { TradeDate = snapshot.TradeDate, Quotes = [] });
                             if (plan.Etfs.Count > 0 && etfSnapshot.MissingTickers.Count == plan.Etfs.Count)
                             {
                                 etfGap ??= "ETF 報價整批查詢失敗";
@@ -1690,7 +1711,8 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
                             if (etfSnapshot.TradeDate == snapshot.TradeDate)
                             {
                                 refreshPlanner.Observe(
-                                    etfSnapshot.TradeDate, capturedAt, plan.Etfs, etfSnapshot.Quotes, etfSnapshot.MissingTickers);
+                                    etfSnapshot.TradeDate, capturedAt, IntradayRefreshPlan.Asked(plan.Etfs, hotUnasked),
+                                    etfSnapshot.Quotes, etfSnapshot.MissingTickers);
                                 var etfQuotes = carryForward.Complete(
                                     "etf",
                                     etfSnapshot.TradeDate,
@@ -1698,7 +1720,7 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
                                     etfSnapshot.Quotes,
                                     etfSnapshot.MissingTickers,
                                     required: false,
-                                    plan.Requested(plan.Etfs));
+                                    plan.Requested(plan.Etfs, hotUnasked));
                                 ReportCarry(localTime, "ETF", carryForward.LastReport);
                                 etfRoundMerged = true;
                                 roundFailed.UnionWith(etfSnapshot.MissingTickers.Select(item => item.Ticker));
@@ -1742,15 +1764,16 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
                     {
                         try
                         {
-                            var tdrSnapshot = plan.Tdrs.Count > 0
+                            var tdrSnapshot = hotRound?.Tdrs ?? (plan.Tdrs.Count > 0
                                 ? await AskOrCarryAsync("六碼 TDR", plan.Tdrs, snapshot.TradeDate, localTime,
-                                    () => quoteClient.GetTdrQuotesAsync(plan.Tdrs, cts.Token, retryOnce: !plan.Full))
-                                : new IntradaySnapshot { TradeDate = snapshot.TradeDate, Quotes = [] };
+                                    () => quoteClient.GetTdrQuotesAsync(plan.Tdrs, cts.Token))
+                                : new IntradaySnapshot { TradeDate = snapshot.TradeDate, Quotes = [] });
 
                             if (tdrSnapshot.TradeDate == snapshot.TradeDate)
                             {
                                 refreshPlanner.Observe(
-                                    tdrSnapshot.TradeDate, capturedAt, plan.Tdrs, tdrSnapshot.Quotes, tdrSnapshot.MissingTickers);
+                                    tdrSnapshot.TradeDate, capturedAt, IntradayRefreshPlan.Asked(plan.Tdrs, hotUnasked),
+                                    tdrSnapshot.Quotes, tdrSnapshot.MissingTickers);
                                 var tdrQuotes = carryForward.Complete(
                                     "tdr",
                                     tdrSnapshot.TradeDate,
@@ -1758,7 +1781,7 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
                                     tdrSnapshot.Quotes,
                                     tdrSnapshot.MissingTickers,
                                     required: false,
-                                    plan.Requested(plan.Tdrs));
+                                    plan.Requested(plan.Tdrs, hotUnasked));
                                 ReportCarry(localTime, "TDR", carryForward.LastReport);
                                 tdrRoundMerged = true;
                                 roundFailed.UnionWith(tdrSnapshot.MissingTickers.Select(item => item.Ticker));
@@ -1778,12 +1801,17 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
                     }
 
                     misWatch.Stop();
-                    refreshPlanner.ObserveSpeed(plan.Total, misWatch.Elapsed);
+                    // 沒問到的不能算進速度，否則時間到的輪次看起來反而比較快。
+                    var askedCount = plan.Total - hotUnasked.Count;
+                    refreshPlanner.ObserveSpeed(askedCount, misWatch.Elapsed);
+                    // 沒問到就不能判斷是不是停牌。
+                    roundFailed.UnionWith(hotUnasked);
                     Console.WriteLine(plan.Full
                         ? $"{localTime:HH:mm:ss} 全市場抓取（{plan.Reason}）：本輪問 MIS {plan.Total} 檔，"
                             + $"耗時 {misWatch.Elapsed.TotalSeconds:0} 秒。"
                         : $"{localTime:HH:mm:ss} 分層抓取（{plan.Reason}）：發布前問熱門 {plan.Total} 檔（其中持倉 {plan.HoldingCount}），"
-                            + $"耗時 {misWatch.Elapsed.TotalSeconds:0} 秒、每秒 {plan.Total / Math.Max(1, misWatch.Elapsed.TotalSeconds):0.0} 檔；"
+                            + $"耗時 {misWatch.Elapsed.TotalSeconds:0} 秒、每秒 {askedCount / Math.Max(1, misWatch.Elapsed.TotalSeconds):0.0} 檔；"
+                            + (hotUnasked.Count > 0 ? $"時間到先發布，{hotUnasked.Count} 檔熱門股留到發布後先補；" : string.Empty)
                             + $"冷門 {plan.Cold.Count} 檔發布後接著問（最舊 {plan.OldestColdAge.TotalMinutes:0.0} 分鐘）。");
                 }
 
@@ -2118,7 +2146,7 @@ static async Task RunIntradayAsync(IServiceProvider services, string[] args)
 
                 // 熱門股已經發布，剩下的時間才問冷門股；到點就停，沒問完的下一輪接著問。
                 if (loop && roundPlan is { Full: false } published && snapshot.TradeDate == today
-                    && published.AfterPublish(roundFailed) is { Count: > 0 } afterPublish)
+                    && published.AfterPublish(roundFailed, hotUnasked) is { Count: > 0 } afterPublish)
                 {
                     var phaseStart = TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, taipei);
                     coldPhaseEnd = CollectionSchedule.ColdPhaseEnd(localTime, phaseStart);

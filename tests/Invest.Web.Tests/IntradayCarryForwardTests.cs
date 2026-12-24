@@ -444,7 +444,81 @@ public class IntradayCarryForwardTests
 
         Assert.True(coverage.CanPublish);
         Assert.False(coverage.WholeMarketComplete);
-        Assert.True(coverage.NeedsWarning);
+        Assert.True(coverage.NeedsNotice);
+        Assert.False(coverage.NeedsWarning);
+    }
+
+    /// <summary>
+    /// 量能曲線看成交值占比（2026-12-24 使用者定案）：當天沒寫的 40 輪，夠新的個股都占成交值 95.7% 以上。
+    /// </summary>
+    [Theory]
+    [InlineData(1000, 0.957, true)]
+    [InlineData(1000, 0.949, false)]
+    [InlineData(1599, 0.99, true)]
+    [InlineData(1599, null, false)]
+    [InlineData(1600, null, true)]
+    public void 量能曲線看夠新的個股占成交值的比例(int fresh, double? share, bool complete)
+    {
+        var coverage = new IntradayStockCoverage(2000, 2000,
+            new IntradayCarryForward.CarryReport(0, 0, 0, 0, 2000, fresh), Asked: 300,
+            Hot: new IntradayHotCoverage(300, 300, 0, 0), FreshTurnoverShare: share);
+
+        Assert.Equal(complete, coverage.WholeMarketComplete);
+        Assert.False(coverage.NeedsWarning);
+
+        // 清單本身缺一大塊（沒有任何報價）時，成交值比例再高也不寫。
+        Assert.False((coverage with { Available = 1500 }).WholeMarketComplete);
+    }
+
+    [Fact]
+    public void 成交值占比只算報價夠新的個股()
+    {
+        var weights = new Dictionary<string, decimal> { ["1101"] = 600m, ["1102"] = 200m, ["1103"] = 100m, ["1104"] = 60m, ["1105"] = 40m };
+        IntradayQuote[] quotes =
+        [
+            Quote("1101", 10m, 1m),
+            Quote("1102", 10m, 1m) with { QuotedAt = T0.AddMinutes(-20) },
+            Quote("1103", 10m, 1m) with { QuotedAt = T0.AddMinutes(-21) },
+            Quote("1104", 10m, 1m)
+        ];
+
+        // 1103 過期、1104 只供顯示、1105 沒有報價。
+        Assert.Equal(0.8, IntradayStockCoverage.MeasureFreshTurnover(
+            weights.Keys, quotes, ticker => weights[ticker], T0.AddMinutes(-20), new HashSet<string> { "1104" })!.Value, 6);
+        Assert.Null(IntradayStockCoverage.MeasureFreshTurnover(weights.Keys, quotes, _ => 0m, T0, new HashSet<string>()));
+    }
+
+    /// <summary>時間到沒問到的熱門股沿用舊報價，但舊報價超過 20 分鐘就不能再當成有報價，否則 MIS 答不出來時會一直發布舊行情。</summary>
+    [Fact]
+    public void 熱門股的報價太舊就不算有報價_太多時通知並停止發布()
+    {
+        IntradayHotCoverage Measure(int stale) => IntradayHotCoverage.Measure(
+            Enumerable.Range(1000, 100).Select(ticker => ticker.ToString()).ToHashSet(),
+            [.. Enumerable.Range(1000, 100).Select(ticker => Quote(ticker.ToString(), 10m, 1m) with
+            {
+                QuotedAt = T0.AddMinutes(ticker < 1000 + stale ? -21 : -19)
+            })],
+            [], null, T0.AddMinutes(-20));
+        IntradayStockCoverage Coverage(int stale) => new(2000, 2000, new IntradayCarryForward.CarryReport(0, 0, 0, 0), Hot: Measure(stale));
+
+        Assert.False(Coverage(10).NeedsWarning);
+        Assert.True(Coverage(11).NeedsWarning);
+        Assert.True(Coverage(20).CanPublish);
+        Assert.False(Coverage(21).CanPublish);
+        Assert.Contains("11/100 檔熱門股沒有 20 分鐘內的報價", Coverage(11).DescribeWarning(T0), StringComparison.Ordinal);
+        Assert.Contains("這一輪沒有發布", Coverage(21).DescribeWarning(T0), StringComparison.Ordinal);
+    }
+
+    /// <summary>警報要說清楚畫面上是舊價格；舊版寫「補回」，2026-12-24 被誤讀成已經抓到新報價。</summary>
+    [Fact]
+    public void 警報文字說明顯示的是上一次的價格()
+    {
+        var text = new IntradayStockCoverage(2000, 2000, new IntradayCarryForward.CarryReport(50, 50, 0, 0),
+            Asked: 250, HotAsked: 250, HotMissing: 50, Hot: new IntradayHotCoverage(250, 250, 50, 50)).DescribeWarning(T0);
+
+        Assert.Contains("50/250 檔熱門股沒有抓到新報價", text, StringComparison.Ordinal);
+        Assert.Contains("先顯示上一次的價格並標示時間", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("補回", text, StringComparison.Ordinal);
     }
 
     /// <summary>有問卻悄悄沒回的代號，跟沒排到的代號分開計算。</summary>
@@ -489,13 +563,14 @@ public class IntradayCarryForwardTests
     }
 
     [Fact]
-    public void 超過沿用上限沒更新的檔數過多就通知()
+    public void 超過沿用上限沒更新的檔數過多只記日誌不亮警報()
     {
         var coverage = new IntradayStockCoverage(2000, 1970,
             new IntradayCarryForward.CarryReport(0, 0, 0, 0, 1500, 1479), Asked: 500);
 
         Assert.True(coverage.HasExpiredQuotes);
-        Assert.True(coverage.NeedsWarning);
+        Assert.True(coverage.NeedsNotice);
+        Assert.False(coverage.NeedsWarning);
         Assert.False((coverage with { Carry = new IntradayCarryForward.CarryReport(0, 0, 0, 0, 1500, 1480) }).HasExpiredQuotes);
     }
 
@@ -514,7 +589,8 @@ public class IntradayCarryForwardTests
 
         Assert.True(coverage.CanPublish);
         Assert.False(coverage.WholeMarketComplete);
-        Assert.True(coverage.NeedsWarning);
+        Assert.True(coverage.NeedsNotice);
+        Assert.False(coverage.NeedsWarning);
     }
 
     [Theory]

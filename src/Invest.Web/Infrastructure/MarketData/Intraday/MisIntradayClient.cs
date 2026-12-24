@@ -65,11 +65,12 @@ public sealed class MisIntradayClient(
     internal TimeSpan RetryDelayUnit { get; init; } = TimeSpan.FromSeconds(2);
 
     /// <summary>
-    /// 查不到 MIS 網址時（DNS 失敗）隔多久再試。這種失敗不到一秒就回來，跟 MIS 忙不忙無關，不占一般的重試次數；
+    /// 查不到 MIS 網址（DNS 失敗）或連線建立不起來（SSL 等）時隔多久再試。這種失敗很快就回來，跟 MIS 忙不忙無關，不占一般的重試次數；
     /// 2026-12-23 整批失敗的 37 批裡有 19 批是這樣，舊版只隔 2 秒試一次就放棄，冷門股更是一秒內連丟四批。
+    /// 2026-12-24 12:03 連線有一分多鐘都建立不起來，六批各隔 2 秒試兩次就全部放棄，整輪沒有發布，所以比照辦理。
     /// 測試可以設成零。
     /// </summary>
-    internal IReadOnlyList<TimeSpan> NameRetryDelays { get; init; }
+    internal IReadOnlyList<TimeSpan> ConnectRetryDelays { get; init; }
         = [TimeSpan.FromSeconds(3), TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(8)];
 
     /// <summary>
@@ -107,30 +108,22 @@ public sealed class MisIntradayClient(
     /// 每批仍由 <see cref="AttemptTimeout"/> 與 <see cref="MaxAttempts"/> 控制傳輸層重試，
     /// 不會因單一請求永久卡住。慢輪完成後，呼叫端依牆上時鐘決定下一輪，不會把族群處理混進來阻塞。
     /// </summary>
-    /// <param name="retryOnce">
-    /// 分層輪的熱門股用（2026-12-22 使用者定案）：每批最多重試一次，也不另外補抓。
-    /// 一次逾時就要 60 秒，讀不到的那批沿用上一輪報價比較划算。
-    /// </param>
     public async Task<IntradaySnapshot> GetQuotesAsync(
         IReadOnlyList<(Market Market, string Ticker)> universe,
-        CancellationToken cancellationToken = default,
-        bool retryOnce = false)
+        CancellationToken cancellationToken = default)
         => await GetQuotesCoreAsync(
             universe,
             StockKind.CommonStock,
             includeMarketIndices: true,
-            retryOnce,
             cancellationToken);
 
     public async Task<IntradaySnapshot> GetEtfQuotesAsync(
         IReadOnlyList<(Market Market, string Ticker)> universe,
-        CancellationToken cancellationToken = default,
-        bool retryOnce = false)
+        CancellationToken cancellationToken = default)
         => await GetQuotesCoreAsync(
             universe,
             StockKind.Etf,
             includeMarketIndices: false,
-            retryOnce,
             cancellationToken);
 
     /// <summary>
@@ -139,14 +132,166 @@ public sealed class MisIntradayClient(
     /// </summary>
     public async Task<IntradaySnapshot> GetTdrQuotesAsync(
         IReadOnlyList<(Market Market, string Ticker)> universe,
-        CancellationToken cancellationToken = default,
-        bool retryOnce = false)
+        CancellationToken cancellationToken = default)
         => await GetQuotesCoreAsync(
             universe,
             StockKind.Tdr,
             includeMarketIndices: false,
-            retryOnce,
             cancellationToken);
+
+    /// <summary>
+    /// 分層輪發布前問熱門股：個股、ETF、TDR 依 <paramref name="hot"/> 的順序（最久沒更新的在前）混在一起問，
+    /// 時間到就先回傳已經收到的（2026-12-24 使用者定案），才不會每次都是排在最後的 ETF 被犧牲。
+    ///
+    /// <para>
+    /// 問滿 <paramref name="lastStart"/> 就不再開始新的一批；滿 <paramref name="limit"/> 連正在等的那批也取消。
+    /// 沒問到的列在 <see cref="IntradayHotRound.Unasked"/>：不是失敗，沿用上一次的報價，發布後最先補問。
+    /// 失敗的批次排到最後面再試一次（一次逾時就要 60 秒，先讓其他批次問），還是失敗才列為缺席；來不及重試的算沒問完。
+    /// </para>
+    /// </summary>
+    public async Task<IntradayHotRound> CollectHotAsync(
+        IReadOnlyList<IntradayColdTicker> hot,
+        TimeSpan lastStart,
+        TimeSpan limit,
+        CancellationToken cancellationToken = default)
+    {
+        var queue = new LinkedList<(StockKind Kind, (Market Market, string Ticker)[] Tickers, int Failures)>(
+            BuildQueue(hot).Select(batch => (batch.Kind, batch.Tickers, 0)));
+        var quotes = new List<(StockKind Kind, IntradayQuote Quote)>(hot.Count);
+        var dates = new Dictionary<StockKind, DateOnly>();
+        var marketIndices = new Dictionary<Market, MarketIndexQuote>();
+        var missing = new List<IntradayColdTicker>();
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var connectFailures = 0;
+        using var phase = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        phase.CancelAfter(limit);
+
+        while (queue.First is { } node && watch.Elapsed < lastStart && !phase.IsCancellationRequested)
+        {
+            queue.RemoveFirst();
+            var (kind, tickers, failures) = node.Value;
+
+            try
+            {
+                using var attempt = CancellationTokenSource.CreateLinkedTokenSource(phase.Token);
+                attempt.CancelAfter(AttemptTimeout);
+                var (batchQuotes, batchDate, batchIndices) = await ReadBatchOnceAsync(
+                    tickers, kind == StockKind.CommonStock && marketIndices.Count == 0, kind, attempt.Token);
+                connectFailures = 0;
+                quotes.AddRange(batchQuotes.Select(quote => (kind, quote)));
+
+                foreach (var index in batchIndices)
+                {
+                    marketIndices[index.Market] = index;
+                }
+
+                if (batchDate is { } date && (!dates.TryGetValue(kind, out var known) || date > known))
+                {
+                    dates[kind] = date;
+                }
+
+                await Task.WhenAny(Task.Delay(BatchDelayMilliseconds, phase.Token));
+            }
+            catch (BatchRejectedException) when (tickers.Length > 1)
+            {
+                var half = tickers.Length / 2;
+                queue.AddFirst((kind, tickers[half..], failures));
+                queue.AddFirst((kind, tickers[..half], failures));
+            }
+            catch (OperationCanceledException) when (phase.IsCancellationRequested)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                queue.AddFirst(node.Value);
+            }
+            catch (HttpRequestException exception) when (IsConnectFailure(exception))
+            {
+                // 換一批問也一樣連不上：留在最前面等一下再試，時間到就算沒問到，不記成失敗。
+                queue.AddFirst(node.Value);
+                var wait = ConnectRetryDelays[Math.Min(connectFailures++, ConnectRetryDelays.Count - 1)];
+                logger.LogWarning(
+                    "{Problem}（{Message}），這批 {Count} 檔 {Seconds:0} 秒後再試。",
+                    ConnectProblem(exception), exception.Message, tickers.Length, wait.TotalSeconds);
+                await Task.WhenAny(Task.Delay(wait, phase.Token));
+            }
+            catch (Exception exception) when (IsTransient(exception, cancellationToken))
+            {
+                if (failures > 0)
+                {
+                    logger.LogWarning(
+                        "盤中{Kind}這批 {Count} 檔重試用盡仍失敗，記為缺席：{Message}",
+                        KindLabel(kind), tickers.Length, exception.Message);
+                    missing.AddRange(tickers.Select(item => new IntradayColdTicker(item.Market, item.Ticker, kind)));
+                    continue;
+                }
+
+                logger.LogWarning(
+                    "盤中 API 這批 {Count} 檔第 {Attempt} 次失敗（{Message}），重試。",
+                    tickers.Length, failures + 1, exception.Message);
+                queue.AddLast((kind, tickers, failures + 1));
+
+                if (queue.Count == 1)
+                {
+                    await Task.WhenAny(Task.Delay(RetryDelayUnit, phase.Token));
+                }
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+
+        if (dates.Count == 0)
+        {
+            throw new InvalidOperationException("盤中 API 沒有回傳任何可用的報價，無法判斷交易日。");
+        }
+
+        // 失敗過一次、時間到還沒輪到重試的也算沒問完：連續兩輪都算失敗的話，補洞會認定是持續故障，
+        // 只因為一批就讓整輪不發布。真的一直讀不到時，報價超過 20 分鐘就不算有報價，警報與發布門檻照樣會擋。
+        var unasked = queue
+            .SelectMany(batch => batch.Tickers.Select(item => new IntradayColdTicker(item.Market, item.Ticker, batch.Kind)))
+            .ToArray();
+
+        IntradaySnapshot Of(StockKind kind)
+        {
+            var requested = hot.Count(item => item.Kind == kind) - unasked.Count(item => item.Kind == kind);
+            var snapshot = new IntradaySnapshot
+            {
+                TradeDate = dates.TryGetValue(kind, out var date) ? date : dates.Values.Max(),
+                Quotes = [.. quotes.Where(item => item.Kind == kind).Select(item => item.Quote)],
+                MarketIndices = kind == StockKind.CommonStock ? [.. marketIndices.Values.OrderBy(index => index.Market)] : [],
+                MissingTickers = [.. missing.Where(item => item.Kind == kind).Select(item => (item.Market, item.Ticker))]
+            };
+
+            if (requested > 0)
+            {
+                LogSummary(kind, snapshot, requested);
+            }
+
+            return snapshot;
+        }
+
+        return new IntradayHotRound(
+            Of(StockKind.CommonStock),
+            Of(StockKind.Etf),
+            Of(StockKind.Tdr),
+            unasked.Select(item => item.Ticker).ToHashSet(StringComparer.Ordinal));
+    }
+
+    // 依種類切批，再照每批第一檔在原清單裡的位置排回去。
+    private IEnumerable<(StockKind Kind, (Market Market, string Ticker)[] Tickers)> BuildQueue(
+        IReadOnlyList<IntradayColdTicker> list)
+    {
+        var order = list.Select((item, index) => (item.Ticker, index))
+            .GroupBy(item => item.Ticker, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.First().index, StringComparer.Ordinal);
+
+        return list
+            .GroupBy(item => item.Kind)
+            .SelectMany(group => BuildBatches(
+                    [.. group.Select(item => (item.Market, item.Ticker))],
+                    includeMarketIndices: false,
+                    RecoveryMode ? RecoveryBatchSize : BatchSize)
+                .Select(batch => (Kind: group.Key, Tickers: batch)))
+            .OrderBy(batch => order[batch.Tickers[0].Ticker]);
+    }
 
     /// <summary>
     /// 發布之後接著問冷門股：依 <paramref name="cold"/> 的順序（最久沒更新的在前）一批一批問，
@@ -170,21 +315,11 @@ public sealed class MisIntradayClient(
             return cold.Count;
         }
 
-        var order = cold.Select((item, index) => (item.Ticker, index))
-            .GroupBy(item => item.Ticker, StringComparer.Ordinal)
-            .ToDictionary(group => group.Key, group => group.First().index, StringComparer.Ordinal);
-        var queue = new LinkedList<(StockKind Kind, (Market Market, string Ticker)[] Tickers)>(cold
-            .GroupBy(item => item.Kind)
-            .SelectMany(group => BuildBatches(
-                    [.. group.Select(item => (item.Market, item.Ticker))],
-                    includeMarketIndices: false,
-                    RecoveryMode ? RecoveryBatchSize : BatchSize)
-                .Select(batch => (Kind: group.Key, Tickers: batch)))
-            .OrderBy(batch => order[batch.Tickers[0].Ticker]));
+        var queue = new LinkedList<(StockKind Kind, (Market Market, string Ticker)[] Tickers)>(BuildQueue(cold));
         var watch = System.Diagnostics.Stopwatch.StartNew();
         var answered = 0;
         var answeredTime = TimeSpan.Zero;
-        var nameFailures = 0;
+        var connectFailures = 0;
         using var phase = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         phase.CancelAfter(budget);
 
@@ -207,7 +342,7 @@ public sealed class MisIntradayClient(
                 attempt.CancelAfter(ColdAttemptTimeout);
                 var (quotes, tradeDate, _) = await ReadBatchOnceAsync(tickers, false, kind, attempt.Token);
                 answered++;
-                nameFailures = 0;
+                connectFailures = 0;
                 answeredTime += watch.Elapsed - startedAt;
                 onBatch(new IntradayColdBatch(kind, tickers, quotes, tradeDate));
                 delivered = true;
@@ -231,12 +366,12 @@ public sealed class MisIntradayClient(
 
                 break;
             }
-            catch (HttpRequestException exception) when (IsNameFailure(exception))
+            catch (HttpRequestException exception) when (IsConnectFailure(exception))
             {
-                // 換一批問也一樣查不到：留在最前面等一下再試，到點就留給下一輪，不記成失敗。
+                // 換一批問也一樣連不上：留在最前面等一下再試，到點就留給下一輪，不記成失敗。
                 queue.AddFirst(node.Value);
-                var wait = NameRetryDelays[Math.Min(nameFailures++, NameRetryDelays.Count - 1)];
-                logger.LogWarning("冷門股查不到 MIS 的網址，{Seconds:0} 秒後再試。", wait.TotalSeconds);
+                var wait = ConnectRetryDelays[Math.Min(connectFailures++, ConnectRetryDelays.Count - 1)];
+                logger.LogWarning("冷門股{Problem}，{Seconds:0} 秒後再試。", ConnectProblem(exception), wait.TotalSeconds);
                 await Task.WhenAny(Task.Delay(wait, phase.Token));
                 cancellationToken.ThrowIfCancellationRequested();
             }
@@ -254,7 +389,6 @@ public sealed class MisIntradayClient(
         IReadOnlyList<(Market Market, string Ticker)> universe,
         StockKind expectedKind,
         bool includeMarketIndices,
-        bool retryOnce,
         CancellationToken cancellationToken)
     {
         var quotes = new List<IntradayQuote>(universe.Count);
@@ -265,7 +399,7 @@ public sealed class MisIntradayClient(
         await CollectBatchesAsync(universe, includeMarketIndices, RecoveryMode ? RecoveryBatchSize : BatchSize);
 
         // 開盤後首次復原沒有新鮮的上一輪可補洞。等全市場收完後，只補抓少量失敗的代號。
-        if (RecoveryMode && !retryOnce && expectedKind == StockKind.CommonStock && tradeDate is { } roundDate
+        if (RecoveryMode && expectedKind == StockKind.CommonStock && tradeDate is { } roundDate
             && missing.Count is > 0 and <= RecoveryRepairLimit && missing.Count <= universe.Count * BatchLossWarningShare)
         {
             var repairUniverse = missing.ToArray();
@@ -281,40 +415,15 @@ public sealed class MisIntradayClient(
             throw new InvalidOperationException("盤中 API 沒有回傳任何可用的報價，無法判斷交易日。");
         }
 
-        // 現價的來源分布是這支收集器最重要的健康指標：
-        // 只要「有量卻沒價」不是 0，全市場成交金額就會少算而且每輪跳動。
-        var pricelessWithVolume = quotes.Count(quote => quote.Price is null && quote.TradingVolume > 0);
-
-        logger.LogInformation(
-            "盤中{Kind}報價 {Date:yyyy-MM-dd}：查詢 {Requested} 檔、取得 {Received} 檔，"
-            + "現價來源 成交價 {LastTrade}／買賣中價 {BidAskMid}／高低中價 {HighLowMid}／開盤 {Open}／昨收 {PreviousClose}，"
-            + "有量卻沒價 {PricelessWithVolume} 檔，整批失敗缺席 {Missing} 檔。",
-            KindLabel(expectedKind),
-            tradeDate,
-            universe.Count,
-            quotes.Count,
-            quotes.Count(quote => quote.PriceSource is IntradayPriceSource.LastTrade or IntradayPriceSource.PreviousTrade),
-            quotes.Count(quote => quote.PriceSource is IntradayPriceSource.BidAskMid),
-            quotes.Count(quote => quote.PriceSource is IntradayPriceSource.HighLowMid),
-            quotes.Count(quote => quote.PriceSource is IntradayPriceSource.Open),
-            quotes.Count(quote => quote.PriceSource is IntradayPriceSource.PreviousClose),
-            pricelessWithVolume,
-            missing.Count);
-
-        if (pricelessWithVolume > 0)
-        {
-            logger.LogWarning(
-                "有 {Count} 檔拿得到成交量卻拿不到任何價格，這些檔的成交金額會被算成 0。",
-                pricelessWithVolume);
-        }
-
-        return new IntradaySnapshot
+        var snapshot = new IntradaySnapshot
         {
             TradeDate = tradeDate.Value,
             Quotes = quotes,
             MarketIndices = [.. marketIndices.Values.OrderBy(index => index.Market)],
             MissingTickers = missing
         };
+        LogSummary(expectedKind, snapshot, universe.Count);
+        return snapshot;
 
         async Task CollectBatchesAsync(
             IReadOnlyList<(Market Market, string Ticker)> tickers,
@@ -336,7 +445,7 @@ public sealed class MisIntradayClient(
             try
             {
                 var (batchQuotes, batchDate, batchIndices) = await ReadBatchWithRetryAsync(
-                    batch, fetchIndices, expectedKind, cancellationToken, retryOnce ? 2 : MaxAttempts);
+                    batch, fetchIndices, expectedKind, cancellationToken);
                 if (requiredDate is not null && batchDate != requiredDate)
                 {
                     logger.LogWarning("MIS 復原補抓 {Count} 檔未回傳本輪 {Expected:yyyy-MM-dd} 的報價。",
@@ -375,6 +484,36 @@ public sealed class MisIntradayClient(
                     KindLabel(expectedKind), batch.Length, exception.Message);
                 missing.AddRange(batch);
             }
+        }
+    }
+
+    // 現價的來源分布是這支收集器最重要的健康指標：
+    // 只要「有量卻沒價」不是 0，全市場成交金額就會少算而且每輪跳動。
+    private void LogSummary(StockKind kind, IntradaySnapshot snapshot, int requested)
+    {
+        var pricelessWithVolume = snapshot.Quotes.Count(quote => quote.Price is null && quote.TradingVolume > 0);
+
+        logger.LogInformation(
+            "盤中{Kind}報價 {Date:yyyy-MM-dd}：查詢 {Requested} 檔、取得 {Received} 檔，"
+            + "現價來源 成交價 {LastTrade}／買賣中價 {BidAskMid}／高低中價 {HighLowMid}／開盤 {Open}／昨收 {PreviousClose}，"
+            + "有量卻沒價 {PricelessWithVolume} 檔，整批失敗缺席 {Missing} 檔。",
+            KindLabel(kind),
+            snapshot.TradeDate,
+            requested,
+            snapshot.Quotes.Count,
+            snapshot.Quotes.Count(quote => quote.PriceSource is IntradayPriceSource.LastTrade or IntradayPriceSource.PreviousTrade),
+            snapshot.Quotes.Count(quote => quote.PriceSource is IntradayPriceSource.BidAskMid),
+            snapshot.Quotes.Count(quote => quote.PriceSource is IntradayPriceSource.HighLowMid),
+            snapshot.Quotes.Count(quote => quote.PriceSource is IntradayPriceSource.Open),
+            snapshot.Quotes.Count(quote => quote.PriceSource is IntradayPriceSource.PreviousClose),
+            pricelessWithVolume,
+            snapshot.MissingTickers.Count);
+
+        if (pricelessWithVolume > 0)
+        {
+            logger.LogWarning(
+                "有 {Count} 檔拿得到成交量卻拿不到任何價格，這些檔的成交金額會被算成 0。",
+                pricelessWithVolume);
         }
     }
 
@@ -420,11 +559,10 @@ public sealed class MisIntradayClient(
         (Market Market, string Ticker)[] batch,
         bool includeMarketIndices,
         StockKind expectedKind,
-        CancellationToken cancellationToken,
-        int attemptLimit = MaxAttempts)
+        CancellationToken cancellationToken)
     {
-        var maxAttempts = RecoveryMode && batch.Length > RecoverySplitThreshold ? 1 : attemptLimit;
-        var nameFailures = 0;
+        var maxAttempts = RecoveryMode && batch.Length > RecoverySplitThreshold ? 1 : MaxAttempts;
+        var connectFailures = 0;
         for (var attempt = 1; ; attempt++)
         {
             // 每一次嘗試自己有上限，卡住的那一次不會把整輪的預算吃光。
@@ -436,13 +574,13 @@ public sealed class MisIntradayClient(
             {
                 return await ReadBatchOnceAsync(batch, includeMarketIndices, expectedKind, timeout.Token);
             }
-            catch (HttpRequestException exception) when (IsNameFailure(exception) && nameFailures < NameRetryDelays.Count)
+            catch (HttpRequestException exception) when (IsConnectFailure(exception) && connectFailures < ConnectRetryDelays.Count)
             {
-                var wait = NameRetryDelays[nameFailures++];
+                var wait = ConnectRetryDelays[connectFailures++];
                 attempt--;
                 logger.LogWarning(
-                    "查不到 MIS 的網址（{Message}），這批 {Count} 檔 {Seconds:0} 秒後再試。",
-                    exception.Message, batch.Length, wait.TotalSeconds);
+                    "{Problem}（{Message}），這批 {Count} 檔 {Seconds:0} 秒後再試。",
+                    ConnectProblem(exception), exception.Message, batch.Length, wait.TotalSeconds);
                 await Task.Delay(wait, cancellationToken);
             }
             catch (Exception exception) when (IsTransient(exception, cancellationToken) && attempt < maxAttempts)
@@ -475,6 +613,14 @@ public sealed class MisIntradayClient(
             {
                 SocketErrorCode: System.Net.Sockets.SocketError.HostNotFound or System.Net.Sockets.SocketError.TryAgain
             };
+
+    // 連線還沒建立就失敗：查不到網址，或 SSL 等連線建立錯誤。換一批問也一樣，要等一下再試。
+    private static bool IsConnectFailure(HttpRequestException exception)
+        => IsNameFailure(exception)
+            || exception.HttpRequestError is HttpRequestError.SecureConnectionError or HttpRequestError.ConnectionError;
+
+    private static string ConnectProblem(HttpRequestException exception)
+        => IsNameFailure(exception) ? "查不到 MIS 的網址" : "連不上 MIS";
 
     private async Task<(
         IReadOnlyList<IntradayQuote> Quotes,
@@ -855,3 +1001,13 @@ public sealed record IntradaySnapshot
     /// </summary>
     public IReadOnlyList<IntradaySuspendedQuote>? Suspended { get; init; }
 }
+
+/// <summary>
+/// 分層輪發布前問熱門股的結果，三種標的各一份（<see cref="MisIntradayClient.CollectHotAsync"/>）。
+/// <paramref name="Unasked"/> 是時間到還沒問完的代號：不算讀取失敗，沿用上一次的報價並標示時間，發布後最先補問。
+/// </summary>
+public sealed record IntradayHotRound(
+    IntradaySnapshot Stocks,
+    IntradaySnapshot Etfs,
+    IntradaySnapshot Tdrs,
+    IReadOnlySet<string> Unasked);

@@ -21,7 +21,7 @@ public sealed class IntradayWorkflowTests
 
         Assert.DoesNotContain("intraday --probe", workflow, StringComparison.Ordinal);
         Assert.Contains("intraday --loop", workflow, StringComparison.Ordinal);
-        Assert.Contains("if (snapshot.TradeDate == today && coverage.NeedsWarning)", program, StringComparison.Ordinal);
+        Assert.Contains("if (snapshot.TradeDate == today && coverage.NeedsNotice)", program, StringComparison.Ordinal);
         Assert.Contains("await UpdateCoverageAlertAsync(warning)", program, StringComparison.Ordinal);
     }
 
@@ -628,7 +628,11 @@ public sealed class IntradayWorkflowTests
 
         Assert.Contains("IntradayTiering__Enabled: ${{ vars.INTRADAY_TIERED || 'true' }}", workflow, StringComparison.Ordinal);
         Assert.Contains("quoteClient.GetQuotesAsync(plan.Stocks", program, StringComparison.Ordinal);
-        Assert.Contains("plan.Requested(plan.Stocks)", program, StringComparison.Ordinal);
+        Assert.Contains("plan.Hot, CollectionSchedule.HotPhaseLastStart, CollectionSchedule.HotPhaseLimit", program, StringComparison.Ordinal);
+        // 時間到沒問到的不能當成問過（會被當成停牌或悄悄消失），發布後要最先補問。
+        Assert.Contains("plan.Requested(plan.Stocks, hotUnasked)", program, StringComparison.Ordinal);
+        Assert.Contains("roundFailed.UnionWith(hotUnasked)", program, StringComparison.Ordinal);
+        Assert.Contains("AfterPublish(roundFailed, hotUnasked)", program, StringComparison.Ordinal);
         Assert.InRange(
             program.IndexOf("await CollectColdPhaseAsync(", StringComparison.Ordinal),
             program.IndexOf("snapshotPublisher.PublishRawAsync(", StringComparison.Ordinal),

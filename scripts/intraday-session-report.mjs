@@ -134,7 +134,7 @@ const emerging = { getq30: 0, openApi: 0, dateMismatch: 0, failed: 0, fallbackWa
 // 驗收看「畫面資料最舊幾分鐘」：下一次發布的時間減這一輪開始的時間，超過 10 分鐘網站會出現延遲黃條。
 const STALE_BANNER_MINUTES = 10;
 const CARRY_LIMIT_MINUTES = 20;
-const tiered = { rounds: 0, fullRounds: 0, hot: [], rates: [], oldest: [], coldReceived: 0, coldFailed: 0, coldSeconds: [], coldLeft: [] };
+const tiered = { timeUp: [], noCurve: 0, rounds: 0, fullRounds: 0, hot: [], rates: [], oldest: [], coldReceived: 0, coldFailed: 0, coldSeconds: [], coldLeft: [] };
 
 const bump = (map, key) => map.set(key, (map.get(key) ?? 0) + 1);
 
@@ -289,12 +289,16 @@ for (const hop of hops.filter(candidate => candidate.collected)) {
         if (r) {
             tiered.rounds++;
             tiered.oldest.push(Number(r[3]));
+            const timeUp = /時間到先發布，(\d+) 檔熱門股留到發布後先補/.exec(message);
+            if (timeUp) tiered.timeUp.push(Number(timeUp[1]));
             if (Number(r[1]) > 0) {
                 tiered.hot.push(Number(r[1]));
                 tiered.rates.push(Number(r[2]));
             }
             continue;
         }
+
+        if (/本輪不寫入量能曲線/.test(message)) { tiered.noCurve++; continue; }
 
         r = /冷門接續：收到 (\d+) 檔、失敗 (\d+) 檔、留到下一輪 (\d+) 檔，耗時 (\d+) 秒/.exec(message);
 
@@ -488,7 +492,8 @@ if (tiered.rounds + tiered.fullRounds > 0) {
         `畫面資料最舊 ${worst.minutes.toFixed(1)} 分鐘（${worst.label} 那一輪）、中位數 ${median(shown.map(item => item.minutes))?.toFixed(1) ?? '—'} 分鐘；`
         + `超過 ${STALE_BANNER_MINUTES} 分鐘 ${stale.length} 次${stale.length > 0 ? `（${stale.map(item => `${item.label} ${item.minutes.toFixed(1)}`).join('、')}）` : ''}；`
         + `分層 ${tiered.rounds} 輪、全市場 ${tiered.fullRounds} 輪（含盤前）；發布前問熱門中位數 ${median(tiered.hot) ?? '—'} 檔、`
-        + `MIS 每秒中位數 ${median(tiered.rates)?.toFixed(1) ?? '—'} 檔。`);
+        + `MIS 每秒中位數 ${median(tiered.rates)?.toFixed(1) ?? '—'} 檔；時間到先發布 ${tiered.timeUp.length} 輪`
+        + `（沒問到的中位數 ${median(tiered.timeUp) ?? '—'} 檔，發布後先補）；沒寫量能曲線 ${tiered.noCurve} 輪。`);
 
     const oldest = tiered.oldest.reduce((max, value) => Math.max(max, value), 0);
     check(

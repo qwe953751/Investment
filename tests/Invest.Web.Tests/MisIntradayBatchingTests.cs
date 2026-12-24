@@ -451,19 +451,126 @@ public class MisIntradayFailureToleranceTests
 
     // ───────── 2026-12-22：熱門股最多重試一次；冷門股在發布後問，到點就停 ─────────
 
-    [Theory]
-    [InlineData(false, 3)]
-    [InlineData(true, 2)]
-    public async Task 分層輪的熱門股每批最多重試一次(bool retryOnce, int attempts)
+    private static readonly TimeSpan Plenty = TimeSpan.FromSeconds(30);
+
+    private static IntradayColdTicker[] HotUniverse(int count) =>
+    [
+        new(Market.Twse, "0050", StockKind.Etf),
+        .. StockUniverse(count).Select(item => new IntradayColdTicker(item.Market, item.Ticker, StockKind.CommonStock)),
+        new(Market.Twse, "910322", StockKind.Tdr)
+    ];
+
+    [Fact]
+    public async Task 熱門股混在一起依序問_失敗的批次排到最後再試一次()
     {
-        var universe = StockUniverse(300);
-        var target = universe[200].Ticker;
-        var handler = new ScriptedHandler(channels => channels.Contains(target, StringComparison.Ordinal) ? Reply.Blank : Reply.Ok);
+        var hot = HotUniverse(900);
+        var target = hot[1].Ticker;
+        var order = new List<string>();
+        var handler = new ScriptedHandler(channels =>
+        {
+            order.Add(channels);
+            return channels.Contains($"_{target}.", StringComparison.Ordinal) ? Reply.Blank : Reply.Ok;
+        });
 
-        var snapshot = await NewClient(handler).GetQuotesAsync(universe, default, retryOnce);
+        var round = await NewClient(handler).CollectHotAsync(hot, Plenty, Plenty);
 
-        Assert.Equal(attempts, handler.CallsFor(channels => channels.Contains(target, StringComparison.Ordinal)));
-        Assert.Contains(snapshot.MissingTickers, item => item.Ticker == target);
+        var tries = order.Select((channels, index) => (channels, index))
+            .Where(item => item.channels.Contains($"_{target}.", StringComparison.Ordinal)).Select(item => item.index).ToArray();
+        Assert.Equal([1, order.Count - 1], tries);
+        Assert.Contains("0050", order[0], StringComparison.Ordinal);
+        Assert.Contains(round.Stocks.MissingTickers, item => item.Ticker == target);
+        Assert.Equal(900, round.Stocks.Quotes.Count + round.Stocks.MissingTickers.Count);
+        Assert.Equal("0050", Assert.Single(round.Etfs.Quotes).Ticker);
+        Assert.Equal("910322", Assert.Single(round.Tdrs.Quotes).Ticker);
+        Assert.Equal(2, round.Stocks.MarketIndices.Count);
+        Assert.Empty(round.Unasked);
+    }
+
+    [Fact]
+    public async Task 熱門股暫時失敗的批次重試成功就不算缺席()
+    {
+        var calls = 0;
+        var round = await NewClient(new ScriptedHandler(_ => ++calls == 1 ? Reply.Blank : Reply.Ok))
+            .CollectHotAsync(HotUniverse(300), Plenty, Plenty);
+
+        Assert.Equal(300, round.Stocks.Quotes.Count);
+        Assert.Empty(round.Stocks.MissingTickers);
+    }
+
+    /// <summary>2026-12-24 09:15：三批各等 60 秒才逾時，整輪問了 361 秒。時間到就要先回傳已經收到的。</summary>
+    [Fact]
+    public async Task 熱門股時間到就先回傳已收到的_沒問到的不算失敗()
+    {
+        var hot = HotUniverse(900);
+        var calls = 0;
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+
+        var round = await NewClient(new StuckHandler(new ScriptedHandler(_ => Reply.Ok), () => ++calls > 3))
+            .CollectHotAsync(hot, TimeSpan.FromMilliseconds(900), TimeSpan.FromSeconds(1.2));
+
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(6), $"花了 {watch.Elapsed.TotalSeconds:0.0} 秒才停。");
+        Assert.NotEmpty(round.Stocks.Quotes);
+        Assert.Empty(round.Stocks.MissingTickers);
+        Assert.Contains("910322", round.Unasked);
+        Assert.Equal(hot.Length, round.Unasked.Count + round.Stocks.Quotes.Count + round.Etfs.Quotes.Count + round.Tdrs.Quotes.Count);
+    }
+
+    [Fact]
+    public async Task 熱門股失敗過又來不及重試的算沒問完()
+    {
+        var hot = HotUniverse(900);
+        var calls = 0;
+        var round = await NewClient(new StuckHandler(new ScriptedHandler(_ => calls == 2 ? Reply.Blank : Reply.Ok), () => ++calls > 3))
+            .CollectHotAsync(hot, TimeSpan.FromMilliseconds(900), TimeSpan.FromSeconds(1.2));
+
+        Assert.Empty(round.Stocks.MissingTickers);
+        Assert.Contains(hot[1].Ticker, round.Unasked);
+    }
+
+    /// <summary>2026-12-24 12:03：SSL 連線一分多鐘都建立不起來，六批各試兩次就全部放棄，整輪沒有發布。</summary>
+    [Fact]
+    public async Task 熱門股連不上時留在最前面等一下再試_不記成失敗()
+    {
+        var hot = HotUniverse(300);
+        var calls = 0;
+        var round = await NewClient(new ScriptedHandler(_ => ++calls switch
+        {
+            <= 4 => Reply.ConnectFailure,
+            5 => Reply.NameFailure,
+            _ => Reply.Ok
+        })).CollectHotAsync(hot, Plenty, Plenty);
+
+        Assert.Equal(300, round.Stocks.Quotes.Count);
+        Assert.Empty(round.Stocks.MissingTickers);
+        Assert.Empty(round.Unasked);
+
+        // 整段都連不上：沒有交易日可以判斷，整輪算失敗，而且準時停。
+        await Assert.ThrowsAsync<InvalidOperationException>(() => new MisIntradayClient(
+                new HttpClient(new ScriptedHandler(_ => Reply.ConnectFailure)), NullLogger<MisIntradayClient>.Instance)
+        {
+            ConnectRetryDelays = [TimeSpan.FromMilliseconds(20)]
+        }.CollectHotAsync(hot, TimeSpan.FromMilliseconds(200), TimeSpan.FromMilliseconds(300)));
+    }
+
+    [Fact]
+    public async Task 熱門股單一代號被拒時只少那一檔()
+    {
+        var hot = HotUniverse(300);
+        var broken = hot[40].Ticker;
+        var round = await NewClient(new ScriptedHandler(
+                channels => channels.Contains($"_{broken}.", StringComparison.Ordinal) ? Reply.Rejected : Reply.Ok))
+            .CollectHotAsync(hot, Plenty, Plenty);
+
+        Assert.Equal(299, round.Stocks.Quotes.Count);
+        Assert.DoesNotContain(broken, round.Stocks.Quotes.Select(quote => quote.Ticker));
+        Assert.Empty(round.Stocks.MissingTickers);
+    }
+
+    [Fact]
+    public void 熱門股的時間上限()
+    {
+        Assert.Equal(TimeSpan.FromSeconds(150), CollectionSchedule.HotPhaseLastStart);
+        Assert.Equal(TimeSpan.FromSeconds(200), CollectionSchedule.HotPhaseLimit);
     }
 
     [Fact]
@@ -520,17 +627,19 @@ public class MisIntradayFailureToleranceTests
         var calls = 0;
         var handler = new ScriptedHandler(_ => ++calls switch
         {
-            1 or 3 => Reply.NameFailure,
+            1 => Reply.NameFailure,
             2 => Reply.TemporaryNameFailure,
+            3 => Reply.Blank,
             4 => Reply.Blank,
+            5 => Reply.ConnectFailure,
             _ => Reply.Ok
         });
 
-        var snapshot = await NewClient(handler).GetQuotesAsync(StockUniverse(50), retryOnce: true);
+        var snapshot = await NewClient(handler).GetQuotesAsync(StockUniverse(50));
 
         Assert.Equal(50, snapshot.Quotes.Count);
         Assert.Empty(snapshot.MissingTickers);
-        Assert.Equal(5, calls);
+        Assert.Equal(6, calls);
     }
 
     [Fact]
@@ -540,10 +649,10 @@ public class MisIntradayFailureToleranceTests
         var broken = universe[200].Ticker;
         var handler = new ScriptedHandler(exCh => exCh.Contains($"_{broken}.", StringComparison.Ordinal) ? Reply.NameFailure : Reply.Ok);
 
-        var snapshot = await NewClient(handler).GetQuotesAsync(universe, retryOnce: true);
+        var snapshot = await NewClient(handler).GetQuotesAsync(universe);
 
         Assert.Contains(broken, snapshot.MissingTickers.Select(item => item.Ticker));
-        Assert.Equal(5, handler.CallsFor(exCh => exCh.Contains($"_{broken}.", StringComparison.Ordinal)));
+        Assert.Equal(6, handler.CallsFor(exCh => exCh.Contains($"_{broken}.", StringComparison.Ordinal)));
     }
 
     [Fact]
@@ -564,16 +673,23 @@ public class MisIntradayFailureToleranceTests
         batches.Clear();
         var client = new MisIntradayClient(new HttpClient(new ScriptedHandler(_ => Reply.NameFailure)), NullLogger<MisIntradayClient>.Instance)
         {
-            NameRetryDelays = [TimeSpan.FromMilliseconds(20)]
+            ConnectRetryDelays = [TimeSpan.FromMilliseconds(20)]
         };
         Assert.Equal(300, await client.CollectColdAsync(cold, TimeSpan.FromMilliseconds(200), batches.Add));
         Assert.Empty(batches);
     }
 
-    private sealed class StuckHandler : HttpMessageHandler
+    /// <summary>卡住不回應；有給 <paramref name="inner"/> 時，<paramref name="stuck"/> 為 true 的請求才卡住。</summary>
+    private sealed class StuckHandler(HttpMessageHandler? inner = null, Func<bool>? stuck = null)
+        : DelegatingHandler(inner ?? new HttpClientHandler())
     {
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
+            if (stuck is not null && !stuck())
+            {
+                return await base.SendAsync(request, cancellationToken);
+            }
+
             await Task.Delay(Timeout.Infinite, cancellationToken);
             throw new InvalidOperationException("不會走到這裡。");
         }
@@ -584,7 +700,7 @@ public class MisIntradayFailureToleranceTests
         NullLogger<MisIntradayClient>.Instance)
     {
         RetryDelayUnit = TimeSpan.Zero,
-        NameRetryDelays = [TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero]
+        ConnectRetryDelays = [TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero]
     };
 
     private static (Market Market, string Ticker)[] StockUniverse(int count)
@@ -596,6 +712,8 @@ public class MisIntradayFailureToleranceTests
         Ok,
         NameFailure,
         TemporaryNameFailure,
+        ConnectFailure,
+        Rejected,
         Blank
     }
 
@@ -618,6 +736,19 @@ public class MisIntradayFailureToleranceTests
             if (reply == Reply.NameFailure)
             {
                 throw new HttpRequestException(HttpRequestError.NameResolutionError, "Name or service not known");
+            }
+
+            if (reply == Reply.ConnectFailure)
+            {
+                throw new HttpRequestException(HttpRequestError.SecureConnectionError, "The SSL connection could not be established");
+            }
+
+            if (reply == Reply.Rejected)
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"rtmessage":"參數不足","rtcode":"9999"}""", Encoding.UTF8, "application/json")
+                });
             }
 
             if (reply == Reply.TemporaryNameFailure)
@@ -647,7 +778,7 @@ public class MisIntradayFailureToleranceTests
                     }
                     : new Dictionary<string, string>
                     {
-                        ["c"] = code, ["n"] = $"名稱{code}", ["ex"] = exchange, ["d"] = "20261006",
+                        ["c"] = code, ["n"] = code.StartsWith("91", StringComparison.Ordinal) ? "名稱-DR" : $"名稱{code}", ["ex"] = exchange, ["d"] = "20261006",
                         ["z"] = "10.00", ["y"] = "9.80", ["v"] = "100"
                     };
             }).ToArray();

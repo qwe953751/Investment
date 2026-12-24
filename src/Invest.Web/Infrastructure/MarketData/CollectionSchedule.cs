@@ -111,6 +111,18 @@ public static class CollectionSchedule
         return now < planned ? planned : NextRound(now, TimeSpan.FromMinutes(1));
     }
 
+    /// <summary>
+    /// 熱門股問滿這麼久就不再開始新的一批，先發布已經收到的（2026-12-24 使用者定案）。
+    /// 當天 MIS 單批常卡滿 60 秒才逾時，09:15 那輪問了 361 秒，畫面停了 11.6 分鐘。
+    /// </summary>
+    public static readonly TimeSpan HotPhaseLastStart = TimeSpan.FromSeconds(150);
+
+    /// <summary>
+    /// 熱門股最晚問到這麼久，還在等的那一批也取消、發布後最先補問。
+    /// 連續兩輪各 200 秒，加上冷門階段不到 120 秒與兩次發布約 20 秒，畫面資料最舊約 9 分鐘。
+    /// </summary>
+    public static readonly TimeSpan HotPhaseLimit = TimeSpan.FromSeconds(200);
+
     /// <summary>冷門股每輪至少分到的時間（2026-12-22 使用者定案）：太短會一直輪不到，太長會拖慢下一輪熱門股。</summary>
     public static readonly TimeSpan MinimumColdPhase = TimeSpan.FromSeconds(60);
 

@@ -372,13 +372,20 @@ internal readonly record struct IntradayHotCoverage(int Count, int Available, in
     /// <param name="quotes">補洞之後這一輪的全部報價（新鮮＋沿用）。</param>
     /// <param name="batchMissing">這一輪 MIS 整批讀取失敗的代號（補洞之前）。</param>
     /// <param name="keptFailures">只為了顯示而保留舊報價的代號（<see cref="IntradayCarryForward.KeptFailures"/>），不算有報價。</param>
+    /// <param name="staleBefore">
+    /// 報價時間早於這個時刻的不算有報價。時間到沒問到的熱門股沿用舊報價，但 MIS 一直答不出來時，
+    /// 不能把越來越舊的報價當成最新行情一直發布。
+    /// </param>
     internal static IntradayHotCoverage Measure(
         IReadOnlySet<string> hot,
         IEnumerable<IntradayQuote> quotes,
         IEnumerable<(Market Market, string Ticker)> batchMissing,
-        IReadOnlySet<string>? keptFailures = null)
+        IReadOnlySet<string>? keptFailures = null,
+        DateTimeOffset? staleBefore = null)
     {
-        var quoted = quotes.Select(quote => quote.Ticker)
+        var quoted = quotes
+            .Where(quote => staleBefore is null || quote.QuotedAt is null || quote.QuotedAt >= staleBefore)
+            .Select(quote => quote.Ticker)
             .Where(ticker => hot.Contains(ticker) && keptFailures?.Contains(ticker) != true)
             .ToHashSet(StringComparer.Ordinal);
         var missing = batchMissing.Select(item => item.Ticker).Where(hot.Contains).ToHashSet(StringComparer.Ordinal);
@@ -407,9 +414,16 @@ internal readonly record struct IntradayStockCoverage(
     int Asked = 0,
     int HotAsked = 0,
     int HotMissing = 0,
-    IntradayHotCoverage? Hot = null)
+    IntradayHotCoverage? Hot = null,
+    double? FreshTurnoverShare = null)
 {
     internal const double MinimumQuoteShare = 0.8;
+
+    /// <summary>
+    /// 量能曲線：報價夠新的個股至少要占全市場成交值這個比例（2026-12-24 使用者定案）。舊版要求檔數八成夠新，
+    /// 冷門股一慢就不寫，當天缺 40／65 輪；但那些輪次夠新的個股都占成交值 95.7% 以上，總額約只少算 0.6%（開盤初期最多約 4%）。
+    /// </summary>
+    internal const double MinimumFreshTurnoverShare = 0.95;
 
     /// <summary>熱門層整批失敗超過這個比例就通知。</summary>
     internal const double HotLossWarningShare = 0.1;
@@ -423,7 +437,12 @@ internal readonly record struct IntradayStockCoverage(
     internal int Current => Available - Carry.Expired - Carry.KeptMissing;
 
     // 過期的冷門股仍留在快照裡，但不能算成「有報價」：全市場成交額偏舊，不該寫進校準用的量能曲線。
-    internal bool HasMinimumQuotes => Requested > 0 && Current >= Math.Ceiling(Requested * MinimumQuoteShare);
+    // 有成交值比例時看比例；檔數那一關只確認清單大致齊全。
+    internal bool HasMinimumQuotes => Requested > 0
+        && (FreshTurnoverShare is { } share
+            ? share >= MinimumFreshTurnoverShare
+                && Available - Carry.KeptMissing >= Math.Ceiling(Requested * MinimumQuoteShare)
+            : Current >= Math.Ceiling(Requested * MinimumQuoteShare));
     internal bool HasExcessiveBatchLoss => Carry.Missing > AskedCount * MisIntradayClient.BatchLossWarningShare;
     internal bool HasExcessiveHotLoss => HotAsked > 0 && HotMissing > HotAsked * HotLossWarningShare;
     internal bool HasExpiredQuotes => Carry.Expired > Requested * ExpiredWarningShare;
@@ -437,5 +456,72 @@ internal readonly record struct IntradayStockCoverage(
     /// <summary>能不能發布：有熱門個股門檻就只看熱門個股；沒有（例如沒有前一日成交值也沒有持倉）才退回全市場。</summary>
     internal bool CanPublish => Hot is { Count: > 0 } hot ? hot.Passes : WholeMarketComplete;
 
-    internal bool NeedsWarning => HasExcessiveBatchLoss || HasExcessiveHotLoss || HasExpiredQuotes || !CanPublish || !WholeMarketComplete;
+    /// <summary>熱門個股超過一成沒有夠新的報價（太久沒問到、連續失敗或根本沒有）。</summary>
+    internal bool HasStaleHotQuotes => Hot is { Count: > 0 } hot && hot.Count - hot.Available > hot.Count * HotLossWarningShare;
+
+    /// <summary>
+    /// 要不要在網站亮黃色警報：只看熱門股真的缺漏（2026-12-24 使用者定案）。冷門股過期或不寫量能曲線只記在日誌
+    /// （<see cref="NeedsNotice"/>）——當天這則警報因此亮了將近四小時，等於沒有警報。
+    /// </summary>
+    internal bool NeedsWarning => HasExcessiveBatchLoss || HasExcessiveHotLoss || HasStaleHotQuotes || !CanPublish;
+
+    /// <summary>網站警報的文字：說清楚缺多少、畫面上看到的是什麼。每輪更新，訊息才不會停在幾小時前的狀況。</summary>
+    internal string DescribeWarning(DateTimeOffset localTime)
+    {
+        var parts = new List<string>();
+
+        if (HotMissing > 0)
+        {
+            parts.Add($"這一輪有 {HotMissing}/{HotAsked} 檔熱門股沒有抓到新報價");
+        }
+        else if (Carry.Missing > 0)
+        {
+            parts.Add($"這一輪有 {Carry.Missing}/{AskedCount} 檔個股沒有抓到新報價");
+        }
+
+        if (HasStaleHotQuotes && Hot is { } hot)
+        {
+            parts.Add($"{hot.Count - hot.Available}/{hot.Count} 檔熱門股沒有 {IntradayCarryForward.MaxAge.TotalMinutes:0} 分鐘內的報價");
+        }
+
+        if (parts.Count == 0)
+        {
+            parts.Add($"個股只有 {Available}/{Requested} 檔有報價");
+        }
+
+        return $"{localTime:MM/dd HH:mm} {string.Join("；", parts)}。"
+            + (CanPublish
+                ? "先顯示上一次的價格並標示時間，發布後最先補問。"
+                : "熱門股報價不足，這一輪沒有發布，網站停在上一次的內容，收集會繼續。");
+    }
+
+    /// <summary>要不要在日誌留一行說明。</summary>
+    internal bool NeedsNotice => NeedsWarning || HasExpiredQuotes || !WholeMarketComplete;
+
+    /// <summary>報價夠新的個股占全市場成交值的比例。清單上沒有報價、過期、或只供顯示的舊報價都算不夠新。</summary>
+    /// <param name="weightOf">一檔的成交值份量（<see cref="IntradayRefreshPlanner.TurnoverWeight"/>）。</param>
+    internal static double? MeasureFreshTurnover(
+        IEnumerable<string> universe,
+        IEnumerable<IntradayQuote> quotes,
+        Func<string, decimal> weightOf,
+        DateTimeOffset staleBefore,
+        IReadOnlySet<string> keptFailures)
+    {
+        var fresh = quotes
+            .Where(quote => (quote.QuotedAt is null || quote.QuotedAt >= staleBefore) && !keptFailures.Contains(quote.Ticker))
+            .Select(quote => quote.Ticker)
+            .ToHashSet(StringComparer.Ordinal);
+        var total = 0m;
+        var current = 0m;
+
+        foreach (var ticker in universe)
+        {
+            var weight = weightOf(ticker);
+            total += weight;
+            current += fresh.Contains(ticker) ? weight : 0m;
+        }
+
+        // 完全沒有成交值可以比（讀不到前一交易日、今天也還沒成交）時退回看檔數。
+        return total > 0m ? (double)(current / total) : null;
+    }
 }

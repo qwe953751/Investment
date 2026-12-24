@@ -1,7 +1,7 @@
 namespace Invest.Web.Infrastructure.MarketData.Intraday;
 
 /// <summary>
-/// 收集器執行中發出的黃色警報：狀態改變才寫資料庫，寫失敗 10 分鐘後再試，
+/// 收集器執行中發出的黃色警報：狀態或內容改變才寫資料庫，寫失敗 10 分鐘後再試，
 /// 任何錯誤都不影響收集（只有外層要求停止時才往外丟）。
 /// </summary>
 internal sealed class IntradayCollectorAlert(
@@ -9,13 +9,14 @@ internal sealed class IntradayCollectorAlert(
     Func<string, CancellationToken, Task> raise,
     Func<CancellationToken, Task> resolve)
 {
-    private bool? open;
+    private bool known;
+    private string? current;
     private DateTimeOffset retryAt = DateTimeOffset.MinValue;
 
-    /// <summary><paramref name="warning"/> 有內容就發出警報，null 就把它消掉。</summary>
+    /// <summary><paramref name="warning"/> 有內容就發出警報（內容變了就更新同一則），null 就把它消掉。</summary>
     public async Task UpdateAsync(string? warning, CancellationToken cancellationToken)
     {
-        if (open == (warning is not null) || DateTimeOffset.UtcNow < retryAt)
+        if ((known && current == warning) || DateTimeOffset.UtcNow < retryAt)
         {
             return;
         }
@@ -26,7 +27,8 @@ internal sealed class IntradayCollectorAlert(
         try
         {
             await (warning is null ? resolve(timeout.Token) : raise(warning, timeout.Token));
-            open = warning is not null;
+            known = true;
+            current = warning;
         }
         catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {

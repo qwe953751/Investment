@@ -1,4 +1,5 @@
 using Invest.Web.Domain.Stocks;
+using Invest.Web.Features.TradingValueRanking.Services;
 
 namespace Invest.Web.Infrastructure.MarketData.Intraday;
 
@@ -23,9 +24,15 @@ namespace Invest.Web.Infrastructure.MarketData.Intraday;
 /// ETF 前 <see cref="HotEtfCount"/> 名、全部六碼 TDR、<b>所有使用者資產持有的標的</b>、
 /// 漲跌幅達 ±<see cref="PromoteChangePercent"/>% 的標的（最多 <see cref="PromotedLimit"/> 檔），
 /// 以及上次問了卻沒有報價的代號（多半停牌，確認之前每輪都問；最多 <see cref="AbsentLimit"/> 檔）。</description></item>
-/// <item><description>MIS 變慢時（<see cref="ObserveSpeed"/>）熱門層縮小成個股與 ETF 合計成交值前 <see cref="SlowHotCount"/> 名
-/// 加所有持倉，其餘改由冷門輪流問。畫面資料最舊約等於連續兩輪熱門股的時間，只有少問才快得起來
-/// （2026-12-23 使用者定案）。</description></item>
+/// <item><description>MIS 變慢時（<see cref="ObserveSpeed"/>）熱門層縮小，畫面資料才快得起來（2026-12-23 使用者定案）：
+/// 個股與 ETF 合計成交值前 <see cref="SlowEveryRoundCount"/> 名加所有持倉每輪都問；個股前 <see cref="HotStockCount"/> 名與
+/// ETF 前 <see cref="HotEtfCount"/> 名裡的其他檔，每輪挑最久沒更新的一部分輪流問（2026-12-24 使用者定案）。
+/// 前一天的版本只留前 300 名、其餘丟進冷門隊伍，結果 24 檔個股與 75 檔 ETF 停在開盤前的報價將近一小時。</description></item>
+/// <item><description><see cref="PreviousDayHotUntil"/> 起只用今天的成交值重選熱門股（2026-12-24 使用者定案）。為了到時每一檔可能變熱門的都有
+/// 今天的成交值，開盤後第一圈冷門股照前一交易日的名次問，不照代號：當天新進前段的 24 檔個股昨天都在 524 名內、
+/// 14 檔 ETF 都在 213 名內，照代號問卻要將近一小時才輪到。</description></item>
+/// <item><description>發布前問熱門股有時間上限（<see cref="CollectionSchedule.HotPhaseLastStart"/>）：時間到就先發布，
+/// 沒問到的發布後最先補，下一輪也排在最前面（2026-12-24 使用者定案）。</description></item>
 /// <item><description>當天已確認停牌的標的（<see cref="ConfirmSuspended"/>）不再查詢，停牌名單沿用（同日使用者定案）。</description></item>
 /// <item><description>冷門層放在 <see cref="IntradayRefreshPlan.Cold"/>，由舊到新排好。問多久由實際時鐘決定
 /// （<see cref="CollectionSchedule.ColdPhaseEnd"/>：用完這一輪剩下的時間，至少 60 秒），不靠預估速度。
@@ -47,8 +54,18 @@ public sealed class IntradayRefreshPlanner(bool enabled)
     public const int PromotedLimit = 100;
     public const int AbsentLimit = 80;
 
-    /// <summary>MIS 變慢時，熱門層只留個股與 ETF 合計成交值前幾名（持倉另加）。</summary>
-    public const int SlowHotCount = 300;
+    /// <summary>MIS 變慢時，個股與 ETF 合計成交值前幾名仍然每輪都問（持倉另加）。</summary>
+    public const int SlowEveryRoundCount = 150;
+
+    /// <summary>
+    /// MIS 變慢時每輪問幾檔個股、幾檔 ETF（含每輪都問的）：五批加一批，每批 50 檔。
+    /// 用 2026-12-24 的速度與逾時重跑選出來的：總量比原本的七批少，被縮掉的標的最舊從約 52 分鐘降到 19 分鐘以內，冷門股不變慢。
+    /// </summary>
+    public const int SlowStockCount = 250;
+    public const int SlowEtfCount = 50;
+
+    /// <summary>每輪都問的（主要是持倉）變多時，輪流的那一份每種至少還有這麼多檔，才不會輪不到。</summary>
+    public const int SlowRotationMinimum = 50;
 
     /// <summary>
     /// 每秒低於幾檔算變慢、回到幾檔以上才恢復；兩個值不同，名單才不會每輪來回切換。
@@ -89,6 +106,17 @@ public sealed class IntradayRefreshPlanner(bool enabled)
     /// 光看今天會漏掉大型股。
     /// </summary>
     public static readonly TimeOnly PreviousDayHotUntil = new(9, 30);
+
+    /// <summary>
+    /// 09:30 起，名次剛好在熱門外面的（個股到這一名、ETF 到這一名）超過 <see cref="NearHotMaxAge"/> 沒更新，就排在其他冷門股前面。
+    /// 熱門名單每輪都重選，但名次只有問到才會變；不先問這一段，後來才升上來的要等一整圈（約一小時）才會被發現。
+    /// </summary>
+    public const int NearHotStockCount = 400;
+    public const int NearHotEtfCount = 150;
+    public static readonly TimeSpan NearHotMaxAge = TimeSpan.FromMinutes(15);
+
+    /// <summary>換算全天成交值時，已過比例至少當成 5%（約 09:03）；剛開盤的比例接近 0，除下去會把一兩筆成交放大成前幾名。</summary>
+    private const double MinimumElapsedShare = 0.05;
 
     /// <summary>從來沒問過的代號的年齡（換棒後第一輪、清單新增）。</summary>
     private static readonly TimeSpan NeverAsked = TimeSpan.MaxValue / 2;
@@ -202,7 +230,7 @@ public sealed class IntradayRefreshPlanner(bool enabled)
 
         var includePreviousDay = clock < PreviousDayHotUntil;
         var coreStocks = slow
-            ? SlowCoreStocks(stocks, etfs, holdings, includePreviousDay)
+            ? []
             : CoreHotStocks(stocks, holdings, includePreviousDay);
         var hot = slow
             ? SlowTop(stocks, etfs, includePreviousDay)
@@ -218,7 +246,15 @@ public sealed class IntradayRefreshPlanner(bool enabled)
             }
         }
 
-        if (!slow)
+        if (slow)
+        {
+            AddSlowRotation(hot, stocks, HotStockCount, SlowStockCount, includePreviousDay);
+            AddSlowRotation(hot, etfs, HotEtfCount, SlowEtfCount, includePreviousDay);
+
+            // 發布門檻的分母只能是這一輪真的要問的個股。
+            coreStocks = stocks.Select(item => item.Ticker).Where(hot.Contains).ToHashSet(StringComparer.Ordinal);
+        }
+        else
         {
             AddNormalHot(hot, all, etfs, tdrs, includePreviousDay);
         }
@@ -240,10 +276,26 @@ public sealed class IntradayRefreshPlanner(bool enabled)
         }
 
         var closingFrom = ClosingCutoff(capturedAt);
+        // 開盤後還沒問過的都算同時排隊，照前一交易日的名次先問：09:30 起只看今天的成交值，沒問過的今天成交值是 0，選不進熱門。
+        var sessionOpen = new DateTimeOffset(DateOnly.FromDateTime(capturedAt.DateTime).ToDateTime(TieredFrom), capturedAt.Offset);
+        var firstLap = FirstLapOrder(stocks, HotStockCount).Concat(FirstLapOrder(etfs, HotEtfCount))
+            .GroupBy(item => item.Key, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.Min(item => item.Value), StringComparer.Ordinal);
+        // 名次剛好在熱門外面的先補：差幾名就會變熱門，等一整圈冷門股才重問，名次升上來也不會知道。
+        var nearHot = new HashSet<string>(StringComparer.Ordinal);
+
+        if (!includePreviousDay && !closing)
+        {
+            AddTopByTurnover(nearHot, stocks, NearHotStockCount, TodayTurnover);
+            AddTopByTurnover(nearHot, etfs, NearHotEtfCount, TodayTurnover);
+        }
+
         // 過了補收盤價的期限就不再開新的冷門階段，這一輪只把手上的發布出去。
         var cold = (clock >= ClosingDeadline ? [] : others)
             .Where(item => !closing || !ServedSince(item.Ticker, closingFrom))
-            .OrderBy(item => QueuedSince(item.Ticker, capturedAt))
+            .OrderBy(item => nearHot.Contains(item.Ticker) && capturedAt - QueuedSince(item.Ticker, capturedAt) >= NearHotMaxAge ? 0 : 1)
+            .ThenBy(item => QueuedSince(item.Ticker, capturedAt) is var queued && queued < sessionOpen ? sessionOpen : queued)
+            .ThenBy(item => firstLap.GetValueOrDefault(item.Ticker, double.MaxValue))
             .ThenBy(item => item.Ticker, StringComparer.Ordinal)
             .ToArray();
         IReadOnlyList<(Market Market, string Ticker)> Hot(IReadOnlyList<(Market Market, string Ticker)> list)
@@ -251,7 +303,8 @@ public sealed class IntradayRefreshPlanner(bool enabled)
 
         return new IntradayRefreshPlan(
             Full: false,
-            Reason: (closing ? "收盤" : "分層") + (slow ? $"，MIS 變慢只問前 {SlowHotCount} 名與持倉" : string.Empty),
+            Reason: (closing ? "收盤" : "分層")
+                + (slow ? $"，MIS 變慢只問前 {SlowEveryRoundCount} 名與持倉，其他熱門股輪流" : string.Empty),
             Stocks: Hot(stocks),
             Etfs: Hot(etfs),
             Tdrs: Hot(tdrs),
@@ -262,7 +315,11 @@ public sealed class IntradayRefreshPlanner(bool enabled)
                 .Select(item => Age(item.Ticker, capturedAt))
                 .DefaultIfEmpty(TimeSpan.Zero)
                 .Max(),
-            CoreStocks: coreStocks);
+            CoreStocks: coreStocks)
+        {
+            // 最久沒更新的先問：上一輪時間到沒問完的，這一輪就排在最前面。
+            Hot = [.. all.Where(item => hot.Contains(item.Ticker)).OrderBy(item => LastServed(item.Ticker))]
+        };
     }
 
     /// <summary>平常的熱門層，除了核心個股與持倉以外的部分：ETF 前段、六碼 TDR、大漲大跌、還沒確認停牌的。</summary>
@@ -310,24 +367,41 @@ public sealed class IntradayRefreshPlanner(bool enabled)
         bool includePreviousDay)
     {
         var top = new HashSet<string>(StringComparer.Ordinal);
-        AddTopByTurnover(top, [.. stocks, .. etfs], SlowHotCount, ticker => includePreviousDay || !states.ContainsKey(ticker)
-            ? Math.Max(TodayTurnover(ticker), PreviousDayTurnover(ticker))
-            : TodayTurnover(ticker));
+        AddTopByTurnover(top, [.. stocks, .. etfs], SlowEveryRoundCount, ticker => SlowTurnover(ticker, includePreviousDay));
         return top;
     }
 
-    // 變慢時的發布門檻分母：縮小後的名單裡的個股，加上持倉個股。沒問的不能算進分母。
-    private HashSet<string> SlowCoreStocks(
-        IReadOnlyList<(Market Market, string Ticker)> stocks,
-        IReadOnlyList<(Market Market, string Ticker)> etfs,
-        IReadOnlySet<string> holdings,
+    private decimal SlowTurnover(string ticker, bool includePreviousDay)
+        => includePreviousDay || !states.ContainsKey(ticker) ? TurnoverWeight(ticker) : TodayTurnover(ticker);
+
+    // MIS 變慢時輪流的那一份：平常每輪都問的前段裡，還沒排進這一輪的挑最久沒更新的，補到這一種的名額。
+    private void AddSlowRotation(
+        HashSet<string> hot,
+        IReadOnlyList<(Market Market, string Ticker)> list,
+        int top,
+        int quota,
         bool includePreviousDay)
     {
-        var top = SlowTop(stocks, etfs, includePreviousDay);
-        return stocks.Select(item => item.Ticker)
-            .Where(ticker => top.Contains(ticker) || holdings.Contains(ticker))
-            .ToHashSet(StringComparer.Ordinal);
+        var pool = new HashSet<string>(StringComparer.Ordinal);
+        AddTopByTurnover(pool, list, top, ticker => SlowTurnover(ticker, includePreviousDay));
+        var room = Math.Max(SlowRotationMinimum, quota - list.Count(item => hot.Contains(item.Ticker)));
+
+        foreach (var ticker in list
+            .Select(item => item.Ticker)
+            .Where(ticker => pool.Contains(ticker) && !hot.Contains(ticker))
+            .OrderBy(LastServed)
+            .Take(room)
+            .ToArray())
+        {
+            hot.Add(ticker);
+        }
     }
+
+    /// <summary>
+    /// 一檔的成交值份量：今天與前一交易日較大的那個。今天的累計值要問到才會更新，
+    /// 只看今天的話，從開盤前就沒更新的股票份量會是 0，看不出漏了什麼。
+    /// </summary>
+    public decimal TurnoverWeight(string ticker) => Math.Max(TodayTurnover(ticker), PreviousDayTurnover(ticker));
 
     /// <summary>
     /// 熱門個股的核心：今天成交值前 <see cref="HotStockCount"/> 名、所有使用者持倉；
@@ -536,19 +610,38 @@ public sealed class IntradayRefreshPlanner(bool enabled)
     private bool ServedSince(string ticker, DateTimeOffset from)
         => states.TryGetValue(ticker, out var state) && state.LastServedAt >= from;
 
+    private DateTimeOffset LastServed(string ticker)
+        => states.TryGetValue(ticker, out var state) ? state.LastServedAt : DateTimeOffset.MinValue;
+
     private TimeSpan Age(string ticker, DateTimeOffset now)
         => states.TryGetValue(ticker, out var state) ? now - state.LastServedAt : NeverAsked;
 
     // 冷門股的排隊順位：最後問到的時間。剛失敗的暫時算剛問過，才不會每輪都排第一、擋住其他冷門股。
     private DateTimeOffset QueuedSince(string ticker, DateTimeOffset now)
     {
-        var served = states.TryGetValue(ticker, out var state) ? state.LastServedAt : DateTimeOffset.MinValue;
+        var served = LastServed(ticker);
         return failedAt.TryGetValue(ticker, out var failed) && failed > served && now - failed < FailedRetryAfter
             ? failed
             : served;
     }
 
-    private decimal TodayTurnover(string ticker) => states.TryGetValue(ticker, out var state) ? state.Turnover : 0m;
+    /// <summary>
+    /// 今天的成交值，依問到的時刻換算成全天（<see cref="IntradayTurnoverCalibration.Fallback"/>）。
+    /// 09:10 問到的累計值不能直接跟 10:00 問到的比，否則越久沒問的名次越低、越輪不到。只用來排名次，不顯示也不寫入。
+    /// </summary>
+    private decimal TodayTurnover(string ticker)
+        => states.TryGetValue(ticker, out var state)
+            ? state.Turnover / (decimal)Math.Max(MinimumElapsedShare, IntradayTurnoverCalibration.Fallback.FractionAt(
+                TimeOnly.FromDateTime(state.LastServedAt.ToOffset(TaipeiOffset).DateTime)))
+            : 0m;
+
+    // 前一交易日名次除以這一種的熱門名額：個股第 450 名與 ETF 第 150 名一樣接近前段，排在一起。
+    private IEnumerable<KeyValuePair<string, double>> FirstLapOrder(
+        IReadOnlyList<(Market Market, string Ticker)> list, int hotCount)
+        => list
+            .Where(item => PreviousDayTurnover(item.Ticker) > 0)
+            .OrderByDescending(item => PreviousDayTurnover(item.Ticker))
+            .Select((item, index) => KeyValuePair.Create(item.Ticker, (index + 1d) / hotCount));
 
     private decimal PreviousDayTurnover(string ticker) => previousDayTurnover.GetValueOrDefault(ticker);
 
@@ -591,6 +684,9 @@ public sealed record IntradayRefreshPlan(
     TimeSpan OldestColdAge = default,
     IReadOnlySet<string>? CoreStocks = null)
 {
+    /// <summary>分層輪發布前要問的代號，三種混在一起、最久沒更新的在前；全問時是空的。</summary>
+    public IReadOnlyList<IntradayColdTicker> Hot { get; init; } = [];
+
     /// <summary>發布前要問幾檔。</summary>
     public int Total => Stocks.Count + Etfs.Count + Tdrs.Count;
 
@@ -601,23 +697,26 @@ public sealed record IntradayRefreshPlan(
         string reason)
         => new(true, reason, stocks, etfs, tdrs, []);
 
-    /// <summary>發布之後要問的代號：這一輪沒讀到的熱門股先補（下一輪才不會變成連續失敗），再來才是冷門股。</summary>
-    public IReadOnlyList<IntradayColdTicker> AfterPublish(IReadOnlySet<string> failed)
-    {
-        IEnumerable<IntradayColdTicker> Retry(IReadOnlyList<(Market Market, string Ticker)> list, StockKind kind)
-            => list.Where(item => failed.Contains(item.Ticker))
-                .Select(item => new IntradayColdTicker(item.Market, item.Ticker, kind));
-
-        return
+    /// <summary>
+    /// 發布之後要問的代號：熱門股先補，再來才是冷門股。時間到沒問到的（<paramref name="unasked"/>）排在讀取失敗的前面，
+    /// 剛失敗的那批很可能再卡滿一次逾時。
+    /// </summary>
+    public IReadOnlyList<IntradayColdTicker> AfterPublish(IReadOnlySet<string> failed, IReadOnlySet<string>? unasked = null)
+        =>
         [
-            .. Retry(Stocks, StockKind.CommonStock),
-            .. Retry(Etfs, StockKind.Etf),
-            .. Retry(Tdrs, StockKind.Tdr),
+            .. Hot.Where(item => unasked?.Contains(item.Ticker) == true),
+            .. Hot.Where(item => failed.Contains(item.Ticker) && unasked?.Contains(item.Ticker) != true),
             .. Cold
         ];
-    }
+
+    /// <summary>這一路實際問了誰：扣掉時間到沒問到的。</summary>
+    public static IReadOnlyList<(Market Market, string Ticker)> Asked(
+        IReadOnlyList<(Market Market, string Ticker)> list, IReadOnlySet<string> unasked)
+        => unasked.Count == 0 ? list : [.. list.Where(item => !unasked.Contains(item.Ticker))];
 
     /// <summary>給補洞用的「這一路實際問了誰」；全問時為 null（整群都問了）。</summary>
-    public IReadOnlySet<string>? Requested(IReadOnlyList<(Market Market, string Ticker)> list)
-        => Full ? null : list.Select(item => item.Ticker).ToHashSet(StringComparer.Ordinal);
+    public IReadOnlySet<string>? Requested(
+        IReadOnlyList<(Market Market, string Ticker)> list, IReadOnlySet<string>? unasked = null)
+        => Full ? null : list.Select(item => item.Ticker).Where(ticker => unasked?.Contains(ticker) != true)
+            .ToHashSet(StringComparer.Ordinal);
 }
