@@ -33,7 +33,8 @@ const VALID_STANCES = new Set(['偏多', '偏空', '待驗證', '中性']);
 // 總預算控制在 115 秒內，連同前端往返確保在 2 分鐘內產出結果。
 // 實測 gemini-4-hydrogen 與 gemini-3.8-flash 在免費層長期 503 且單次可拖延 30~42 秒；
 // 改以同世代衍生的高吞吐 gemini-4-helium（MEDIUM → LOW）與 gemini-helium 為首選主力，
-// 遇瞬間 503 快速退避重試並保留 gemini-4-hydrogen 作為最後備援，兼顧 25~70 秒極速與 NotebookLM 級深度。
+// 遇瞬間 503 快速退避重試，兼顧 25~70 秒極速與 NotebookLM 級深度。
+// 只使用 Helium 系列：gemini-4-hydrogen 的分析品質不符需求，2026-12-24 起不再作為備援；全部失敗就回報錯誤。
 const TOTAL_GEMINI_BUDGET_MS = 115_000;
 const GEMINI_OVERLOAD_BACKOFF_MS = 1_500;
 const MIN_GEMINI_RETRY_BUDGET_MS = 15_000;
@@ -43,8 +44,7 @@ const GEMINI_ANALYSIS_LADDER = [
     { model: 'gemini-4-helium', thinkingLevel: 'MEDIUM', maxAttemptMs: 74_000, minRemainingMs: 68_000 },
     { model: 'gemini-4-helium', thinkingLevel: 'LOW', maxAttemptMs: 42_000, minRemainingMs: 18_000 },
     { model: 'gemini-helium', thinkingLevel: 'LOW', maxAttemptMs: 42_000, minRemainingMs: 18_000 },
-    { model: 'gemini-4-helium', thinkingLevel: 'LOW', maxAttemptMs: 42_000, minRemainingMs: 18_000 },
-    { model: 'gemini-4-hydrogen', thinkingLevel: 'MEDIUM', maxAttemptMs: 40_000, minRemainingMs: 35_000 }
+    { model: 'gemini-4-helium', thinkingLevel: 'LOW', maxAttemptMs: 42_000, minRemainingMs: 18_000 }
 ];
 
 const PODCAST_PROMPT_KEY = 'gooaye';

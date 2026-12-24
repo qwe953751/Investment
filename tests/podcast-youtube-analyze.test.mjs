@@ -458,7 +458,16 @@ test('Edge Function reports 503 when every ladder step is overloaded and restore
     assert.equal(overResp.status, 503);
     const overData = await overResp.json();
     assert.equal(overData.error, 'gemini_overloaded');
-    assert.equal(overData.diagnostics.attempts.length, 5);
+    // 只用 Helium 系列：全部過載時直接回報 503，不改用 gemini-4-hydrogen（2026-12-24 移除）。
+    assert.deepEqual(
+        overData.diagnostics.attempts.map(a => [a.model, a.thinkingLevel]),
+        [
+            ['gemini-4-helium', 'MEDIUM'],
+            ['gemini-4-helium', 'LOW'],
+            ['gemini-helium', 'LOW'],
+            ['gemini-4-helium', 'LOW']
+        ]
+    );
 
     const flattened = '### 1. 【核心主題與市場背景】 ' + '背景內容詳述。'.repeat(25)
         + ' ### 2. 【主要論點與邏輯推演】 ' + '論點推演詳述。'.repeat(25)
