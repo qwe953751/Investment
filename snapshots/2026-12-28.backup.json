@@ -1,27 +1,27 @@
 {
   "schemaVersion": 2,
-  "date": "2026-12-21",
-  "createdAt": "2026-12-21T10:51:44.780210+00:00",
+  "date": "2026-12-28",
+  "createdAt": "2026-12-28T10:53:32.057639+00:00",
   "publicRows": {
-    "asset_account_value_snapshots": 458,
+    "asset_account_value_snapshots": 483,
     "asset_accounts": 5,
     "asset_annual_snapshots": 3,
     "asset_cash_flows": 10,
     "asset_holdings": 44,
-    "asset_operation_rows": 24,
+    "asset_operation_rows": 25,
     "asset_operation_settings": 1,
     "asset_owners": 2,
-    "asset_value_snapshots": 192,
-    "exchange_rates": 76,
-    "heartbeat": 136,
-    "intraday_curve": 8093,
-    "market_flags": 39,
-    "notes": 77,
+    "asset_value_snapshots": 202,
+    "exchange_rates": 80,
+    "heartbeat": 141,
+    "intraday_curve": 8323,
+    "market_flags": 36,
+    "notes": 78,
     "podcast_prompts": 1,
-    "podcast_sources": 7,
-    "schema_migrations": 81,
-    "securities": 2817,
-    "site_alerts": 117,
+    "podcast_sources": 34,
+    "schema_migrations": 83,
+    "securities": 2819,
+    "site_alerts": 125,
     "site_permission_version": 1,
     "topic_edits": 6,
     "topic_source": 2,
@@ -30,27 +30,27 @@
   "protectedRows": {
     "access_share_links": 8,
     "asset_operation_group_columns": 48,
-    "asset_operation_snapshots": 108,
-    "asset_operation_sync_operations": 97,
+    "asset_operation_snapshots": 116,
+    "asset_operation_sync_operations": 106,
     "asset_operation_sync_state": 1,
-    "ocr_evaluations": 43,
-    "ocr_jobs": 388,
+    "ocr_evaluations": 44,
+    "ocr_jobs": 405,
     "ocr_user_routing": 2,
     "ocr_workers": 2,
     "asset_performance_valuations": 0,
-    "asset_stock_review": 21
+    "asset_stock_review": 44
   },
   "files": {
-    "2026-12-21.backup.cms": {
-      "sha256": "64fb3f34d3fca1bbf18e9ad51e21a91cb2331b83d318fdc73a97db622cf54c81",
-      "bytes": 563571
+    "2026-12-28.backup.cms": {
+      "sha256": "dd6081e32deb13f22168effa2f16ace0e1aeed5a2d553e969266763c351b20c3",
+      "bytes": 811572
     }
   },
   "materialEvents": {
-    "file": "2026-12-21.json.gz.cms",
-    "sha256": "658068aa281a7f6ee20d738928cdbfe783b7a646d9383365ca1b281591e0c878",
-    "chainFiles": 32,
-    "rows": 20440
+    "file": "2026-12-28.json.gz.cms",
+    "sha256": "2f3b1678c00ef334a8a3c9a69421f3a69070d2f1e340c917bec2d1c0ab5ffe52",
+    "chainFiles": 37,
+    "rows": 21805
   },
   "omitted": [
     "daily_quotes",
