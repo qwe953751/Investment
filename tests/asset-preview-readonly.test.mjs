@@ -36,7 +36,8 @@ test('舊版出入金開關切換兩種曲線口徑，補登仍按入帳日計�
     const valuation = (date, value) => ({ account_id: 'a', valuation_date: date, net_value_twd: value });
     const context = {
         assetPerformanceValuationRows: [], assetTrendMode: 'assets', assetCashFlowAdjusted: true,
-        assetAnnualSnapshotRows: [{ accountId: 'a', ownerId: '', snapshotYear: 2025 }],
+        assetAnnualSnapshotRows: [{ accountId: 'a', ownerId: '', snapshotYear: 2025, totalAssets: 1000 }],
+        assetAccountValueSnapshotRows: [], assetAccountValueSnapshotsAvailable: true,
         assetTrendPeriodByKey: new Map(), ASSET_DEFAULT_TREND_PERIOD: '3M',
         assetCashFlowAvailable: true, TAIPEI_DATE: { format: () => '2026-11-17' },
         assetTrendRowsForPeriod: rows => rows,

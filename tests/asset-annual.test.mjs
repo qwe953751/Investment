@@ -315,11 +315,11 @@ test('美股年度輸入使用 USD，寫入年度表前換算成 TWD', () => {
     const addForm = functionSource('makeAssetAnnualPreviewAddForm');
     const editValue = functionSource('makeAssetAnnualPreviewTotalValue');
     assert.match(addForm, /總資產（\$\{currency\}）/);
-    assert.match(addForm, /assetNativeToTwd\(totalAssetsNative, view\.market\)/);
+    assert.match(addForm, /assetNativeToTwd\(totalAssetsNative, view\.market, assetYearEndUsdTwdRate\(year\)\)/);
     assert.match(addForm, /assetAnnualPreviewFundingCostFor\(view, year\)/);
     assert.doesNotMatch(addForm, /assetNativeToTwd\(costNative, view\.market\)/);
     assert.match(addForm, /Math\.round\(totalAssetsTwd\), Math\.round\(costTwd\)/);
-    assert.match(editValue, /assetTwdToNative\(row\.totalAssets, view\.market\)/);
+    assert.match(editValue, /assetTwdToNative\(row\.totalAssets, view\.market, yearEndRate\)/);
 });
 
 test('Dashboard 帳戶表以資產總值減入金成本顯示總獲利', () => {

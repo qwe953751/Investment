@@ -11261,6 +11261,7 @@ let assetsBusy = false;
 let lastAssetsLoadedAt = 0;
 let assetSelectedOwnerId = '';
 let assetLatestUsdTwdRate = null;
+let assetYearEndUsdTwdRates = null;
 let assetLatestUsQuotes = new Map();
 let assetTickerQuotes = new Map();
 let assetHoldingsMarket = '台股';
@@ -11372,7 +11373,7 @@ function assetSignedCurrencyForMarket(value, market) {
     return assetSignedCurrency(value, market === '美股' ? 'USD' : 'TWD');
 }
 
-function assetNativeToTwd(value, market) {
+function assetNativeToTwd(value, market, usdTwdRate = assetLatestUsdTwdRate) {
     const amount = assetNumber(value);
 
     if (amount === null) {
@@ -11383,12 +11384,12 @@ function assetNativeToTwd(value, market) {
         return amount;
     }
 
-    return assetLatestUsdTwdRate === null
+    return usdTwdRate === null
         ? null
-        : amount * assetLatestUsdTwdRate.rate;
+        : amount * usdTwdRate.rate;
 }
 
-function assetTwdToNative(value, market) {
+function assetTwdToNative(value, market, usdTwdRate = assetLatestUsdTwdRate) {
     const amount = assetNumber(value);
 
     if (amount === null) {
@@ -11399,8 +11400,19 @@ function assetTwdToNative(value, market) {
         return amount;
     }
 
-    const rate = assetNumber(assetLatestUsdTwdRate?.rate);
+    const rate = assetNumber(usdTwdRate?.rate);
     return rate === null || rate <= 0 ? null : amount / rate;
+}
+
+// 歷史年度用該年底的匯率換算：取 12/31 以前最近一筆，最多往回找 10 天。
+// 找不到就回 null，不拿目前匯率代替，否則同一筆年底資產會隨輸入日期改變。
+function assetYearEndUsdTwdRate(year) {
+    const first = `${year}-12-22`;
+    const last = `${year}-12-31`;
+
+    return (assetYearEndUsdTwdRates ?? [])
+        .filter(row => row.date >= first && row.date <= last)
+        .at(-1) ?? null;
 }
 
 function assetChangePercent(current, previous) {
@@ -11597,7 +11609,7 @@ function assetTrendRowsForPeriod(rows, period = ASSET_DEFAULT_TREND_PERIOD) {
 }
 
 async function loadAssets() {
-    const [owners, accounts, holdings, cashFlows, valueSnapshots, accountValueSnapshots, annualSnapshots, exchangeRates, usQuotes, performanceValuations]
+    const [owners, accounts, holdings, cashFlows, valueSnapshots, accountValueSnapshots, annualSnapshots, exchangeRates, usQuotes, performanceValuations, yearEndRates]
         = await Promise.all([
         fetchAllRows(
             ASSET_OWNERS_TABLE,
@@ -11631,11 +11643,14 @@ async function loadAssets() {
         fetchAssetLatestUsQuotes().catch(() => undefined),
         loginTier === 'admin' ? fetchAuthenticatedAllRows(
             'asset_performance_valuations', 'account_id,valuation_date,net_value_twd',
-            '&order=valuation_date.asc,account_id.asc').catch(() => null) : null
+            '&order=valuation_date.asc,account_id.asc').catch(() => null) : null,
+        // 過去年度的匯率不會再變，每次開頁讀一次就好，不跟著每分鐘的資產更新重抓。
+        assetYearEndUsdTwdRates ?? fetchAssetYearEndUsdTwdRates().catch(() => null)
     ]);
 
     return {
         performanceValuations,
+        yearEndRates,
         owners: owners.map(row => ({
             id: String(row.id),
             name: typeof row.name === 'string' ? row.name : '',
@@ -12107,6 +12122,18 @@ async function fetchAssetLatestUsdTwdRate() {
         : null;
 }
 
+async function fetchAssetYearEndUsdTwdRates() {
+    const currentYear = Number(TAIPEI_DATE.format(new Date()).slice(0, 4));
+    const rows = await fetchAllRows(
+        ASSET_EXCHANGE_RATES_TABLE,
+        'rate_date,rate',
+        `&base_currency=eq.USD&quote_currency=eq.TWD&rate_date=lt.${currentYear}-01-01&order=rate_date.asc`);
+
+    return rows
+        .map(row => ({ date: String(row.rate_date ?? ''), rate: assetNumber(row.rate) }))
+        .filter(row => row.rate !== null && row.rate > 0);
+}
+
 // 失敗也記一次時間，否則連不上資料庫時每一格 tick 都會再試一遍。
 // 失敗時刻意保留上一次讀到的東西：畫面不該因為一次讀取失敗就整個清空。
 async function refreshAssets() {
@@ -12139,6 +12166,7 @@ async function refreshAssets() {
         assetAccountValueSnapshotsAvailable = data.accountValueSnapshots !== null;
         assetAnnualSnapshotRows = data.annualSnapshots ?? [];
         assetAnnualSnapshotsAvailable = data.annualSnapshots !== null;
+        assetYearEndUsdTwdRates = data.yearEndRates;
 
         if (data.exchangeRate !== undefined) {
             assetLatestUsdTwdRate = data.exchangeRate;
@@ -12741,16 +12769,23 @@ function assetAnnualPreviewReturn(rows, index) {
     return rows[index]?.assetPerformanceResult?.percent ?? null;
 }
 
-function assetAnnualPreviewTrendClass(value) {
+// 百分比只顯示一位小數。四捨五入後是 0 就當持平，不留「-0.0%」與漲跌色。
+function assetAnnualPreviewRoundedPercent(value) {
     const amount = assetNumber(value);
+
+    return amount === null ? null : Number(amount.toFixed(1)) || 0;
+}
+
+function assetAnnualPreviewTrendClass(value) {
+    const amount = assetAnnualPreviewRoundedPercent(value);
 
     return amount === null ? '' : amount > 0 ? 'positive' : amount < 0 ? 'negative' : 'unchanged';
 }
 
 function assetAnnualPreviewPercentText(value) {
-    const amount = assetNumber(value);
+    const amount = assetAnnualPreviewRoundedPercent(value);
 
-    return amount === null ? '—' : `${amount >= 0 ? '+' : ''}${amount.toFixed(1)}%`;
+    return amount === null ? '—' : `${amount > 0 ? '+' : ''}${amount.toFixed(1)}%`;
 }
 
 function makeAssetAnnualPreviewMetric(rows) {
@@ -12830,9 +12865,13 @@ function makeAssetAnnualPreviewAddForm(view, rows) {
     title.textContent = '新增歷史年度';
     const hint = document.createElement('span');
     const currency = view.market === '美股' ? 'USD' : 'TWD';
-    hint.textContent = currency === 'USD'
-        ? `只能新增 ${currentYear} 年以前的完整年度資料；金額以 USD 輸入，儲存時依目前匯率換算成台幣。`
-        : `只能新增 ${currentYear} 年以前的完整年度資料。`;
+    const updateHint = year => {
+        const rate = currency === 'USD' && year !== null ? assetYearEndUsdTwdRate(year) : null;
+        const conversion = currency !== 'USD' || year === null ? ''
+            : rate === null ? `缺少 ${year} 年底的官方美元匯率，暫時無法新增這一年。`
+                : `金額以 USD 輸入，儲存時依 ${rate.date.replaceAll('-', '/')} 匯率 ${rate.rate} 換算成台幣。`;
+        hint.textContent = `只能新增 ${currentYear} 年以前的完整年度資料。${conversion}`;
+    };
     form.append(title, hint);
 
     const fields = document.createElement('div');
@@ -12857,6 +12896,7 @@ function makeAssetAnnualPreviewAddForm(view, rows) {
         const costTwd = year === null ? null : assetAnnualPreviewFundingCostFor(view, year);
         costInput.value = costNative === null ? '—' : assetCurrency(costNative, currency);
         costInput.setAttribute('aria-invalid', String(costTwd === null));
+        updateHint(year);
     };
     yearInput.addEventListener('input', updateCost);
     yearInput.addEventListener('change', updateCost);
@@ -12881,9 +12921,11 @@ function makeAssetAnnualPreviewAddForm(view, rows) {
         const totalAssetsNative = assetNumber(totalInput.value);
         const totalAssetsTwd = totalAssetsNative === null
             ? null
-            : assetNativeToTwd(totalAssetsNative, view.market);
+            : assetNativeToTwd(totalAssetsNative, view.market, assetYearEndUsdTwdRate(year));
         const costNative = year === null ? null : assetAnnualPreviewFundingCostNativeFor(view, year);
         const costTwd = year === null ? null : assetAnnualPreviewFundingCostFor(view, year);
+        // 沒有 id 的列是由每日快照自動帶入，可以新增手動值取代。
+        const exists = rows.some(row => row.year === year && row.id !== '');
         const invalid = year === null
             || !Number.isInteger(year)
             || year < 2000
@@ -12893,7 +12935,7 @@ function makeAssetAnnualPreviewAddForm(view, rows) {
             || totalAssetsTwd === null
             || costNative === null
             || costTwd === null
-            || rows.some(row => row.year === year);
+            || exists;
 
         if (invalid) {
             form.classList.add('is-invalid');
@@ -12901,7 +12943,7 @@ function makeAssetAnnualPreviewAddForm(view, rows) {
                 || !Number.isInteger(year)
                 || year < 2000
                 || year >= currentYear
-                || rows.some(row => row.year === year)));
+                || exists));
             totalInput.setAttribute('aria-invalid', String(
                 totalAssetsNative === null || totalAssetsNative < 0 || totalAssetsTwd === null));
             costInput.setAttribute('aria-invalid', String(costTwd === null));
@@ -12952,14 +12994,17 @@ function makeAssetAnnualPreviewTotalValue(view, row) {
     if (editable && assetAnnualPreviewEditingKey === key) {
         const input = document.createElement('input');
         input.type = 'text';
-        const nativeAmount = assetTwdToNative(row.totalAssets, view.market);
-        label.textContent = `總資產（${currency}）`;
+        const yearEndRate = assetYearEndUsdTwdRate(row.year);
+        const nativeAmount = assetTwdToNative(row.totalAssets, view.market, yearEndRate);
+        label.textContent = currency === 'USD' && yearEndRate === null
+            ? `總資產（USD）· 缺少 ${row.year} 年底官方匯率，暫時無法編輯`
+            : `總資產（${currency}）`;
         input.value = nativeAmount === null ? '' : assetGroupedAmountText(nativeAmount);
         input.inputMode = 'decimal';
         input.setAttribute('aria-label', `${row.year} 年總資產（${currency}）`);
-        input.title = currency === 'USD'
-            ? '請輸入美元；儲存時依目前 USD/TWD 參考匯率換算成台幣。'
-            : '請輸入台幣金額。';
+        input.title = currency !== 'USD' ? '請輸入台幣金額。'
+            : yearEndRate === null ? label.textContent
+                : `請輸入美元；儲存時依 ${yearEndRate.date.replaceAll('-', '/')} 匯率 ${yearEndRate.rate} 換算成台幣。`;
         input.disabled = nativeAmount === null;
         wireAssetAmountInput(input);
 
@@ -12967,7 +13012,7 @@ function makeAssetAnnualPreviewTotalValue(view, row) {
             const amountNative = assetNumber(input.value);
             const amountTwd = amountNative === null
                 ? null
-                : assetNativeToTwd(amountNative, view.market);
+                : assetNativeToTwd(amountNative, view.market, yearEndRate);
 
             if (amountNative === null || amountNative < 0 || amountTwd === null) {
                 input.setAttribute('aria-invalid', 'true');
@@ -13226,7 +13271,7 @@ function makeAssetAnnualPreviewMonthChart(view, row) {
 
     data.months.forEach(month => {
         const mom = assetNumber(month.mom);
-        const tone = mom === null ? 'empty' : mom > 0 ? 'positive' : mom < 0 ? 'negative' : 'unchanged';
+        const tone = assetAnnualPreviewTrendClass(mom) || 'empty';
         const item = document.createElement('div');
         item.className = `asset-annual-preview-month-item ${tone}`;
         item.title = month.date === ''
@@ -13294,7 +13339,7 @@ function makeAssetAnnualPreviewSection(view, rows) {
     note.className = 'asset-local-only-note';
     note.textContent = view.annualScope === 'owner'
         ? 'Dashboard 年度資料由各帳戶自動彙總，僅供檢視。'
-        : '目前年度由目前資產狀態自動帶入，不可編輯或刪除；歷史年度可編輯總資產或刪除。';
+        : '目前年度由目前資產狀態自動帶入；過去年度自動採用 12/31 每日快照，也可用「新增年度」改填手動值。手動值可編輯或刪除。';
 
     const list = document.createElement('div');
     list.className = 'asset-annual-preview-list';

@@ -2750,7 +2750,6 @@ body {
     position: relative;
     display: grid;
     grid-template-columns: repeat(var(--asset-annual-month-count), minmax(54px, 1fr));
-    min-width: 420px;
     height: 172px;
 }
 
@@ -2794,10 +2793,11 @@ body {
 .asset-annual-preview-month-bar {
     position: absolute;
     z-index: 2;
-    right: 28%;
-    left: 28%;
+    left: 50%;
+    width: min(44%, 36px);
     min-height: 0;
     border-radius: 4px;
+    transform: translateX(-50%);
 }
 
 .asset-annual-preview-month-item.positive {
@@ -6602,7 +6602,6 @@ body.revenue-kline-preview-active .kline-popover {
 
     .asset-annual-preview-month-items {
         grid-template-columns: repeat(var(--asset-annual-month-count), minmax(46px, 1fr));
-        min-width: 360px;
     }
 
     .asset-annual-preview-month-value {

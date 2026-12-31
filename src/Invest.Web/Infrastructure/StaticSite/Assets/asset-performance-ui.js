@@ -59,12 +59,57 @@ function assetPerformanceAnnualWindow(valuations, row) {
     return assetPerformanceWindow(valuations.find(point => point.date === start) ?? { date: start, value: null }, row);
 }
 
-function assetPerformanceLegacyYearEnd(views, year) {
-    const complete = views.length && views.every(view => assetAnnualSnapshotRows.some(row =>
-        row.accountId === view.id && !row.ownerId && Number(row.snapshotYear) === year));
-    if (!complete) return null;
-    const scope = views.length === 1 ? views[0] : assetAnnualPreviewOwnerView({ id: views[0].ownerId }, views);
-    return assetPerformanceFormalAnnualRows(scope).find(row => row.year === year)?.totalAssets ?? null;
+// 這天起每日快照由背景工作把同一使用者的全部帳戶一起寫入，可以用來判斷帳戶當時是否存在。
+const ASSET_COMPLETE_SNAPSHOTS_SINCE = '2026-12-31';
+
+// 年底總資產：每個帳戶先取手動年度資料，沒有才取 12/31 每日快照。
+// 有帳戶缺值就回 null 並列出是哪幾個，不給部分合計。
+function assetPerformanceYearEnd(views, year) {
+    const date = year + '-12-31';
+    const ids = new Set(views.map(view => view.id));
+    const snapshots = assetAccountValueSnapshotRows.filter(row => ids.has(row.accountId));
+    const missing = [];
+    const values = views.map(view => {
+        const annual = assetAnnualSnapshotRows.filter(row => row.accountId === view.id && !row.ownerId);
+        const own = snapshots.filter(row => row.accountId === view.id);
+        const manual = annual.find(row => Number(row.snapshotYear) === year);
+        const value = assetNumber(manual ? manual.totalAssets : own.find(row => row.snapshotDate === date)?.totalValue);
+        if (value !== null) return value;
+        // 年底之後還有「別的帳戶有快照、這個帳戶完全沒有資料」的日子，代表帳戶是後來才新增，年底以 0 計。
+        const firstSeen = [
+            ...own.map(row => row.snapshotDate),
+            ...annual.map(row => row.snapshotYear + '-12-31'),
+            ...view.cashFlows.map(flow => flow.flowDate)
+        ].sort()[0] ?? '9999-12-31';
+        const addedLater = snapshots.some(row => row.snapshotDate >= date
+            && row.snapshotDate >= ASSET_COMPLETE_SNAPSHOTS_SINCE && row.snapshotDate < firstSeen);
+        if (!addedLater) missing.push(view);
+        return 0;
+    });
+    return {
+        value: views.length === 0 || missing.length > 0 ? null : Math.round(AssetPerformance.sum(values)),
+        missing
+    };
+}
+
+// 要列出的歷史年度：有每日快照的年度，加上去年。去年缺資料也要列出來說明，不能整列消失。
+function assetPerformanceHistoryYears(views, rows, currentYear) {
+    const ids = new Set(views.map(view => view.id));
+    const years = new Set(assetAccountValueSnapshotRows
+        .filter(row => ids.has(row.accountId))
+        .map(row => Number(row.snapshotDate.slice(0, 4)))
+        .filter(year => year < currentYear));
+    const started = rows.some(row => !row.auto) || views.some(view =>
+        view.cashFlows.some(flow => Number(flow.flowDate.slice(0, 4)) < currentYear));
+    if (started) years.add(currentYear - 1);
+    return years;
+}
+
+function assetPerformanceMissingNote(view, year, missing) {
+    if (!assetAccountValueSnapshotsAvailable) return '每日快照暫時無法讀取，' + year + ' 年底總資產無法帶入。';
+    return view.annualScope === 'owner'
+        ? '缺少' + missing.map(account => '「' + (account.name || '未命名帳戶') + '」').join('、') + '的 ' + year + ' 年底總資產，不顯示部分合計。'
+        : '缺少 ' + year + '/12/31 的資產快照，可用「新增年度」補上。';
 }
 
 const assetPerformanceFormalTrend = makeAssetValueTrendCard;
@@ -88,7 +133,7 @@ makeAssetValueTrendCard = function (rows, options) {
     }
     const views = accounts.map(assetAccountView);
     const annualStart = profit ? (useVerified ? verifiedStart : null) ?? {
-        date: yearStart, value: assetPerformanceLegacyYearEnd(views, Number(year) - 1)
+        date: yearStart, value: assetPerformanceYearEnd(views, Number(year) - 1).value
     } : null;
     const windows = visible.flatMap((row, index) => [
         assetPerformanceWindow(annualStart ?? visible[0], row),
@@ -142,10 +187,26 @@ assetAnnualPreviewRowsFor = function (view) {
     const valuations = assetPerformanceValuations(views);
     const last = valuations.at(-1);
     const rows = assetPerformanceFormalAnnualRows(view);
-    for (const point of valuations) {
-        const year = Number(point.date.slice(0, 4));
-        if (point.date.slice(5) === '12-31' && !rows.some(row => row.year === year)) {
-            rows.push({ id: '', year, period: '全年', status: '日末淨值', totalAssets: point.value, auto: false });
+    const currentYear = Number(TAIPEI_DATE.format(new Date()).slice(0, 4));
+    const confirmedYearEnds = new Map(valuations
+        .filter(point => point.date.slice(5) === '12-31')
+        .map(point => [Number(point.date.slice(0, 4)), point.value]));
+    for (const year of new Set([...assetPerformanceHistoryYears(views, rows, currentYear), ...confirmedYearEnds.keys()])) {
+        if (!rows.some(row => row.year === year)) {
+            rows.push({ id: '', year, period: '全年', status: '年底快照', totalAssets: null, auto: false });
+        }
+    }
+    for (const row of rows) {
+        if (row.auto) continue;
+        const yearEnd = assetPerformanceYearEnd(views, row.year);
+        row.totalAssets = yearEnd.value;
+        if (yearEnd.value !== null) continue;
+        if (confirmedYearEnds.has(row.year)) {
+            row.totalAssets = confirmedYearEnds.get(row.year);
+            row.status = '日末淨值';
+        } else {
+            row.status = '資料不齊';
+            row.missingNote = assetPerformanceMissingNote(view, row.year, yearEnd.missing);
         }
     }
     rows.sort((left, right) => right.year - left.year);
@@ -157,9 +218,9 @@ assetAnnualPreviewRowsFor = function (view) {
         return {
             start: (row.year - 1) + '-12-31',
             end: row.auto ? TAIPEI_DATE.format(new Date()) : row.year + '-12-31',
-            initial: assetPerformanceLegacyYearEnd(views, row.year - 1),
+            initial: assetPerformanceYearEnd(views, row.year - 1).value,
             final: row.auto ? views.every(account => !account.incomplete) ? row.totalAssets : null
-                : assetPerformanceLegacyYearEnd(views, row.year)
+                : assetPerformanceYearEnd(views, row.year).value
         };
     });
     const results = assetPerformanceCompute(views, windows, assetCashFlowAdjusted);
@@ -190,6 +251,12 @@ makeAssetAnnualPreviewSection = function (view, rows) {
     section.querySelectorAll('.asset-annual-preview-row').forEach((element, index) => {
         const row = rows[index];
         element.title = row.assetPerformanceResult.reason ?? '績效截至 ' + row.performanceDate;
+        if (row.missingNote) {
+            const note = document.createElement('p');
+            note.className = 'asset-data-warning';
+            note.textContent = row.missingNote;
+            element.querySelector('.asset-annual-preview-values').after(note);
+        }
     });
     return section;
 };
