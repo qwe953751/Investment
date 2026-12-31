@@ -1080,7 +1080,10 @@ const AUTHENTICATED_FETCH_TABLES = new Set([
     'asset_operation_sync_state',
     'asset_operation_snapshots',
     'asset_stock_review',
-    'asset_performance_valuations'
+    'asset_performance_valuations',
+    'asset_value_snapshots',
+    'asset_account_value_snapshots',
+    'asset_snapshot_jobs'
 ]);
 
 async function fetchAuthenticatedAllRows(
@@ -11190,6 +11193,8 @@ let assetOwners = [];
 let assetAccountRows = [];
 let assetHoldingRows = [];
 let assetCashFlowRows = [];
+let assetSnapshotJobs = [];
+let assetSnapshotJobsUnavailable = false;
 let assetCashFlowAvailable = false;
 let assetValueSnapshotRows = [];
 let assetValueSnapshotsAvailable = false;
@@ -11539,7 +11544,7 @@ function assetTrendRowsForPeriod(rows, period = ASSET_DEFAULT_TREND_PERIOD) {
 }
 
 async function loadAssets() {
-    const [owners, accounts, holdings, cashFlows, valueSnapshots, accountValueSnapshots, annualSnapshots, exchangeRates, usQuotes, performanceValuations]
+    const [owners, accounts, holdings, cashFlows, valueSnapshots, accountValueSnapshots, annualSnapshots, exchangeRates, usQuotes, performanceValuations, snapshotJobs]
         = await Promise.all([
         fetchAllRows(
             ASSET_OWNERS_TABLE,
@@ -11557,14 +11562,14 @@ async function loadAssets() {
             ASSET_CASH_FLOWS_TABLE,
             'id,account_id,flow_date,direction,amount,note,created_at,updated_at,currency,fx_rate,fx_date,fx_source,amount_twd',
             '&order=flow_date.desc,created_at.desc').catch(() => null),
-        fetchAllRows(
+        loginTier === 'admin' ? fetchAuthenticatedAllRows(
             ASSET_VALUE_SNAPSHOTS_TABLE,
             'owner_id,snapshot_date,total_value_twd,market_value_twd,cash_twd,cost_twd,unrealized_twd,updated_at',
-            '&order=snapshot_date.asc').catch(() => null),
-        fetchAllRows(
+            '&order=snapshot_date.asc').catch(() => null) : null,
+        loginTier === 'admin' ? fetchAuthenticatedAllRows(
             ASSET_ACCOUNT_VALUE_SNAPSHOTS_TABLE,
             'account_id,snapshot_date,total_value_twd,market_value_twd,cash_twd,cost_twd,unrealized_twd,updated_at',
-            '&order=snapshot_date.asc').catch(() => null),
+            '&order=snapshot_date.asc').catch(() => null) : null,
         fetchAllRows(
             ASSET_ANNUAL_SNAPSHOTS_TABLE,
             'id,owner_id,account_id,snapshot_year,total_assets_twd,cost_twd,updated_at',
@@ -11573,11 +11578,15 @@ async function loadAssets() {
         fetchAssetLatestUsQuotes().catch(() => undefined),
         loginTier === 'admin' ? fetchAuthenticatedAllRows(
             'asset_performance_valuations', 'account_id,valuation_date,net_value_twd',
-            '&order=valuation_date.asc,account_id.asc').catch(() => null) : null
+            '&order=valuation_date.asc,account_id.asc').catch(() => null) : null,
+        loginTier === 'admin' ? fetchAuthenticatedAllRows(
+            'asset_snapshot_jobs', 'account_id,snapshot_date,status,reason',
+            '&order=snapshot_date.desc,account_id.asc&status=neq.complete').catch(() => null) : []
     ]);
 
     return {
         performanceValuations,
+        snapshotJobs,
         owners: owners.map(row => ({
             id: String(row.id),
             name: typeof row.name === 'string' ? row.name : '',
@@ -12051,7 +12060,7 @@ async function fetchAssetLatestUsdTwdRate() {
 
 // 失敗也記一次時間，否則連不上資料庫時每一格 tick 都會再試一遍。
 // 失敗時刻意保留上一次讀到的東西：畫面不該因為一次讀取失敗就整個清空。
-async function refreshAssets({ persistSnapshots = true } = {}) {
+async function refreshAssets() {
     const requestedAt = Date.now();
     lastAssetsLoadedAt = requestedAt;
 
@@ -12075,6 +12084,8 @@ async function refreshAssets({ persistSnapshots = true } = {}) {
         assetCashFlowRows = data.cashFlows ?? [];
         assetCashFlowAvailable = data.cashFlows !== null;
         assetPerformanceValuationRows = data.performanceValuations;
+        assetSnapshotJobs = data.snapshotJobs ?? [];
+        assetSnapshotJobsUnavailable = data.snapshotJobs === null;
         assetValueSnapshotRows = data.valueSnapshots ?? [];
         assetValueSnapshotsAvailable = data.valueSnapshots !== null;
         assetAccountValueSnapshotRows = data.accountValueSnapshots ?? [];
@@ -12113,20 +12124,6 @@ async function refreshAssets({ persistSnapshots = true } = {}) {
             // 台股報價是加值資訊；暫時讀不到時保留上一輪已套用的價格。
         }
 
-        if (persistSnapshots) {
-            try {
-                await persistAssetValueSnapshots(false);
-            } catch {
-                // 歷史圖是加值資訊；快照暫時寫不進去時仍顯示目前資產，下一次再補。
-            }
-
-            try {
-                await persistAssetAccountValueSnapshots(false);
-            } catch {
-                // 同上，帳戶層級的歷史圖失敗不影響目前資產顯示。
-            }
-        }
-
         assetsLoadError = null;
         if (globalThis.assetStockReviewPreview) {
             const owner = assetActiveOwner();
@@ -12153,7 +12150,7 @@ async function refreshAssetsIfDue() {
         return;
     }
 
-    await refreshAssets({ persistSnapshots: ASSET_DASHBOARD_ENABLED });
+    await refreshAssets();
 
     if (state.view === 'assets') {
         renderAssetsDashboard();
@@ -12409,174 +12406,6 @@ async function assetWrite(table, method, body, query = '') {
     }
 }
 
-function assetSnapshotAmount(value) {
-    const amount = assetNumber(value);
-    return amount === null ? null : Math.round(amount * 100) / 100;
-}
-
-// 每日資產快照一天只寫一筆，以前「今天已經有就跳過」，所以第一次打開資產頁那一刻的數字
-// （可能是前一天收盤，也可能是盤中某一刻）就成了當天的正式紀錄。現在盤中寫的是暫定值：
-// 今天的官方盤後資料上線之後（quotes-latest.json 的交易日是今天），第一次打開資產頁的人會用
-// 官方收盤價重寫一次，定稿。判斷是否暫定：這筆快照是在這個網站版本產生之前寫的
-// （version 是匯出當下的 Unix 秒數）。當晚沒有任何裝置打開資產頁就無法定稿，這是已知限制。
-function assetSnapshotIsProvisional(updatedAt) {
-    if (assetDailyQuotes?.tradeDate !== TAIPEI_DATE.format(new Date())) {
-        return false;
-    }
-
-    const publishedAt = Number(version) * 1000;
-    const written = Date.parse(String(updatedAt ?? ''));
-
-    return Number.isFinite(publishedAt) && (!Number.isFinite(written) || written < publishedAt);
-}
-
-async function persistAssetValueSnapshots(force) {
-    if (supabase === null || !assetValueSnapshotsAvailable) {
-        return;
-    }
-
-    const snapshotDate = TAIPEI_DATE.format(new Date());
-    const existingKeys = new Set(assetValueSnapshotRows
-        .filter(row => row.snapshotDate === snapshotDate && !assetSnapshotIsProvisional(row.updatedAt))
-        .map(row => row.ownerId));
-    const now = new Date().toISOString();
-    const rows = [];
-
-    for (const owner of assetOwners) {
-        const views = assetAccountsOf(owner.id).map(assetAccountView);
-        const summary = assetPortfolioSummary(views);
-
-        if (views.length === 0
-            || summary.incomplete
-            || summary.totalValue === null
-            || (!force && existingKeys.has(owner.id))) {
-            continue;
-        }
-
-        rows.push({
-            owner_id: owner.id,
-            snapshot_date: snapshotDate,
-            total_value_twd: assetSnapshotAmount(summary.totalValue),
-            market_value_twd: assetSnapshotAmount(summary.marketValue),
-            cash_twd: assetSnapshotAmount(summary.cash),
-            cost_twd: assetSnapshotAmount(summary.cost),
-            unrealized_twd: assetSnapshotAmount(summary.unrealized),
-            updated_at: now
-        });
-    }
-
-    if (rows.length === 0) {
-        return;
-    }
-
-    const response = await fetch(
-        `${supabase.url}/rest/v1/${ASSET_VALUE_SNAPSHOTS_TABLE}`
-            + '?on_conflict=owner_id,snapshot_date',
-        {
-            method: 'POST',
-            headers: {
-                apikey: supabase.anonKey,
-                'Content-Type': 'application/json',
-                Prefer: 'resolution=merge-duplicates,return=minimal'
-            },
-            body: JSON.stringify(rows),
-            cache: 'no-store'
-        });
-
-    if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
-    }
-
-    const replaced = new Set(rows.map(row => `${row.owner_id}|${row.snapshot_date}`));
-    assetValueSnapshotRows = [
-        ...assetValueSnapshotRows.filter(row => !replaced.has(`${row.ownerId}|${row.snapshotDate}`)),
-        ...rows.map(row => ({
-            ownerId: row.owner_id,
-            snapshotDate: row.snapshot_date,
-            totalValue: row.total_value_twd,
-            marketValue: row.market_value_twd,
-            cash: row.cash_twd,
-            cost: row.cost_twd,
-            unrealized: row.unrealized_twd,
-            updatedAt: row.updated_at
-        }))
-    ];
-}
-
-// 帳戶明細頁的「資產變化」歷史，跟上面的 persistAssetValueSnapshots（使用者總表）
-// 是同一套邏輯的帳戶層級版本：force=false 只補當天缺的，force=true 在使用者操作
-// 後強制覆寫今天這筆。兩者各自獨立寫各自的表，互不影響、互不取代。
-async function persistAssetAccountValueSnapshots(force) {
-    if (supabase === null || !assetAccountValueSnapshotsAvailable) {
-        return;
-    }
-
-    const snapshotDate = TAIPEI_DATE.format(new Date());
-    const existingKeys = new Set(assetAccountValueSnapshotRows
-        .filter(row => row.snapshotDate === snapshotDate && !assetSnapshotIsProvisional(row.updatedAt))
-        .map(row => row.accountId));
-    const now = new Date().toISOString();
-    const rows = [];
-
-    for (const account of assetAccountRows) {
-        const view = assetAccountView(account);
-
-        if (view.incomplete
-            || view.twdTotalValue === null
-            || (!force && existingKeys.has(account.id))) {
-            continue;
-        }
-
-        rows.push({
-            account_id: account.id,
-            snapshot_date: snapshotDate,
-            total_value_twd: assetSnapshotAmount(view.twdTotalValue),
-            market_value_twd: assetSnapshotAmount(view.twdMarketValue),
-            cash_twd: assetSnapshotAmount(view.twdCash),
-            cost_twd: assetSnapshotAmount(view.twdCost),
-            unrealized_twd: assetSnapshotAmount(view.twdUnrealized),
-            updated_at: now
-        });
-    }
-
-    if (rows.length === 0) {
-        return;
-    }
-
-    const response = await fetch(
-        `${supabase.url}/rest/v1/${ASSET_ACCOUNT_VALUE_SNAPSHOTS_TABLE}`
-            + '?on_conflict=account_id,snapshot_date',
-        {
-            method: 'POST',
-            headers: {
-                apikey: supabase.anonKey,
-                'Content-Type': 'application/json',
-                Prefer: 'resolution=merge-duplicates,return=minimal'
-            },
-            body: JSON.stringify(rows),
-            cache: 'no-store'
-        });
-
-    if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
-    }
-
-    const replacedAccounts = new Set(rows.map(row => `${row.account_id}|${row.snapshot_date}`));
-    assetAccountValueSnapshotRows = [
-        ...assetAccountValueSnapshotRows.filter(row => !replacedAccounts.has(`${row.accountId}|${row.snapshotDate}`)),
-        ...rows.map(row => ({
-            accountId: row.account_id,
-            snapshotDate: row.snapshot_date,
-            totalValue: row.total_value_twd,
-            marketValue: row.market_value_twd,
-            cash: row.cash_twd,
-            cost: row.cost_twd,
-            unrealized: row.unrealized_twd,
-            updatedAt: row.updated_at
-        }))
-    ];
-}
-
 function assetInsert(table, body) {
     return assetWrite(table, 'POST', body);
 }
@@ -12595,7 +12424,7 @@ function assetRemove(table, query) {
 
 // 一律「先寫資料庫，成功再重讀重畫」。樂觀更新在多裝置下會讓畫面顯示一個資料庫
 // 其實沒吃下去的數字，資產頁不值得冒這個險。
-async function runAssetAction(pendingText, action, doneText, persistSnapshots = true) {
+async function runAssetAction(pendingText, action, doneText) {
     if (assetsBusy) {
         return false;
     }
@@ -12608,21 +12437,7 @@ async function runAssetAction(pendingText, action, doneText, persistSnapshots = 
 
     try {
         await action();
-        await refreshAssets({ persistSnapshots: false });
-
-        if (persistSnapshots && assetsLoadError === null) {
-            try {
-                await persistAssetValueSnapshots(true);
-            } catch {
-                // 主資料已寫成功時，歷史快照失敗不可把整筆操作誤報成失敗。
-            }
-
-            try {
-                await persistAssetAccountValueSnapshots(true);
-            } catch {
-                // 同上，帳戶層級的歷史快照失敗不可把整筆操作誤報成失敗。
-            }
-        }
+        await refreshAssets();
 
         assetActionNotice = assetsLoadError === null
             ? doneText
@@ -12635,7 +12450,7 @@ async function runAssetAction(pendingText, action, doneText, persistSnapshots = 
         let reloaded = false;
 
         try {
-            await refreshAssets({ persistSnapshots: false });
+            await refreshAssets();
             reloaded = assetsLoadError === null;
         } catch {
             // 保留原畫面，並在下面明確要求使用者重新整理確認，不以快取假裝成功。
@@ -13675,6 +13490,23 @@ function makeAssetValueTrendCard(rows, options) {
         ? '尚無完整資料'
         : `${visibleRows[0].date.replaceAll('-', '/')} ～ ${visibleRows.at(-1).date.replaceAll('-', '/')} · ${visibleRows.length} 個交易／紀錄日`;
     heading.append(title);
+    const [scope, id] = periodKey.split(':');
+    const accountIds = new Set(scope === 'account' ? [id] : assetAccountsOf(id).map(account => account.id));
+    const jobs = assetSnapshotJobs.filter(job => accountIds.has(job.account_id));
+    if (jobs.length > 0 || assetSnapshotJobsUnavailable) {
+        const status = document.createElement('p');
+        status.className = 'asset-data-warning';
+        status.setAttribute('role', 'status');
+        const waiting = jobs.filter(job => job.status === 'waiting');
+        const details = [...new Set(waiting.map(job => `${job.snapshot_date} ${job.reason}`))];
+        const pending = jobs.length - waiting.length;
+        status.textContent = [
+            assetSnapshotJobsUnavailable ? '暫時讀不到資產重估進度' : '',
+            pending > 0 ? `資產快照待重估（${pending} 筆）` : '',
+            details.length ? `保留原紀錄。待補資料 ${details.slice(0, 5).join('、')}${details.length > 5 ? `等 ${details.length} 筆` : ''}` : ''
+        ].filter(Boolean).join('。');
+        heading.append(status);
+    }
     const { toolbar, settings } = makeAssetTrendToolbar();
     const header = document.createElement('div');
     header.className = 'asset-dashboard-content';
@@ -13716,6 +13548,8 @@ function makeAssetValueTrendCard(rows, options) {
     };
 
     const selectedDate = selectionItem('選定的交易日期');
+    const selectedSource = document.createElement('small');
+    selectedDate.item.append(selectedSource);
     const selectedTotal = selectionItem('總資產');
     const selectedChange = selectionItem('與前一斷點');
     const selectedAmount = document.createElement('small');
@@ -13849,6 +13683,11 @@ function makeAssetValueTrendCard(rows, options) {
         const currentChange = row.assetPerformanceCurrent ?? assetTrendChangeMeta(options.currentValue, row.value);
 
         selectedDate.value.textContent = row.date.replaceAll('-', '/');
+        const dateJobs = jobs.filter(job => job.snapshot_date === row.date);
+        const reason = [...new Set(dateJobs.filter(job => job.reason).map(job => job.reason))].join('、');
+        selectedSource.textContent = reason
+            ? `保留原紀錄 · ${reason}`
+            : dateJobs.length ? '待重估' : row.date === TAIPEI_DATE.format(new Date()) ? '今日即時估值' : '';
         selectedTotal.value.textContent = assetCurrency(row.assetPerformanceDisplayedValue ?? row.value);
         chartTitle.textContent = assetTrendTooltipText(row);
         updateChange(selectedChange.item, selectedChange.value, selectedAmount, previousChange);
@@ -13934,7 +13773,7 @@ function makeAssetValueTrend(owner, summary) {
             periodKey: `owner:${owner.id}`,
             currentValue,
             available: assetValueSnapshotsAvailable,
-            unavailableHint: '資產歷史尚未啟用，請先由管理者套用 db/035_asset_value_snapshots.sql。',
+            unavailableHint: '暫時無法讀取資產總覽的歷史快照。',
             emptyHint: '等所有帳戶都有行情與匯率後，系統會從當天開始每天保存一個資產總值。'
         });
 }
@@ -13966,7 +13805,7 @@ function makeAssetAccountValueTrend(view) {
             periodKey: `account:${view.id}`,
             currentValue,
             available: assetAccountValueSnapshotsAvailable,
-            unavailableHint: '這個帳戶的資產歷史尚未啟用，請先由管理者套用 db/037_asset_account_value_snapshots.sql。',
+            unavailableHint: '暫時無法讀取這個帳戶的歷史快照。',
             emptyHint: '等這個帳戶有完整行情與匯率後，系統會從當天開始每天保存一個資產總值。'
         });
 }
@@ -15984,7 +15823,7 @@ function makeAssetHoldings(view) {
 
             void runAssetAction(
                 '刪除全部持倉中…',
-                () => assetRemove(ASSET_HOLDINGS_TABLE, `?account_id=eq.${encodeURIComponent(view.id)}`),
+                () => saveAssetManualHoldings(view, view.holdings.map(holding => ({ kind: 'removal', holding }))),
                 `已刪除全部 ${view.holdings.length} 筆持倉。`);
     });
     removeAll.disabled = assetsBusy || view.holdings.length === 0;
@@ -16078,10 +15917,7 @@ function makeAssetHoldings(view) {
             void (async () => {
                 const done = await runAssetAction(
                     '刪除中…',
-                    async () => {
-                        await assetRemove(ASSET_HOLDINGS_TABLE, `?id=eq.${encodeURIComponent(holding.id)}`);
-                        await assetPersistHoldingSortOrders(view.holdings.filter(item => item.id !== holding.id));
-                    },
+                    () => saveAssetManualHoldings(view, [{ kind: 'removal', holding }]),
                     `已刪除持倉「${holding.ticker || holding.name || '未命名'}」。`);
 
                 if (done) {
@@ -16417,20 +16253,9 @@ function makeAssetHoldingEditor(view) {
             marketValue: null,
             unrealized: null
         };
-        const sortOrder = new Map(assetHoldingSortOrders([...view.holdings, row]))
-            .get(id) ?? view.holdings.length;
-
         const done = await runAssetAction(
             '新增中…',
-            async () => {
-                await assetInsert(ASSET_HOLDINGS_TABLE, {
-                    id,
-                    account_id: view.id,
-                    ...assetHoldingWriteBody(row, sortOrder, 'manual')
-                });
-                await assetPersistHoldingSortOrders(view.holdings);
-                await assetUpdate(ASSET_ACCOUNTS_TABLE, view.id, {});
-            },
+            () => saveAssetManualHoldings(view, [{ kind: 'addition', draft: row }]),
             `已新增持倉「${ticker}」。`);
 
         if (done) {
@@ -16574,18 +16399,6 @@ function makeAssetHoldingTableHead() {
         document.createElement('th'));
     head.append(row);
     return head;
-}
-
-async function assetPersistHoldingSortOrders(holdings) {
-    const currentById = new Map(holdings.map(holding => [holding.id, holding]));
-
-    for (const order of assetHoldingSortOrders(holdings)) {
-        const current = currentById.get(order.id);
-
-        if (current !== undefined && (assetNumber(current.sortOrder) ?? 0) !== order.sortOrder) {
-            await assetUpdate(ASSET_HOLDINGS_TABLE, order.id, { sort_order: order.sortOrder });
-        }
-    }
 }
 
 function wireAssetTickerName(tickerInput, nameInput) {
@@ -16781,20 +16594,9 @@ function makeAssetHoldingBatchEditor(view) {
 
         const done = await runAssetAction(
             `儲存 ${writes.length} 筆持倉中…`,
-            async () => {
-                for (const row of writes) {
-                    const original = originals.get(row.id);
-                    await assetUpdate(
-                        ASSET_HOLDINGS_TABLE,
-                        row.id,
-                        assetHoldingWriteBody(
-                            row.draft,
-                            sortOrderById.get(row.id) ?? 0,
-                            original?.source ?? 'manual'));
-                }
-
-                await assetUpdate(ASSET_ACCOUNTS_TABLE, view.id, {});
-            },
+            () => saveAssetManualHoldings(view, writes.map(row => ({
+                kind: 'update', holding: originals.get(row.id), draft: row.draft
+            }))),
             `已儲存 ${writes.length} 筆持倉，並依代號重新排序。`);
 
         if (done) {
@@ -21632,7 +21434,7 @@ function assetOcrHoldingChanges(holdings, selected) {
     return changes;
 }
 
-async function applyAssetOcrHoldings(view, selected, effectiveDate, today) {
+async function saveAssetHoldings(view, changes, effectiveDate, throughDate, source, confirmCash = false) {
     if (!supabase || (!authAccessToken && !await refreshAuthAccessToken())) {
         throw new Error('請重新登入最高權限帳號');
     }
@@ -21640,13 +21442,15 @@ async function applyAssetOcrHoldings(view, selected, effectiveDate, today) {
     const body = JSON.stringify({
         p_account_id: view.id,
         p_effective_date: effectiveDate,
-        p_through_date: today,
+        p_through_date: throughDate,
         p_expected: view.holdings.map(holding => ({ id: holding.id, updated_at: holding.updatedAt })),
-        p_changes: selected.length === 0 ? [] : assetOcrHoldingChanges(view.holdings, selected)
+        p_changes: changes,
+        p_source: source,
+        p_confirm_cash: confirmCash
     });
 
     for (const retry of [true, false]) {
-        const response = await fetch(`${supabase.url}/rest/v1/rpc/apply_asset_ocr_holdings`, {
+        const response = await fetch(`${supabase.url}/rest/v1/rpc/save_asset_holdings`, {
             method: 'POST',
             headers: {
                 apikey: supabase.anonKey,
@@ -21656,7 +21460,12 @@ async function applyAssetOcrHoldings(view, selected, effectiveDate, today) {
             body,
             cache: 'no-store'
         });
-        if (response.ok) return;
+        if (response.ok) {
+            void requestAssetStockReview(view.id).catch(() => {
+                console.warn('資產已排入定期重算。');
+            });
+            return;
+        }
         if (response.status === 401 && retry && await refreshAuthAccessToken()) continue;
 
         const error = await response.json().catch(() => null);
@@ -21666,6 +21475,9 @@ async function applyAssetOcrHoldings(view, selected, effectiveDate, today) {
         if (error?.message === 'asset_ocr_holdings_changed') {
             throw new Error('帳戶持股已更新，請重新核對差異');
         }
+        if (error?.message === 'asset_confirmed_holdings_after_effective_date') {
+            throw new Error('區間內已有後續持倉異動，請縮短區間並重新核對');
+        }
         if (error?.message === 'asset_ocr_invalid_date') {
             throw new Error('請重新確認持股生效日期');
         }
@@ -21674,6 +21486,11 @@ async function applyAssetOcrHoldings(view, selected, effectiveDate, today) {
         }
         throw new Error(`HTTP ${response.status}`);
     }
+}
+
+function saveAssetManualHoldings(view, selected) {
+    const today = TAIPEI_DATE.format(new Date());
+    return saveAssetHoldings(view, assetOcrHoldingChanges(view.holdings, selected), today, today, 'manual');
 }
 
 async function requestAssetStockReview(accountId) {
@@ -21908,13 +21725,32 @@ function makeAssetScreenshotFlow(view) {
     const dateRange = document.createElement('p');
     dateRange.id = 'asset-ocr-date-range';
     dateRange.setAttribute('aria-live', 'polite');
-    dateBlock.append(dateLabel, dateRange);
+    const throughLabel = document.createElement('label');
+    throughLabel.textContent = '回補截至日（台北）';
+    const throughInput = document.createElement('input');
+    throughInput.type = 'date';
+    throughInput.max = today;
+    throughInput.required = true;
+    throughInput.value = assetScreenshotDraft.throughDate ?? today;
+    throughInput.disabled = assetsBusy;
+    throughLabel.append(throughInput);
+    const cashLabel = document.createElement('label');
+    const cashCheck = document.createElement('input');
+    cashCheck.type = 'checkbox';
+    cashCheck.checked = assetScreenshotDraft.confirmCash === true;
+    cashCheck.addEventListener('change', () => { assetScreenshotDraft.confirmCash = cashCheck.checked; });
+    cashLabel.append(cashCheck, ' 我已核對區間內的留存現金與交割資料，可用於歷史重估');
+    dateBlock.append(dateLabel, throughLabel, dateRange, cashLabel);
 
     const selectedChanges = () => changes.filter(change => assetScreenshotDraft.selections[change.key] === true);
     const canSaveUnchanged = changes.length === 0 && diff.invalid.length === 0 && assetScreenshotDraft.rows.length > 0;
     const refreshSelectionSummary = () => {
         const selectedCount = selectedChanges().length;
-        const validDate = dateInput.value !== '' && dateInput.value <= today;
+        const through = throughInput.value;
+        throughInput.min = dateInput.value;
+        cashLabel.hidden = dateInput.value >= today;
+        const validDate = dateInput.value !== '' && through !== '' && dateInput.value <= through
+            && through <= today && (selectedCount === 0 || through === today);
         const mode = assetOcrApplyMode(dateInput.value, today, selectedCount, canSaveUnchanged);
         if (mode === 'overwrite-review-snapshots') {
             apply.textContent = '覆蓋復盤快照';
@@ -21926,11 +21762,11 @@ function makeAssetScreenshotFlow(view) {
         apply.disabled = assetsBusy || assetScreenshotDraft.diffStale || !validDate
             || mode === 'blocked';
         dateRange.textContent = !validDate
-            ? '請選擇今天或更早的日期。'
+            ? '請確認日期順序。若有勾選持倉異動，截至日須為今天。'
             : dateInput.value === today
                 ? `更新今天（${today}）的持股快照與目前持倉。`
                 : selectedCount === 0
-                    ? `${dateInput.value} 至今天（${today}）以目前持股更新復盤快照；目前持倉不變。`
+                    ? `${dateInput.value} 至 ${through} 以目前持股更新復盤快照；目前持倉不變。`
                     : `${dateInput.value} 至今天（${today}）都套用更新後持股，並更新目前持倉。`;
         if (assetScreenshotDraft.diffStale) {
             selectionSummary.textContent = '辨識結果已修改，請先按「確認修改並更新差異」。';
@@ -21944,6 +21780,11 @@ function makeAssetScreenshotFlow(view) {
     };
     dateInput.addEventListener('input', () => {
         assetScreenshotDraft.effectiveDate = dateInput.value;
+        refreshSelectionSummary();
+    });
+
+    throughInput.addEventListener('input', () => {
+        assetScreenshotDraft.throughDate = throughInput.value;
         refreshSelectionSummary();
     });
 
@@ -22036,7 +21877,7 @@ function makeAssetScreenshotFlow(view) {
 
     review.addEventListener('submit', async event => {
         event.preventDefault();
-        if (apply.disabled || !dateInput.reportValidity()) {
+        if (apply.disabled || !dateInput.reportValidity() || !throughInput.reportValidity()) {
             return;
         }
         const effectiveDate = dateInput.value;
@@ -22078,23 +21919,17 @@ function makeAssetScreenshotFlow(view) {
         const truthGroups = selected.length === 0 && submittedChanges.length > 0
             ? []
             : assetAiEvaluationTruthGroups(reviewedRows, selected, assetScreenshotDraft.screenshots);
-        const dates = effectiveDate === today ? today : `${effectiveDate} 至 ${today}`;
+        const throughDate = throughInput.value;
+        const dates = effectiveDate === throughDate ? effectiveDate : `${effectiveDate} 至 ${throughDate}`;
         const successNotice = submittedMode === 'overwrite-review-snapshots'
             ? `已用目前持股更新 ${dates} 的選股復盤快照；目前持倉未變動。`
             : `已儲存 ${dates} 的持股快照，套用 ${selected.length} 項持倉差異。`;
         const done = await runAssetAction(
             '儲存持股更新中…',
-            async () => {
-                await applyAssetOcrHoldings(view, selected, effectiveDate, today);
-                // 選股復盤只有 Frank 的帳戶；其他登入身分存檔後不必叫它重算。
-                if (loginAccount?.email === FRANK_ADMIN_EMAIL) {
-                    void requestAssetStockReview(view.id).catch(() => {
-                        // 快照已保存，定期復盤會補算。
-                        console.warn('無法立即啟動持倉復盤，將由定期排程處理。');
-                    });
-                }
-            },
-            successNotice);
+            () => saveAssetHoldings(view,
+                selected.length === 0 ? [] : assetOcrHoldingChanges(view.holdings, selected),
+                effectiveDate, throughDate, 'ocr', cashCheck.checked),
+            `${successNotice} 資產快照待重估。`);
 
         if (done) {
             discardAssetScreenshotDraft();
@@ -25635,7 +25470,7 @@ async function toggleKLine(ticker, name, anchor, options = {}) {
     // 最高權限可從排行頁直接開 K 線；若尚未進過資產頁，先載入持倉才能畫成本線。
     if (SITE_ACCESS === 'admin' && !assetsLoaded) {
         try {
-            await refreshAssets({ persistSnapshots: false });
+            await refreshAssets();
         } catch {
             // 成本線是附加資訊；持倉讀取失敗時仍保留行情 K 線。
         }
@@ -28666,7 +28501,7 @@ function wireRefreshButton() {
             }
 
             if (state.view === 'assets') {
-                await refreshAssets({ persistSnapshots: ASSET_DASHBOARD_ENABLED });
+                await refreshAssets();
                 renderAssetsDashboard();
                 showStatusPopup(assetsLoadError ?? '已是最新');
                 button.disabled = false;
@@ -34610,7 +34445,7 @@ async function load() {
             ])
             : Promise.resolve();
         await Promise.all([
-            refreshAssets({ persistSnapshots: ASSET_DASHBOARD_ENABLED }),
+            refreshAssets(),
             viewerSupplement
         ]);
 
@@ -39567,7 +39402,7 @@ async function start() {
 
         if (!ASSET_EXCEL_LOCAL_PREVIEW && ASSET_DASHBOARD_ENABLED) {
             try {
-                await refreshAssets({ persistSnapshots: false });
+                await refreshAssets();
                 const account = assetExcelTargetAccount();
 
                 if (account === null) {

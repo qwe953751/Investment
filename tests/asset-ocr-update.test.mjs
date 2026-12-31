@@ -10,6 +10,7 @@ const siteScript = fs.readFileSync(
 const siteCss = fs.readFileSync(
     path.join(root, 'src', 'Invest.Web', 'Infrastructure', 'StaticSite', 'Assets', 'site.css'), 'utf8');
 const migration = fs.readFileSync(path.join(root, 'db', '080_asset_ocr_effective_holdings.sql'), 'utf8');
+const syncMigration = fs.readFileSync(path.join(root, 'db', '082_asset_snapshot_sync.sql'), 'utf8');
 
 function functionSource(name) {
     const start = siteScript.indexOf(`function ${name}(`);
@@ -62,10 +63,11 @@ test('有勾選差異時仍套用持股；今天只允許無差異快照', () =>
     assert.equal(mode('2026-12-23', '2026-12-23', 0, false), 'blocked');
 });
 
-test('零差異覆蓋仍走同一個交易，寫入指定日至今天的選股復盤快照', () => {
-    assert.match(siteScript, /p_changes:\s*selected\.length === 0 \? \[\] : assetOcrHoldingChanges/);
-    assert.match(migration, /insert into public\.asset_stock_review[\s\S]*?generate_series\(0, today - p_effective_date\)/);
-    assert.match(migration, /comparison = null, summaries = null/);
+test('零差異用使用者確認的日期範圍，同交易保存復盤與資產重估佇列', () => {
+    assert.match(siteScript, /selected\.length === 0 \? \[\] : assetOcrHoldingChanges/);
+    assert.match(syncMigration, /insert into public\.asset_stock_review[\s\S]*?generate_series\(0, p_through_date - p_effective_date\)/);
+    assert.match(syncMigration, /comparison = null, summaries = null[\s\S]*?insert into public\.asset_snapshot_jobs/);
+    assert.match(syncMigration, /asset_confirmed_holdings_after_effective_date/);
 });
 
 test('OCR 長說明放在可點開的泡泡，簡短說明留在上傳區', () => {
@@ -91,7 +93,9 @@ test('財神只能更新自己的帳戶，Frank 的既有政策不變', () => {
     assert.ok(migration.includes(guard));
 });
 
-test('只有 Frank 的登入會叫選股復盤重算', () => {
-    const call = siteScript.indexOf('void requestAssetStockReview(view.id)');
-    assert.match(siteScript.slice(call - 200, call), /loginAccount\?\.email === FRANK_ADMIN_EMAIL/);
+test('手動持倉與 OCR 用同一登入儲存，成功後安排復盤和資產工作', () => {
+    const call = functionSource('saveAssetHoldings');
+    assert.match(call, /rpc\/save_asset_holdings/);
+    assert.match(call, /if \(response.ok\) \{\s*void requestAssetStockReview/);
+    assert.match(functionSource('saveAssetManualHoldings'), /saveAssetHoldings.*'manual'/);
 });

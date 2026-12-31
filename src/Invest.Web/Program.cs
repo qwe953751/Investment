@@ -71,14 +71,18 @@ using System.Text.Json.Serialization;
 // 這種位置引數不符合 CommandLineConfigurationProvider 的格式，會讓它丟例外，
 // 所以不能原封不動傳給 CreateBuilder。
 var command = args is [var first, ..] ? first.ToLowerInvariant() : null;
-if (command == "stock-review-sync")
+if (command is "stock-review-sync" or "asset-snapshot-sync")
 {
-    try { await StockReviewSync.RunAsync(args[1..]); }
+    try
+    {
+        if (command == "stock-review-sync") await StockReviewSync.RunAsync(args[1..]);
+        else await AssetSnapshotSync.RunAsync(args[1..]);
+    }
     catch (Exception error)
     {
         Console.Error.WriteLine(error is PostgresException postgres
-            ? $"持倉復盤同步失敗（PostgreSQL {postgres.SqlState}）。"
-            : $"持倉復盤同步失敗（{error.GetType().Name}）。");
+            ? $"{command} 失敗（PostgreSQL {postgres.SqlState}）。"
+            : $"{command} 失敗（{error.GetType().Name}）。");
         Environment.ExitCode = 1;
     }
     return;

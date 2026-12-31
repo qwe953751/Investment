@@ -7,7 +7,7 @@ const source = fs.readFileSync(new URL('../supabase/functions/stock-review-dispa
     .replace(/^import [^\n]+\n/, '');
 const account = '518f9455-ed12-4504-8e7c-6864977d748a';
 
-async function invoke({ email = 'admin@investment.local', pending = true, sessionCurrent = true } = {}) {
+async function invoke({ email = 'admin@investment.local', pending = true, pendingAsset = false, sessionCurrent = true } = {}) {
     const calls = [];
     let handler;
     vm.runInNewContext(source, {
@@ -23,6 +23,7 @@ async function invoke({ email = 'admin@investment.local', pending = true, sessio
                 return Response.json({ email, app_metadata: { access_role: 'admin' } });
             }
             if (url.includes('/rest/v1/asset_stock_review')) return Response.json(pending ? [{}] : []);
+            if (url.includes('/rest/v1/asset_snapshot_jobs')) return Response.json(pendingAsset ? [{}] : []);
             return new Response(null, { status: 204 });
         }
     });
@@ -53,4 +54,11 @@ test('無待算快照、非最高權限或登入已失效時不觸發工作', as
         assert.equal(result.response.status, status);
         assert.equal(result.calls.some(row => row.url.includes('api.github.com')), false);
     }
+});
+
+test('財神僅能為 RLS 可見的資產工作請求重算', async () => {
+    const { response, calls } = await invoke({ email: 'fortune@investment.local', pending: false, pendingAsset: true });
+    assert.equal(response.status, 202);
+    assert.match(calls[2].url, /asset_snapshot_jobs.*status=eq.pending/);
+    assert.equal(calls[2].options.headers.Authorization, 'Bearer caller');
 });

@@ -39,3 +39,12 @@ jobs:
           SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
           REVIEW_MARKET: ${{ inputs.market || (github.event.schedule == '17 18,23 * * *' && 'tw' || 'us') }}
         run: dotnet run --project src/Invest.Web -c Release -- stock-review-sync "$REVIEW_MARKET"
+      - name: 以正式盤後行情重估資產
+        if: ${{ !cancelled() }}
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+        run: |
+          set -eo pipefail
+          ASSET_SNAPSHOT_DATA_REF="$(git ls-remote origin refs/heads/data | cut -f1)"
+          export ASSET_SNAPSHOT_DATA_REF
+          dotnet run --project src/Invest.Web -c Release -- asset-snapshot-sync

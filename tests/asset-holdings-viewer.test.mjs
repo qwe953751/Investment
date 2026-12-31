@@ -232,7 +232,7 @@ test('持倉頁回到前景時會重新載入已過期的資料', async () => {
     await harness.refreshAssetsIfDue();
 
     assert.deepEqual(JSON.parse(JSON.stringify(harness.calls)), [
-        { type: 'refresh', options: { persistSnapshots: false } },
+        { type: 'refresh' },
         { type: 'render' }
     ]);
 });

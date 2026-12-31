@@ -33,7 +33,7 @@ Deno.serve(async request => {
         const userResponse = await fetch(`${url}/auth/v1/user`, { headers });
         if (!userResponse.ok) return json(401, { error: 'unauthorized' });
         const user = await userResponse.json();
-        if (user.email !== 'admin@investment.local' || user.app_metadata?.access_role !== 'admin') {
+        if (!['admin@investment.local', 'fortune@investment.local'].includes(user.email) || user.app_metadata?.access_role !== 'admin') {
             return json(403, { error: 'forbidden' });
         }
         if (!await siteSessionIsCurrent(url, apiKey, authorization)) {
@@ -44,7 +44,13 @@ Deno.serve(async request => {
         const filter = `account_id=eq.${accountId}&ocr_applied=is.true&comparison=is.null&captured_at=not.is.null`;
         const pending = await fetch(`${url}/rest/v1/asset_stock_review?select=snapshot_date&${filter}&limit=1`, { headers });
         if (!pending.ok) return json(503, { error: 'queue unavailable' });
-        if ((await pending.json()).length === 0) return json(200, { dispatched: false });
+        if ((await pending.json()).length === 0) {
+            const assets = await fetch(
+                `${url}/rest/v1/asset_snapshot_jobs?select=snapshot_date&account_id=eq.${accountId}&status=eq.pending&limit=1`,
+                { headers });
+            if (!assets.ok) return json(503, { error: 'queue unavailable' });
+            if ((await assets.json()).length === 0) return json(200, { dispatched: false });
+        }
 
         const response = await fetch(dispatchUrl, {
             method: 'POST',

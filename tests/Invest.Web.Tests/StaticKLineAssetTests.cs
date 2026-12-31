@@ -1298,12 +1298,13 @@ public sealed class StaticKLineAssetTests
         Assert.Contains("fetchAllRows(\n            ASSET_OWNERS_TABLE", NormalizeNewlines(script), StringComparison.Ordinal);
         Assert.Contains("assetInsert(ASSET_OWNERS_TABLE", script, StringComparison.Ordinal);
         Assert.Contains("assetInsert(ASSET_ACCOUNTS_TABLE", script, StringComparison.Ordinal);
-        Assert.Contains("assetInsert(ASSET_HOLDINGS_TABLE", script, StringComparison.Ordinal);
+        Assert.Contains("/rest/v1/rpc/save_asset_holdings", script, StringComparison.Ordinal);
+        Assert.DoesNotContain("assetInsert(ASSET_HOLDINGS_TABLE", script, StringComparison.Ordinal);
         Assert.Contains("assetUpdate(ASSET_ACCOUNTS_TABLE", script, StringComparison.Ordinal);
-        Assert.Contains("assetRemove(ASSET_HOLDINGS_TABLE", script, StringComparison.Ordinal);
+        Assert.DoesNotContain("assetRemove(ASSET_HOLDINGS_TABLE", script, StringComparison.Ordinal);
         Assert.Contains("assetInsert(ASSET_CASH_FLOWS_TABLE", script, StringComparison.Ordinal);
         Assert.Contains("assetRemove(ASSET_CASH_FLOWS_TABLE", script, StringComparison.Ordinal);
-        Assert.Contains("persistAssetValueSnapshots", script, StringComparison.Ordinal);
+        Assert.Contains("fetchAuthenticatedAllRows(\n            ASSET_VALUE_SNAPSHOTS_TABLE", NormalizeNewlines(script), StringComparison.Ordinal);
         Assert.Contains("function assetCashFlowNet", script, StringComparison.Ordinal);
         Assert.Contains("刪除全部持倉", script, StringComparison.Ordinal);
 
@@ -1383,7 +1384,7 @@ public sealed class StaticKLineAssetTests
         Assert.Contains("data/quotes-latest.json", script, StringComparison.Ordinal);
         Assert.DoesNotContain("fetchAssetIntradayQuotes", script, StringComparison.Ordinal);
         Assert.DoesNotContain("/^\\d{4,6}$/.test(ticker)))];", script, StringComparison.Ordinal);
-        Assert.Contains("function assetPersistHoldingSortOrders", script, StringComparison.Ordinal);
+        Assert.Contains("const orderById = new Map(assetHoldingSortOrders(finalRows)", script, StringComparison.Ordinal);
         Assert.Contains("const ASSET_EDITABLE_HOLDING_FIELDS = ['ticker', 'quantity', 'cost'];", script, StringComparison.Ordinal);
         Assert.Contains("市值 = 庫存數量 × 最新盤中價／收盤價", script, StringComparison.Ordinal);
         Assert.Contains("market_value: null", script, StringComparison.Ordinal);
@@ -1447,8 +1448,10 @@ public sealed class StaticKLineAssetTests
         Assert.Contains("with (security_invoker = true)", viewSecurity, StringComparison.Ordinal);
         Assert.Contains("daily_quotes_by_security_date", viewSecurity, StringComparison.Ordinal);
         Assert.Contains("function makeAssetValueTrend", script, StringComparison.Ordinal);
-        Assert.Contains("resolution=merge-duplicates,return=minimal", script, StringComparison.Ordinal);
-        Assert.Contains("if (views.length === 0", script, StringComparison.Ordinal);
+        var cutover = File.ReadAllText(Path.Combine(root, "db", "083_asset_snapshot_authenticated_only.sql"));
+        Assert.Contains("revoke all on public.asset_account_value_snapshots, public.asset_value_snapshots from public, anon", cutover);
+        Assert.Contains("fetchAuthenticatedAllRows(\n            ASSET_ACCOUNT_VALUE_SNAPSHOTS_TABLE", NormalizeNewlines(script));
+        Assert.DoesNotContain("?on_conflict=owner_id,snapshot_date", script, StringComparison.Ordinal);
         Assert.Contains("makeAssetValueTrend(owner, summary)", script, StringComparison.Ordinal);
     }
 

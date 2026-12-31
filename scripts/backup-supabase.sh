@@ -85,6 +85,9 @@ excluded_tables=(
     asset_operation_sync_state
     asset_performance_valuations
     asset_stock_review
+    asset_value_snapshots
+    asset_account_value_snapshots
+    asset_snapshot_jobs
     ocr_evaluations
     ocr_jobs
     ocr_user_routing

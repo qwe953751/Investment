@@ -36,7 +36,9 @@ LEGACY_PROTECTED = (
 PERFORMANCE_VALUATIONS = 'asset_performance_valuations'
 STOCK_REVIEW = 'asset_stock_review'
 VALUATION_PROTECTED = (*LEGACY_PROTECTED, PERFORMANCE_VALUATIONS)
-PROTECTED = (*VALUATION_PROTECTED, STOCK_REVIEW)
+REVIEW_PROTECTED = (*VALUATION_PROTECTED, STOCK_REVIEW)
+ASSET_SNAPSHOTS = ('asset_value_snapshots', 'asset_account_value_snapshots', 'asset_snapshot_jobs')
+PROTECTED = (*REVIEW_PROTECTED, *ASSET_SNAPSHOTS)
 # material_events 不在 pg_dump 裡，但有自己的每日檔案（見 export_material_events），不是不備份。
 MATERIAL_EVENTS = 'material_events'
 OMITTED = ('daily_quotes', 'intraday_quotes', 'intraday_runs', 'intraday_topic_heat',
@@ -372,9 +374,10 @@ def create(directory):
             from pg_class c where c.relnamespace='public'::regnamespace and c.relkind in ('r','p')
             and not exists(select 1 from pg_depend d where d.classid='pg_class'::regclass
               and d.objid=c.oid and d.deptype='e');"""))
-        public_tables = sorted(set(tables) - set(OMITTED + PRIVATE + PROTECTED))
+        protected_tables = (*LEGACY_PROTECTED, *(name for name in (PERFORMANCE_VALUATIONS, STOCK_REVIEW) if name in tables),
+                            *(name for name in ASSET_SNAPSHOTS if ASSET_SNAPSHOTS[-1] in tables and name in tables))
+        public_tables = sorted(set(tables) - set(OMITTED + PRIVATE + protected_tables))
         audit_rls(public, public_tables + [MATERIAL_EVENTS])
-        protected_tables = (*LEGACY_PROTECTED, *(name for name in (PERFORMANCE_VALUATIONS, STOCK_REVIEW) if name in tables))
         audit_rls(protected, protected_tables)
         public_counts = read_counts(public, public_tables)
         protected_counts = read_counts(protected, protected_tables)
@@ -456,7 +459,7 @@ def validate(path, max_age=None, decrypt=False):
         if digest(data) != info['sha256'] or len(data) != info['bytes']:
             raise ValueError('backup file digest/size mismatch')
         content[name] = data
-    if set(manifest['protectedRows']) not in (set(LEGACY_PROTECTED), set(VALUATION_PROTECTED), set(PROTECTED)):
+    if set(manifest['protectedRows']) not in (set(LEGACY_PROTECTED), set(VALUATION_PROTECTED), set(REVIEW_PROTECTED), set(PROTECTED)):
         raise ValueError('protected table coverage mismatch')
     if manifest.get('materialEvents'):
         verify_material_chain(path.parent, manifest['materialEvents'])
@@ -479,7 +482,7 @@ def validate(path, max_age=None, decrypt=False):
             if re.search(r'public\.' + table + r'\b', public_sql):
                 raise ValueError('private table leaked into native dump')
         # 依這份備份當時的排除清單判斷：舊備份合法地含有 material_events，不能因為後來改了清單就驗不過。
-        if set(table_counts(public_sql)[0]) & (set(manifest.get('omitted', OMITTED + PRIVATE)) | set(PROTECTED)):
+        if set(table_counts(public_sql)[0]) & (set(manifest.get('omitted', OMITTED + PRIVATE)) | set(manifest['protectedRows'])):
             raise ValueError('excluded/protected rows leaked into native dump')
         check_counts(payload['sql'], manifest['protectedRows'])
     return manifest, public_sql, payload
