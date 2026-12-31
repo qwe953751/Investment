@@ -385,9 +385,6 @@ renderAssetsDashboard=function(){
     const page=el('assets-page'); if(!page || !assetsLoaded || assetsLoadError)return;
     const content=page.querySelector('.asset-account-content,.asset-dashboard-content');if(!content)return;
 
-    for(const label of page.querySelectorAll('.asset-annual-preview-value > span')){
-        for(const node of label.childNodes)if(node.nodeType===3)node.textContent=node.textContent.replaceAll('入金成本','年度淨投入');
-    }
     for(const label of page.querySelectorAll('.asset-preview-metric-label'))if(label.textContent==='入金成本'){
         const card=label.closest('.asset-preview-metric');
         card.querySelector('.asset-preview-metric-value')?.classList.remove('positive','negative','unchanged');

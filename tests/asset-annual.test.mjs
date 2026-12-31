@@ -166,7 +166,7 @@ test('年度資料使用帳戶入金成本，不使用持倉投入成本', () =>
     assert.equal(rows[0].cost, 900_000);
     assert.match(addForm, /入金成本/);
     assert.doesNotMatch(addForm, /投入成本/);
-    assert.match(section, /入金成本/);
+    assert.match(section, /makeAssetAnnualPreviewValue\('年度出入金', row\.cost\)/);
     assert.doesNotMatch(section, /投入成本/);
 });
 

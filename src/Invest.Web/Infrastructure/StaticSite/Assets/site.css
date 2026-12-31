@@ -2613,8 +2613,20 @@ body {
     white-space: nowrap;
 }
 
-.asset-annual-preview-net > strong {
-    color: var(--accent-strong);
+.asset-annual-preview-net > span {
+    font-weight: 400;
+}
+
+.asset-annual-preview-net.positive > strong {
+    color: var(--up-text);
+}
+
+.asset-annual-preview-net.negative > strong {
+    color: var(--down-text);
+}
+
+.asset-annual-preview-net.unchanged > strong {
+    color: var(--text-muted);
 }
 
 .asset-annual-preview-total-control {

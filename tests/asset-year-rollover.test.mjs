@@ -244,3 +244,24 @@ test('自動帶入的年度可以新增手動值取代，已有手動值才算�
     assert.match(addForm, /缺少 \$\{year\} 年底的官方美元匯率，暫時無法新增這一年。/);
     assert.match(editValue, /缺少 \$\{row\.year\} 年底官方匯率，暫時無法編輯/);
 });
+
+test('年度出入金與投資損益帶正負號，總資產不帶，零與缺值不加符號', () => {
+    const context = {};
+    vm.createContext(context);
+    vm.runInContext(['assetNumber', 'assetCurrency', 'assetAnnualPreviewSignedText'].map(functionSource).join('\n'), context);
+
+    assert.deepEqual([-535000, 1270539, 0, -0.4, 0.4, null].map(context.assetAnnualPreviewSignedText),
+        ['-NT$535,000', '+NT$1,270,539', 'NT$0', 'NT$0', 'NT$0', '—']);
+    assert.match(functionSource('makeAssetAnnualPreviewTotalValue'), /assetCurrency\(/);
+    assert.doesNotMatch(functionSource('makeAssetAnnualPreviewTotalValue'), /SignedText/);
+});
+
+test('投資損益正紅負綠零灰，出入金維持中性色', () => {
+    const section = functionSource('makeAssetAnnualPreviewSection');
+
+    assert.match(section, /makeAssetAnnualPreviewValue\('年度出入金', row\.cost\),/);
+    assert.match(section, /asset-annual-preview-net \$\{netAsset === null \? '' : assetAnnualPreviewTrendClass\(Math\.round\(netAsset\)\)\}/);
+    for (const [tone, color] of [['positive', '--up-text'], ['negative', '--down-text'], ['unchanged', '--text-muted']]) {
+        assert.ok(css.includes(`.asset-annual-preview-net.${tone} > strong {\n    color: var(${color});`));
+    }
+});

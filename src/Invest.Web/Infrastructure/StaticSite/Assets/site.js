@@ -13082,13 +13082,21 @@ function makeAssetAnnualPreviewTotalValue(view, row) {
     return block;
 }
 
+// 年度出入金與投資損益要看得出方向，所以加正負號；先四捨五入到整數，避免「-NT$0」。
+function assetAnnualPreviewSignedText(value) {
+    const amount = assetNumber(value);
+    const rounded = amount === null ? 0 : Math.round(amount);
+
+    return `${rounded > 0 ? '+' : rounded < 0 ? '-' : ''}${assetCurrency(amount)}`;
+}
+
 function makeAssetAnnualPreviewValue(labelText, value, className = '') {
     const block = document.createElement('div');
     block.className = `asset-annual-preview-value ${className}`.trim();
     const label = document.createElement('span');
     label.textContent = labelText;
     const amount = document.createElement('strong');
-    amount.textContent = assetCurrency(value);
+    amount.textContent = assetAnnualPreviewSignedText(value);
     block.append(label, amount);
     return block;
 }
@@ -13384,10 +13392,12 @@ function makeAssetAnnualPreviewSection(view, rows) {
 
         const values = document.createElement('div');
         values.className = 'asset-annual-preview-values';
+        const netAsset = assetAnnualPreviewNetAsset(row);
         values.append(
             makeAssetAnnualPreviewTotalValue(view, row),
-            makeAssetAnnualPreviewValue('入金成本', row.cost),
-            makeAssetAnnualPreviewValue('試算淨值', assetAnnualPreviewNetAsset(row), 'asset-annual-preview-net'));
+            // 出入金是存錢、領錢，不是賺賠：維持中性色，只有投資損益用紅綠色。
+            makeAssetAnnualPreviewValue('年度出入金', row.cost),
+            makeAssetAnnualPreviewValue('試算淨值', netAsset, `asset-annual-preview-net ${netAsset === null ? '' : assetAnnualPreviewTrendClass(Math.round(netAsset))}`));
         card.append(cardHeading, values);
         if (monthExpanded) {
             const monthChart = makeAssetAnnualPreviewMonthChart(view, row);
