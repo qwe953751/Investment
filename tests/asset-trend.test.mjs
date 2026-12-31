@@ -216,3 +216,64 @@ test('失效登入會同時清除權限、帳號與 access token', () => {
         loginAccount: null
     });
 });
+
+test('資產異常只通知尚未解決且需要處理的原因', () => {
+    const context = { ALERT_HISTORY: 20 };
+    vm.runInNewContext(functionSource('assetSnapshotAlerts'), context);
+    const today = '2026-12-31';
+    const waiting = (snapshot_date, reason) => ({
+        snapshot_date, reason, status: 'waiting', revision: '2026-12-31T10:00:00Z'
+    });
+    const earlierQuote = waiting('2026-12-30', '等待完整盤後行情');
+    const missing = waiting('2026-12-22', '缺已核對的當日現金及交割資料');
+    const notices = context.assetSnapshotAlerts([
+        waiting(today, '等待總覽其他帳戶的同日估值'),
+        waiting(today, '等待完整盤後行情'),
+        waiting(today, '盤後行情暫時無法取得'),
+        waiting('2026-12-30', '等待總覽其他帳戶的同日估值'),
+        { ...missing, status: 'pending' },
+        { ...missing, status: 'complete' },
+        earlierQuote,
+        earlierQuote,
+        missing
+    ], today);
+    assert.deepEqual(Array.from(notices, notice => notice.message), [
+        '2026-12-30 等待完整盤後行情',
+        '2026-12-22 缺已核對的當日現金及交割資料'
+    ]);
+    assert.ok(notices.every(notice => notice.source === '資產快照' && notice.resolved_at === null));
+    assert.doesNotMatch(functionSource('makeAssetValueTrendCard'), /等待總覽|待補資料|assetSnapshotJobs|保留原紀錄/);
+});
+
+test('通知以登入權限載入，舊登入的延遲回應不會出現在新帳號的鈴鐺', async () => {
+    const start = siteScript.indexOf('async function refreshAlerts(');
+    const end = siteScript.indexOf('function toggleHeaderPanel', start);
+    const report = [];
+    const elements = new Map(['alert-bell', 'alert-panel', 'alert-toggle', 'alert-count'].map(id => [
+        id, { replaceChildren() {}, setAttribute() {}, classList: { toggle() {} } }
+    ]));
+    let finishOlder;
+    const context = {
+        loginAccount: { email: 'admin@investment.local' },
+        SITE_ACCESS: 'admin',
+        lastAlertsLoadedAt: 0,
+        alertRequestVersion: 0,
+        lastSiteAlertRows: [],
+        loadAlerts: async () => [],
+        loadAssetSnapshotAlerts: () => new Promise(resolve => { finishOlder = resolve; }),
+        renderAlertPanel: rows => report.push(Array.from(rows, row => row.message)),
+        el: id => elements.get(id)
+    };
+    vm.runInNewContext(siteScript.slice(start, end), context);
+    const oldAccountRequest = context.refreshAlerts();
+    context.loginAccount = { email: 'fortune@investment.local' };
+    context.loadAssetSnapshotAlerts = async () => [{ message: '財神', raised_at: '2026-12-31T10:00:00Z', resolved_at: null }];
+    await context.refreshAlerts({ reset: true });
+    finishOlder([{ message: 'Frank', raised_at: '2026-12-31T10:00:00Z', resolved_at: null }]);
+    await oldAccountRequest;
+    assert.deepEqual(report, [['財神']]);
+
+    const loader = functionSource('loadAssetSnapshotAlerts');
+    assert.match(loader, /loginTier !== 'admin' \|\| !loginAccount \|\| !authAccessToken/);
+    assert.match(loader, /fetchAuthenticatedAllRows\(\s*'asset_snapshot_jobs'/);
+});

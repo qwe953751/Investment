@@ -1389,6 +1389,8 @@ let exceptionRecords = EXCEPTION_NOTES_LOCAL_PREVIEW
     : [];
 
 let lastAlertsLoadedAt = 0;
+let alertRequestVersion = 0;
+let lastSiteAlertRows = [];
 
 async function loadAlerts() {
     if (EXCEPTION_NOTES_LOCAL_PREVIEW) {
@@ -1410,6 +1412,46 @@ async function loadAlerts() {
     }
 
     return await response.json();
+}
+
+function assetSnapshotAlerts(jobs, today) {
+    const messages = new Map();
+
+    for (const job of jobs) {
+        if (job.status !== 'waiting' || !job.reason || job.reason === '等待總覽其他帳戶的同日估值') {
+            continue;
+        }
+        if (job.snapshot_date >= today
+            && ['等待完整盤後行情', '盤後行情暫時無法取得'].includes(job.reason)) {
+            continue;
+        }
+
+        const message = `${job.snapshot_date} ${job.reason}`;
+        if (!messages.has(message)) {
+            messages.set(message, {
+                raised_at: job.revision,
+                source: '資產快照',
+                severity: 'warning',
+                message,
+                exportable: false,
+                resolved_at: null
+            });
+        }
+    }
+
+    return [...messages.values()].slice(0, ALERT_HISTORY);
+}
+
+async function loadAssetSnapshotAlerts() {
+    if (!supabase || loginTier !== 'admin' || !loginAccount || !authAccessToken
+        || EXCEPTION_NOTES_LOCAL_PREVIEW || PODCAST_NOTES_LOCAL_PREVIEW || ASSET_ANNUALIZED_LOCAL_PREVIEW) {
+        return [];
+    }
+
+    const jobs = await fetchAuthenticatedAllRows(
+        'asset_snapshot_jobs', 'snapshot_date,status,reason,revision',
+        '&status=eq.waiting&order=revision.desc,account_id.asc');
+    return assetSnapshotAlerts(jobs, TAIPEI_DATE.format(new Date()));
 }
 
 function renderAlertPanel(alerts) {
@@ -1469,6 +1511,11 @@ function renderAlertPanel(alerts) {
             detail.className = 'alert-detail';
             detail.textContent = alert.detail;
             item.append(detail);
+        }
+
+        if (alert.exportable === false) {
+            panel.append(item);
+            continue;
         }
 
         const actions = document.createElement('div');
@@ -1620,25 +1667,33 @@ function renderExceptionRecords() {
     }
 }
 
-async function refreshAlerts() {
-    let alerts;
+async function refreshAlerts({ reset = false } = {}) {
+    const request = ++alertRequestVersion;
+    const account = loginAccount;
+    const access = SITE_ACCESS;
+    const bell = el('alert-bell');
 
-    // 失敗也算一次，否則連不上資料庫時每一格 tick 都會再試一遍。
+    // 失敗也算一次，避免每一格 tick 都重試。登入切換時先清除上一位的通知。
     lastAlertsLoadedAt = Date.now();
-
-    try {
-        alerts = await loadAlerts();
-    } catch {
-        // 連不上就當作沒有異常可報。這個鈴鐺是附加資訊，
-        // 不能因為它讀不到就在畫面上多出一個永遠消不掉的警告。
-        return;
+    if (reset) {
+        bell.hidden = true;
+        el('alert-panel').hidden = true;
+        el('alert-panel').replaceChildren();
+        el('alert-toggle').setAttribute('aria-expanded', 'false');
     }
 
-    const bell = el('alert-bell');
-    const open = alerts.filter(alert => alert.resolved_at === null);
+    const [siteAlerts, assetAlerts] = await Promise.allSettled([loadAlerts(), loadAssetSnapshotAlerts()]);
+    if (request !== alertRequestVersion || account !== loginAccount || access !== SITE_ACCESS) {
+        return;
+    }
+    if (siteAlerts.status === 'fulfilled') {
+        lastSiteAlertRows = siteAlerts.value;
+    }
 
-    // 跟「裝置」一樣限最高權限才看得到；監控者／訪客不需要看排程異常細節。
-    bell.hidden = alerts.length === 0 || SITE_ACCESS !== 'admin';
+    const alerts = [...lastSiteAlertRows, ...(assetAlerts.value ?? [])]
+        .sort((left, right) => Date.parse(right.raised_at) - Date.parse(left.raised_at));
+    const open = alerts.filter(alert => alert.resolved_at === null);
+    bell.hidden = alerts.length === 0 || access !== 'admin';
     bell.classList.toggle('has-open', open.length > 0);
     el('alert-count').textContent = open.length > 0 ? String(open.length) : '';
 
@@ -4791,7 +4846,7 @@ function afterAccessChange() {
     renderAdminBgm();
     wireDevicePresence();
     void registerDevicePresence();
-    void refreshAlerts();
+    void refreshAlerts({ reset: true });
     void load().catch(reportLoadFailure);
 }
 
@@ -11193,8 +11248,6 @@ let assetOwners = [];
 let assetAccountRows = [];
 let assetHoldingRows = [];
 let assetCashFlowRows = [];
-let assetSnapshotJobs = [];
-let assetSnapshotJobsUnavailable = false;
 let assetCashFlowAvailable = false;
 let assetValueSnapshotRows = [];
 let assetValueSnapshotsAvailable = false;
@@ -11544,7 +11597,7 @@ function assetTrendRowsForPeriod(rows, period = ASSET_DEFAULT_TREND_PERIOD) {
 }
 
 async function loadAssets() {
-    const [owners, accounts, holdings, cashFlows, valueSnapshots, accountValueSnapshots, annualSnapshots, exchangeRates, usQuotes, performanceValuations, snapshotJobs]
+    const [owners, accounts, holdings, cashFlows, valueSnapshots, accountValueSnapshots, annualSnapshots, exchangeRates, usQuotes, performanceValuations]
         = await Promise.all([
         fetchAllRows(
             ASSET_OWNERS_TABLE,
@@ -11578,15 +11631,11 @@ async function loadAssets() {
         fetchAssetLatestUsQuotes().catch(() => undefined),
         loginTier === 'admin' ? fetchAuthenticatedAllRows(
             'asset_performance_valuations', 'account_id,valuation_date,net_value_twd',
-            '&order=valuation_date.asc,account_id.asc').catch(() => null) : null,
-        loginTier === 'admin' ? fetchAuthenticatedAllRows(
-            'asset_snapshot_jobs', 'account_id,snapshot_date,status,reason',
-            '&order=snapshot_date.desc,account_id.asc&status=neq.complete').catch(() => null) : []
+            '&order=valuation_date.asc,account_id.asc').catch(() => null) : null
     ]);
 
     return {
         performanceValuations,
-        snapshotJobs,
         owners: owners.map(row => ({
             id: String(row.id),
             name: typeof row.name === 'string' ? row.name : '',
@@ -12084,8 +12133,6 @@ async function refreshAssets() {
         assetCashFlowRows = data.cashFlows ?? [];
         assetCashFlowAvailable = data.cashFlows !== null;
         assetPerformanceValuationRows = data.performanceValuations;
-        assetSnapshotJobs = data.snapshotJobs ?? [];
-        assetSnapshotJobsUnavailable = data.snapshotJobs === null;
         assetValueSnapshotRows = data.valueSnapshots ?? [];
         assetValueSnapshotsAvailable = data.valueSnapshots !== null;
         assetAccountValueSnapshotRows = data.accountValueSnapshots ?? [];
@@ -13490,23 +13537,6 @@ function makeAssetValueTrendCard(rows, options) {
         ? '尚無完整資料'
         : `${visibleRows[0].date.replaceAll('-', '/')} ～ ${visibleRows.at(-1).date.replaceAll('-', '/')} · ${visibleRows.length} 個交易／紀錄日`;
     heading.append(title);
-    const [scope, id] = periodKey.split(':');
-    const accountIds = new Set(scope === 'account' ? [id] : assetAccountsOf(id).map(account => account.id));
-    const jobs = assetSnapshotJobs.filter(job => accountIds.has(job.account_id));
-    if (jobs.length > 0 || assetSnapshotJobsUnavailable) {
-        const status = document.createElement('p');
-        status.className = 'asset-data-warning';
-        status.setAttribute('role', 'status');
-        const waiting = jobs.filter(job => job.status === 'waiting');
-        const details = [...new Set(waiting.map(job => `${job.snapshot_date} ${job.reason}`))];
-        const pending = jobs.length - waiting.length;
-        status.textContent = [
-            assetSnapshotJobsUnavailable ? '暫時讀不到資產重估進度' : '',
-            pending > 0 ? `資產快照待重估（${pending} 筆）` : '',
-            details.length ? `保留原紀錄。待補資料 ${details.slice(0, 5).join('、')}${details.length > 5 ? `等 ${details.length} 筆` : ''}` : ''
-        ].filter(Boolean).join('。');
-        heading.append(status);
-    }
     const { toolbar, settings } = makeAssetTrendToolbar();
     const header = document.createElement('div');
     header.className = 'asset-dashboard-content';
@@ -13683,11 +13713,7 @@ function makeAssetValueTrendCard(rows, options) {
         const currentChange = row.assetPerformanceCurrent ?? assetTrendChangeMeta(options.currentValue, row.value);
 
         selectedDate.value.textContent = row.date.replaceAll('-', '/');
-        const dateJobs = jobs.filter(job => job.snapshot_date === row.date);
-        const reason = [...new Set(dateJobs.filter(job => job.reason).map(job => job.reason))].join('、');
-        selectedSource.textContent = reason
-            ? `保留原紀錄 · ${reason}`
-            : dateJobs.length ? '待重估' : row.date === TAIPEI_DATE.format(new Date()) ? '今日即時估值' : '';
+        selectedSource.textContent = row.date === TAIPEI_DATE.format(new Date()) ? '今日即時估值' : '';
         selectedTotal.value.textContent = assetCurrency(row.assetPerformanceDisplayedValue ?? row.value);
         chartTitle.textContent = assetTrendTooltipText(row);
         updateChange(selectedChange.item, selectedChange.value, selectedAmount, previousChange);
