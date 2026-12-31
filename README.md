@@ -11,7 +11,7 @@
 最高權限頁籤提供「資產 Dashboard → 帳戶明細」兩層；使用者、帳戶與已確認持倉存於 Supabase。
 截圖辨識的目標架構採 D+ AI-first：以公司 Windows Worker 為預設執行節點；Windows 在線且至少一個訂閱 CLI
 可用時，圖片短期進入 Supabase 私有佇列並由單一 AI Agent 辨識；主要 Agent 沒有辨識成功（額度、登入或任何其他失敗）時自動換另一個；兩者都沒成功先交給另一台電腦的 Worker，都不行才在瀏覽器回退 Tesseract（換到 Claude 需要該台已登入 Claude CLI）。辨識後會先列出「覆蓋／新增／移除」差異，
-每一項都必須人工核對並勾選才會套用。相同代號直接覆蓋，移除項目預設不勾選。檢視權限不顯示此頁籤；
+每一項都必須人工核對並勾選才會套用。相同代號直接覆蓋，美股的移除項目預設不勾選。檢視權限不顯示此頁籤；
 密碼登入前端已上線；資產資料的匿名 RLS 寫入收權限仍待驗收。2026-09-13 已修正登入後把既有
 anon 查詢誤帶 JWT、導致沒有 authenticated policy 時回傳空陣列的問題；一般筆記／資產／排行查詢
 固定走 anon，只有 Excel 專用表走 authenticated allowlist。**D+ 後端、AI-first 前端、Mac
@@ -26,7 +26,7 @@ Golden Set、圖片／模型
 分離兩張表的 Realtime trigger，並加入管理者本人限定、5 秒資料庫原子節流的活躍工作 `wake`；`ocr-jobs`
 Edge Function 已部署 v13，正式 claim／evaluation transition／wake rollback smoke test 通過。`main` commit
 `4a2f6803` 已由 publish-only run `34378748000` 發布，公開 manifest 目前為 `1788972419`，版本化 `site.js`
-已確認包含 wake 接線。公司 Windows Worker 仍需重啟最新自包含版本，之後才以正式手機新圖驗收完整 OCR。
+已確認包含 wake 接線。2026-12-31 時公司 Windows 與家裡 Mac Worker 都是 AI OCR v6，美股 Positions 截圖已由使用者在正式站驗收正常。
 
 ## 文件導覽
 
@@ -408,7 +408,9 @@ publish-only run [33509783439](https://github.com/qwe953751/Investment/actions/r
 冪等、受控 fallback 取回與每 5 分鐘逾期清理已驗證；公司 Windows Worker 的隱藏背景排程與正式心跳也已驗證。
 Golden Set 的正確率門檻與修復後的新手機圖片 AI 成功仍是外部驗收，不會因管線成功就宣稱達到九成。
 
-**目前狀態（2026-09-09）**：前端、佇列、Worker claim 與 CLI 路徑接線已生效。健康探測與實際
+**目前狀態（2026-12-31）**：公司 Windows 與家裡 Mac Worker 都是 AI OCR v6；Mac 的 Codex、Claude 都可用，公司 Windows 的 Claude 登入已過期，重新登入前只有 Codex。
+
+**2026-09-09 的狀態紀錄**：前端、佇列、Worker claim 與 CLI 路徑接線已生效。健康探測與實際
 Runner 共用 `OcrAgentExecutableResolver`；公司 Windows 的專用 Worker 已在正式 Supabase 持續回報 Codex
 已安裝、已登入且有額度，網站的兩分鐘 readiness 條件已具備。原先手機走 Tesseract 的直接原因是 Windows
 沒有可用的背景 Worker 心跳，不是前端把 AI 功能關掉。現在 `ocr-jobs` 會優先選取仍在線的 Windows Worker，
