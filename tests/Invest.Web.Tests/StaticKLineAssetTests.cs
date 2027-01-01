@@ -1954,7 +1954,7 @@ public sealed class StaticKLineAssetTests
         Assert.Contains("勾選要套用的項目", script, StringComparison.Ordinal);
         Assert.Contains("覆蓋、新增與移除均已自動勾選", script, StringComparison.Ordinal);
         Assert.Contains("取消更新持股", script, StringComparison.Ordinal);
-        Assert.Contains("持股生效日期（台北）", script, StringComparison.Ordinal);
+        Assert.Contains("持股生效日期（${assetMarketDateLabel(view.market)}）", script, StringComparison.Ordinal);
         Assert.Contains("'市值（自動）'", script, StringComparison.Ordinal);
         Assert.Contains("'未實現損益（自動）'", script, StringComparison.Ordinal);
         Assert.Contains("function assetScreenshotConfirmedDiff", script, StringComparison.Ordinal);

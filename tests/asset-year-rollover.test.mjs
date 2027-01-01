@@ -40,9 +40,9 @@ const account = (id, name, twdTotalValue, cashFlows = []) =>
     ({ id, name, ownerId: 'o', market: '台股', annualScope: 'account', twdTotalValue, totalValue: twdTotalValue, cashFlows });
 
 // 正式頁面的順序：site.js 的函式先宣告，再由 C# 公式模組與 asset-performance-ui.js 接手。
-function page(today, state = {}) {
+function page(today, state = {}, usToday = today) {
     const context = {
-        TAIPEI_DATE: { format: () => today },
+        TAIPEI_DATE: { format: () => today }, NEW_YORK_DATE: { format: () => usToday },
         assetAnnualSnapshotRows: [], assetAccountValueSnapshotRows: [], assetAccountValueSnapshotsAvailable: true,
         assetValueSnapshotRows: [], assetValueSnapshotsAvailable: true, assetPerformanceValuationRows: [],
         assetCashFlowAvailable: true, assetCashFlowAdjusted: true, assetLatestUsdTwdRate: null,
@@ -56,7 +56,7 @@ function page(today, state = {}) {
     };
     vm.createContext(context);
     vm.runInContext([
-        ...['assetNumber', 'assetSum', 'assetSumComplete', 'assetCashFlowNet', 'assetNativeToTwd', 'assetTwdToNative',
+        ...['assetMarketToday', 'assetNumber', 'assetSum', 'assetSumComplete', 'assetCashFlowNet', 'assetNativeToTwd', 'assetTwdToNative',
             'assetYearEndUsdTwdRate', 'assetAnnualPreviewFundingCostNativeFor', 'assetAnnualPreviewFundingCostFor',
             'assetAnnualPreviewRowsFor', 'assetAnnualPreviewOwnerView', 'assetAnnualPreviewMonthRowsFor',
             'assetAnnualPreviewRoundedPercent', 'assetAnnualPreviewTrendClass', 'assetAnnualPreviewPercentText'
@@ -130,6 +130,41 @@ test('報酬率＝投資損益 ÷ 期初總資產，與出入金日期無關，�
     }
 
     assert.doesNotMatch(performanceScript, /Dietz|估算）|估算，/);
+});
+
+const usAccount = value => ({ ...account('b', '美股', value), market: '美股' });
+
+test('美股 12/31 收盤算在去年：新年第一天美股今年損益為 0', () => {
+    const state = yearEndState();
+    state.assetAccountValueSnapshotRows = [snapshot('a', '2026-12-31', 1500), snapshot('b', '2026-12-30', 2700), snapshot('b', '2026-12-31', 2600)];
+    const views = [accounts()[0], usAccount(2600)];
+    const context = page('2027-01-01', state);
+
+    assert.deepEqual(summary(context.assetAnnualPreviewRowsFor(views[1])).slice(0, 2),
+        [[2027, '目前年度', 2600, 0], [2026, '年底快照', 2600, 600]]);
+    assert.deepEqual(summary(context.assetAnnualPreviewRowsFor(context.assetAnnualPreviewOwnerView({ id: 'o' }, views)))[0],
+        [2027, '目前年度', 4100, 0]);
+});
+
+test('台北已跨年、美國還沒：美股頁仍是去年，總覽的美股部分今年損益為 0', () => {
+    const state = yearEndState();
+    state.assetAccountValueSnapshotRows = [snapshot('a', '2026-12-31', 1500), snapshot('b', '2026-12-30', 2700)];
+    const views = [accounts()[0], usAccount(2650)];
+    const context = page('2027-01-01', state, '2026-12-31');
+
+    assert.deepEqual(summary(context.assetAnnualPreviewRowsFor(views[1]))[0], [2026, '目前年度', 2650, 650]);
+    const rows = context.assetAnnualPreviewRowsFor(context.assetAnnualPreviewOwnerView({ id: 'o' }, views));
+    assert.deepEqual(summary(rows)[0], [2027, '目前年度', 4150, 0]);
+
+    // 美國也跨年後，12/31 快照還沒進來就照實說資料不齊，不拿 12/30 或目前金額代替。
+    const later = page('2027-01-02', state, '2027-01-01');
+    assert.equal(later.assetPerformanceYearEnd(views, 2026).value, null);
+});
+
+test('12/31 是週末時，美股年底取最後一個平日，台股仍取 12/31', () => {
+    const context = page('2029-01-02', { assetAccountValueSnapshotRows: [
+        snapshot('a', '2028-12-31', 100), snapshot('b', '2028-12-28', 1), snapshot('b', '2028-12-29', 200)] });
+    assert.equal(context.assetPerformanceYearEnd([accounts()[0], usAccount(0)], 2028).value, 300);
 });
 
 test('手動年度資料優先於每日快照', () => {

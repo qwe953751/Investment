@@ -4,15 +4,20 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Invest.Web.Infrastructure.Database;
 using Invest.Web.Infrastructure.MarketData;
-using Invest.Web.Infrastructure.MarketData.UsStocks;
 using Npgsql;
 using NpgsqlTypes;
 using static Invest.Web.Features.Assets.Services.StockReviewCalculator;
 
 namespace Invest.Web.Infrastructure.Assets;
 
+/// <summary>
+/// 每日資產快照。日期一律是帳戶所屬市場自己的日期：台股帳戶用台北日期（週末與休市沿用前一收盤），
+/// 美股帳戶只有美國交易日才有快照，金額就是那一天的美股收盤。總覽用台北日期，
+/// 美股部分取那一天以前最近一個美國交易日；缺那一天的美股快照就沒有總覽，不拿別天的數字代替。
+/// </summary>
 internal static class AssetSnapshotSync
 {
+    private const string WaitingForRate = "等待當日官方匯率";
     private static readonly TimeZoneInfo Taipei = TimeZoneInfo.FindSystemTimeZoneById("Asia/Taipei");
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     {
@@ -20,7 +25,13 @@ internal static class AssetSnapshotSync
     };
 
     private sealed record Job(Guid Account, Guid Owner, DateOnly Date, DateTime Revision,
-        string Market, Holding[]? Holdings, decimal? Cash, decimal? SavedCash, bool UseSavedCash);
+        string Market, Holding[]? Holdings, decimal? Cash, decimal? SavedCash, bool UseSavedCash)
+    {
+        public bool Us => IsUs(Market);
+    }
+
+    /// <summary>Provisional＝當天的官方匯率還沒公布，先用前一筆匯率，公布後同一份工作會再算一次。</summary>
+    private sealed record Outcome(Estimate? Value, string? Reason, bool Provisional = false);
     internal sealed record Estimate(decimal Total, decimal MarketValue, decimal Cash, decimal? Cost, decimal? Unrealized);
 
     internal static async Task RunAsync(string[] args, CancellationToken token = default)
@@ -47,6 +58,11 @@ internal static class AssetSnapshotSync
             {
                 var jobs = await ReadJobsAsync(connection, transaction, day, args[1], token);
                 var job = jobs.Single();
+                if (job.Us && UsSessionFor(day) != day)
+                {
+                    Console.WriteLine($"{day:yyyy-MM-dd} 美股休市，不產生快照。");
+                    continue;
+                }
                 var result = await EstimateAsync(connection, transaction, quotes, job, token);
                 if (result.Value is not { } value)
                 {
@@ -61,17 +77,18 @@ internal static class AssetSnapshotSync
             return;
         }
 
-        // Use the account's recorded cash and inventory during this Taipei day. An overnight
+        // Use the account's recorded cash and inventory during its market day. An overnight
         // retry uses these saved inputs, not the cash and stock list of the next day.
         if (now.TimeOfDay >= TimeSpan.FromHours(18))
-            await CaptureTodayAsync(connection, today, token);
+            await CaptureAsync(connection, "台股", today, false, token);
+        var (usSession, late) = StockReviewSync.SessionFor(now, "美股", NoClosures);
+        await CaptureAsync(connection, "美股", usSession, late, token);
+        await CloseUsHolidayJobsAsync(connection, token);
 
         var jobsToRun = await ReadJobsAsync(connection, null, null, null, token);
-        foreach (var group in jobsToRun.GroupBy(job => (job.Owner, job.Date)))
+        foreach (var group in jobsToRun.Where(job => IsDue(job.Market, job.Date, now)).GroupBy(job => (job.Owner, job.Date)))
         {
-            if (group.Key.Date > today || (group.Key.Date == today && now.TimeOfDay < TimeSpan.FromHours(18)))
-                continue;
-            var estimates = new Dictionary<Guid, (Estimate? Value, string? Reason)>();
+            var estimates = new Dictionary<Guid, Outcome>();
             foreach (var job in group)
             {
                 try
@@ -81,11 +98,61 @@ internal static class AssetSnapshotSync
                 catch (Exception error) when (error is HttpRequestException or JsonException
                     || error is TaskCanceledException && !token.IsCancellationRequested)
                 {
-                    estimates.Add(job.Account, (null, "盤後行情暫時無法取得"));
+                    estimates.Add(job.Account, new(null, "盤後行情暫時無法取得"));
                 }
             }
-            await SaveDayAsync(connection, group.ToArray(), estimates, token);
+            await SaveDayAsync(connection, group.ToArray(), estimates, today, token);
         }
+    }
+
+    private static readonly IReadOnlySet<DateOnly> NoClosures = new HashSet<DateOnly>();
+
+    private static bool IsUs(string market) => market == "美股";
+
+    /// <summary>那一天收盤了沒。台股帳戶等台北 18:00，美股帳戶等美東收盤。</summary>
+    internal static bool IsDue(string market, DateOnly day, DateTimeOffset instant)
+    {
+        if (IsUs(market))
+            return day <= StockReviewSync.SessionFor(instant, market, NoClosures).Date;
+        var now = TimeZoneInfo.ConvertTime(instant, Taipei);
+        var today = DateOnly.FromDateTime(now.DateTime);
+        return day < today || day == today && now.TimeOfDay >= TimeSpan.FromHours(18);
+    }
+
+    /// <summary>總覽在台北日期 day 要用哪一個美國交易日的美股快照：當天，休市就往前找。</summary>
+    internal static DateOnly UsSessionFor(DateOnly day)
+    {
+        while (!MarketHolidayCalendar.IsTradingDay("us", day)) day = day.AddDays(-1);
+        return day;
+    }
+
+    /// <summary>這一天的快照改變時，哪些台北日期的總覽要跟著重算：美股要連同後面的休市日。</summary>
+    internal static DateOnly[] OverviewDays(DateOnly day, bool includesUs, DateOnly today)
+    {
+        var days = new List<DateOnly> { day };
+        for (var next = day.AddDays(1); includesUs && next <= today && UsSessionFor(next) == day; next = next.AddDays(1))
+            days.Add(next);
+        return [.. days];
+    }
+
+    /// <summary>補登持股的日期區間可能含美股週末或假日；那些天沒有收盤，不產生快照。</summary>
+    private static async Task CloseUsHolidayJobsAsync(NpgsqlConnection connection, CancellationToken token)
+    {
+        await using var read = new NpgsqlCommand("""
+            select distinct snapshot_date from public.asset_snapshot_jobs where market = '美股' and status <> 'complete'
+            """, connection);
+        var closed = new List<DateOnly>();
+        await using (var reader = await read.ExecuteReaderAsync(token))
+            while (await reader.ReadAsync(token))
+                if (reader.GetFieldValue<DateOnly>(0) is var day && UsSessionFor(day) != day)
+                    closed.Add(day);
+        if (closed.Count == 0) return;
+        await using var update = new NpgsqlCommand("""
+            update public.asset_snapshot_jobs set status = 'complete', reason = '美股休市'
+            where market = '美股' and status <> 'complete' and snapshot_date = any(@days)
+            """, connection);
+        update.Parameters.AddWithValue("days", closed.ToArray());
+        await update.ExecuteNonQueryAsync(token);
     }
 
     private static async Task<decimal?> PreviewOverviewAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
@@ -94,16 +161,19 @@ internal static class AssetSnapshotSync
         await using var command = new NpgsqlCommand("""
             select case when count(a.id) = count(s.account_id) then coalesce(sum(s.total_value_twd), 0) end
             from public.asset_accounts a
-            left join public.asset_account_value_snapshots s on s.account_id = a.id and s.snapshot_date = @day
+            left join public.asset_account_value_snapshots s on s.account_id = a.id
+                and s.snapshot_date = case when a.market = '美股' then @session else @day end
             where a.owner_id = @owner and a.id <> @account
             """, connection, transaction);
         command.Parameters.AddWithValue("owner", job.Owner);
         command.Parameters.AddWithValue("day", job.Date);
+        command.Parameters.AddWithValue("session", UsSessionFor(job.Date));
         command.Parameters.AddWithValue("account", job.Account);
         return await command.ExecuteScalarAsync(token) is decimal siblings ? siblings + value.Total : null;
     }
 
-    private static async Task CaptureTodayAsync(NpgsqlConnection connection, DateOnly day, CancellationToken token)
+    /// <param name="late">下一個交易日已經開盤，持股可能含新的買賣：只補沒有紀錄的日子，不覆蓋。</param>
+    private static async Task CaptureAsync(NpgsqlConnection connection, string market, DateOnly day, bool late, CancellationToken token)
     {
         await using var tx = await connection.BeginTransactionAsync(token);
         await using (var owners = new NpgsqlCommand("""
@@ -127,14 +197,17 @@ internal static class AssetSnapshotSync
                     group by upper(btrim(ticker))
                 ) p
             ) h on true
+            where a.market = @market
             on conflict (account_id, snapshot_date) do update
             set revision = excluded.revision, market = excluded.market, holdings = excluded.holdings,
                 cash_native = excluded.cash_native, status = 'pending', reason = null
-            where asset_snapshot_jobs.revision < excluded.revision
+            where not @late and asset_snapshot_jobs.revision < excluded.revision
               and (asset_snapshot_jobs.market, asset_snapshot_jobs.holdings, asset_snapshot_jobs.cash_native)
                 is distinct from (excluded.market, excluded.holdings, excluded.cash_native)
             """, connection, tx);
         command.Parameters.AddWithValue("day", day);
+        command.Parameters.AddWithValue("market", market);
+        command.Parameters.AddWithValue("late", late);
         await command.ExecuteNonQueryAsync(token);
         await tx.CommitAsync(token);
     }
@@ -173,32 +246,38 @@ internal static class AssetSnapshotSync
         return [.. jobs];
     }
 
-    private static async Task<(Estimate? Value, string? Reason)> EstimateAsync(NpgsqlConnection connection,
+    private static async Task<Outcome> EstimateAsync(NpgsqlConnection connection,
         NpgsqlTransaction? transaction, ClosingQuotes source, Job job, CancellationToken token)
     {
         if (job.Holdings is null || job.Holdings.Any(row => row.Quantity is null))
-            return (null, "缺當日完整持股");
+            return new(null, "缺當日完整持股");
         if (job.Cash is null && (!job.UseSavedCash || job.SavedCash is null))
-            return (null, "缺已核對的當日現金及交割資料");
+            return new(null, "缺已核對的當日現金及交割資料");
 
-        var usd = job.Market == "美股";
+        var usd = job.Us;
         var rate = 1m;
+        var provisional = false;
         if (usd)
         {
             await using var fx = new NpgsqlCommand("""
-                select rate from public.exchange_rates
-                where base_currency = 'USD' and quote_currency = 'TWD' and rate_date <= @day and rate > 0
-                order by rate_date desc limit 1
+                select r.rate, r.rate_date < @day and not exists (
+                    select 1 from public.exchange_rates later
+                    where later.base_currency = 'USD' and later.quote_currency = 'TWD' and later.rate_date > @day and later.rate > 0)
+                from public.exchange_rates r
+                where r.base_currency = 'USD' and r.quote_currency = 'TWD' and r.rate_date <= @day and r.rate > 0
+                order by r.rate_date desc limit 1
                 """, connection, transaction);
             fx.Parameters.AddWithValue("day", job.Date);
-            if (await fx.ExecuteScalarAsync(token) is not decimal found)
-                return (null, "缺當時可用匯率");
-            rate = found;
+            await using var reader = await fx.ExecuteReaderAsync(token);
+            if (!await reader.ReadAsync(token))
+                return new(null, "缺當時可用匯率");
+            rate = reader.GetDecimal(0);
+            provisional = reader.GetBoolean(1);
         }
         var closes = job.Holdings.Length == 0 ? null : await source.ReadAsync(job.Date, usd, token);
         var cash = job.Cash is { } native ? Round(native * rate) : job.SavedCash!.Value;
         var result = Calculate(job.Holdings, closes, cash, rate);
-        return result is null ? (null, "等待完整盤後行情") : (result, null);
+        return result is null ? new(null, "等待完整盤後行情") : new(result, null, provisional);
     }
 
     internal static Estimate? Calculate(Holding[] holdings, IReadOnlyDictionary<string, decimal>? closes, decimal cash, decimal rate)
@@ -220,16 +299,21 @@ internal static class AssetSnapshotSync
     private static decimal Round(decimal value) => Math.Round(value, 2, MidpointRounding.AwayFromZero);
 
     private static async Task SaveDayAsync(NpgsqlConnection connection, Job[] jobs,
-        IReadOnlyDictionary<Guid, (Estimate? Value, string? Reason)> estimates, CancellationToken token)
+        IReadOnlyDictionary<Guid, Outcome> estimates, DateOnly today, CancellationToken token)
     {
         var day = jobs[0].Date;
         var owner = jobs[0].Owner;
+        var days = OverviewDays(day, jobs.Any(job => job.Us), today);
         await using var tx = await connection.BeginTransactionAsync(token);
         await using var command = new NpgsqlCommand("", connection, tx);
         command.Parameters.AddWithValue("owner", owner);
         command.Parameters.AddWithValue("day", day);
+        command.Parameters.AddWithValue("session", UsSessionFor(day));
+        command.Parameters.AddWithValue("days", days);
+        command.Parameters.AddWithValue("sessions", days.Select(UsSessionFor).ToArray());
         command.Parameters.AddWithValue("accounts", jobs.Select(job => job.Account).ToArray());
         command.Parameters.AddWithValue("versions", jobs.Select(job => job.Revision).ToArray());
+        command.Parameters.AddWithValue("rateReason", WaitingForRate);
         command.CommandText = "select pg_advisory_xact_lock(hashtextextended(@owner::uuid::text, 0))";
         await command.ExecuteNonQueryAsync(token);
         command.CommandText = """
@@ -242,45 +326,59 @@ internal static class AssetSnapshotSync
         if ((long)(await command.ExecuteScalarAsync(token))! != jobs.Length)
             return;
 
-        command.CommandText = """
-            select exists(select 1 from public.asset_accounts a
-                left join public.asset_account_value_snapshots s on s.account_id = a.id and s.snapshot_date = @day
-                left join public.asset_snapshot_jobs j on j.account_id = a.id and j.snapshot_date = @day and j.status <> 'complete'
-                where a.owner_id = @owner and not (a.id = any(@accounts))
-                    and (s.account_id is null or j.account_id is not null))
-            """;
-        var incomplete = (bool)(await command.ExecuteScalarAsync(token))!;
+        // 已經有總覽的日子，同一使用者的帳戶要一起更新，總覽才會一直等於子帳戶合計。
+        // 還沒有總覽時各帳戶先存自己的：美股收盤比台股晚半天以上，不讓台股帳戶等它；最後到齊的那次寫總覽。
+        command.CommandText = "select exists(select 1 from public.asset_value_snapshots where owner_id = @owner and snapshot_date = any(@days))";
+        var published = (bool)(await command.ExecuteScalarAsync(token))!;
+        var incomplete = false;
         var historicalScopeMismatch = false;
-        if (!incomplete && jobs.Any(job => job.UseSavedCash))
+        if (published)
         {
             command.CommandText = """
-                select not exists (
-                    select 1 from public.asset_value_snapshots v
-                    where v.owner_id = @owner and v.snapshot_date = @day and
-                        abs(v.total_value_twd - (
-                            select sum(s.total_value_twd) from public.asset_accounts a
-                            join public.asset_account_value_snapshots s on s.account_id = a.id and s.snapshot_date = @day
-                            where a.owner_id = @owner
-                        )) <= 0.02
-                )
+                select exists(select 1 from public.asset_accounts a
+                    cross join lateral (select case when a.market = '美股' then @session else @day end as day) d
+                    left join public.asset_account_value_snapshots s on s.account_id = a.id and s.snapshot_date = d.day
+                    left join public.asset_snapshot_jobs j on j.account_id = a.id and j.snapshot_date = d.day
+                        and j.status <> 'complete' and j.reason is distinct from @rateReason
+                    where a.owner_id = @owner and not (a.id = any(@accounts))
+                        and (s.account_id is null or j.account_id is not null))
                 """;
-            historicalScopeMismatch = (bool)(await command.ExecuteScalarAsync(token))!;
+            incomplete = (bool)(await command.ExecuteScalarAsync(token))!;
+            if (!incomplete && jobs.Any(job => job.UseSavedCash))
+            {
+                command.CommandText = """
+                    select exists (
+                        select 1 from public.asset_value_snapshots v
+                        where v.owner_id = @owner and v.snapshot_date = @day and
+                            abs(v.total_value_twd - (
+                                select coalesce(sum(s.total_value_twd), 0) from public.asset_accounts a
+                                join public.asset_account_value_snapshots s on s.account_id = a.id
+                                    and s.snapshot_date = case when a.market = '美股' then @session else @day end
+                                where a.owner_id = @owner
+                            )) > 0.02
+                    )
+                    """;
+                historicalScopeMismatch = (bool)(await command.ExecuteScalarAsync(token))!;
+            }
         }
-        var ready = !incomplete && !historicalScopeMismatch && estimates.Values.All(x => x.Value is not null);
+        var blocked = published && (incomplete || historicalScopeMismatch || estimates.Values.Any(x => x.Value is null));
         var rows = jobs.Select(job =>
         {
-            var (value, reason) = estimates[job.Account];
+            var (value, reason, provisional) = estimates[job.Account];
             return new
             {
                 id = job.Account, total = value?.Total, market = value?.MarketValue,
                 cash = value?.Cash, cost = value?.Cost, unrealized = value?.Unrealized,
-                reason = ready ? null : reason ?? (historicalScopeMismatch
-                    ? "當日總覽與子帳戶舊快照範圍待核對" : "等待總覽其他帳戶的同日估值")
+                save = value is not null && !blocked,
+                reason = reason ?? (historicalScopeMismatch ? "當日總覽與子帳戶舊快照範圍待核對"
+                    : blocked ? "等待總覽其他帳戶的同日估值"
+                    : provisional ? WaitingForRate : null)
             };
-        });
+        }).ToArray();
         command.Parameters.AddWithValue("rows", NpgsqlDbType.Jsonb, JsonSerializer.Serialize(rows, Json));
-        if (ready)
+        if (rows.Any(row => row.save))
         {
+            // 金額沒變就不留新的歷程：等匯率的工作每天會重跑好幾次。
             command.CommandText = """
                 update public.asset_snapshot_jobs j
                 set history = history || jsonb_build_array(jsonb_build_object('revision', j.revision,
@@ -288,15 +386,22 @@ internal static class AssetSnapshotSync
                         select to_jsonb(s) from public.asset_account_value_snapshots s
                         where s.account_id = j.account_id and s.snapshot_date = @day
                     ), 'overview', (
-                        select to_jsonb(v) from public.asset_value_snapshots v
-                        where v.owner_id = @owner and v.snapshot_date = @day
+                        select jsonb_agg(to_jsonb(v) order by v.snapshot_date) from public.asset_value_snapshots v
+                        where v.owner_id = @owner and v.snapshot_date = any(@days)
                     )))
-                where j.account_id = any(@accounts) and j.snapshot_date = @day;
+                from jsonb_to_recordset(@rows) as r(id uuid, total numeric, market numeric, cash numeric, cost numeric, save boolean)
+                where r.save and j.account_id = r.id and j.snapshot_date = @day and not exists (
+                    select 1 from public.asset_account_value_snapshots s
+                    where s.account_id = r.id and s.snapshot_date = @day
+                        and (s.total_value_twd, s.market_value_twd, s.cash_twd, s.cost_twd)
+                            is not distinct from (r.total, r.market, r.cash, r.cost));
 
                 insert into public.asset_account_value_snapshots
                     (account_id, snapshot_date, total_value_twd, market_value_twd, cash_twd, cost_twd, unrealized_twd, updated_at)
                 select r.id, @day, r.total, r.market, r.cash, r.cost, r.unrealized, now()
-                from jsonb_to_recordset(@rows) as r(id uuid, total numeric, market numeric, cash numeric, cost numeric, unrealized numeric)
+                from jsonb_to_recordset(@rows) as r(id uuid, total numeric, market numeric, cash numeric, cost numeric,
+                    unrealized numeric, save boolean)
+                where r.save
                 on conflict (account_id, snapshot_date) do update
                 set total_value_twd = excluded.total_value_twd, market_value_twd = excluded.market_value_twd,
                     cash_twd = excluded.cash_twd, cost_twd = excluded.cost_twd, unrealized_twd = excluded.unrealized_twd,
@@ -304,11 +409,16 @@ internal static class AssetSnapshotSync
 
                 insert into public.asset_value_snapshots
                     (owner_id, snapshot_date, total_value_twd, market_value_twd, cash_twd, cost_twd, unrealized_twd, updated_at)
-                select @owner, @day, sum(s.total_value_twd), sum(s.market_value_twd), sum(s.cash_twd),
+                select @owner, d.day, sum(s.total_value_twd), sum(s.market_value_twd), sum(s.cash_twd),
                     case when count(s.cost_twd) = count(*) then sum(s.cost_twd) end,
                     case when count(s.unrealized_twd) = count(*) then sum(s.unrealized_twd) end, now()
-                from public.asset_accounts a join public.asset_account_value_snapshots s on s.account_id = a.id
-                where a.owner_id = @owner and s.snapshot_date = @day
+                from unnest(@days, @sessions) as d(day, session)
+                cross join public.asset_accounts a
+                left join public.asset_account_value_snapshots s on s.account_id = a.id
+                    and s.snapshot_date = case when a.market = '美股' then d.session else d.day end
+                where a.owner_id = @owner
+                group by d.day
+                having count(s.account_id) = count(*)
                 on conflict (owner_id, snapshot_date) do update
                 set total_value_twd = excluded.total_value_twd, market_value_twd = excluded.market_value_twd,
                     cash_twd = excluded.cash_twd, cost_twd = excluded.cost_twd, unrealized_twd = excluded.unrealized_twd,
@@ -333,8 +443,7 @@ internal static class AssetSnapshotSync
 
         public async Task<Dictionary<string, decimal>?> ReadAsync(DateOnly day, bool usd, CancellationToken token)
         {
-            var session = usd ? UsMarketCalendar.ExpectedLatestTradingDate(
-                new DateTimeOffset(day.ToDateTime(new TimeOnly(23, 59)), TimeSpan.FromHours(8))) : day;
+            var session = day;
             var directory = usd ? "imports-us" : "imports";
             for (var lookback = 0; lookback < 8; lookback++, session = session.AddDays(-1))
             {
@@ -351,6 +460,9 @@ internal static class AssetSnapshotSync
                 }
 
                 if (snapshot is null || snapshot.TradingDate != session)
+                    return null;
+                // 美股快照的金額必須是那一天的收盤，不往前找別天代替。
+                if (!snapshot.IsTradingDay && usd)
                     return null;
                 if (!snapshot.IsTradingDay)
                     continue;

@@ -39,7 +39,7 @@ test('舊版出入金開關切換兩種曲線口徑，補登仍按入帳日計�
         assetAnnualSnapshotRows: [{ accountId: 'a', ownerId: '', snapshotYear: 2025, totalAssets: 1000 }],
         assetAccountValueSnapshotRows: [], assetAccountValueSnapshotsAvailable: true,
         assetTrendPeriodByKey: new Map(), ASSET_DEFAULT_TREND_PERIOD: '3M',
-        assetCashFlowAvailable: true, TAIPEI_DATE: { format: () => '2026-11-17' },
+        assetCashFlowAvailable: true, TAIPEI_DATE: { format: () => '2026-11-17' }, assetMarketToday: () => '2026-11-17',
         assetTrendRowsForPeriod: rows => rows,
         assetNumber: value => value == null ? null : Number(value), assetCurrency: String,
         assetFindAccount: () => account, assetAccountView: view => view,

@@ -99,3 +99,23 @@ test('手動持倉與 OCR 用同一登入儲存，成功後安排復盤和資產
     assert.match(call, /if \(response.ok\) \{\s*void requestAssetStockReview/);
     assert.match(functionSource('saveAssetManualHoldings'), /saveAssetHoldings.*'manual'/);
 });
+
+test('持股與出入金的日期用帳戶所屬市場的日期，前端與資料庫同一條規則', () => {
+    const context = { TAIPEI_DATE: { format: () => '2027-01-01' }, NEW_YORK_DATE: { format: () => '2026-12-31' } };
+    vm.runInNewContext(functionSource('assetMarketToday'), context);
+    assert.equal(context.assetMarketToday('美股'), '2026-12-31');
+    assert.equal(context.assetMarketToday('台股'), '2027-01-01');
+    assert.equal(context.assetMarketToday(undefined), '2027-01-01');
+
+    for (const name of ['saveAssetManualHoldings', 'makeAssetHoldingBatchEditor']) {
+        assert.match(functionSource(name), /assetMarketToday\(view\.market\)/);
+        assert.doesNotMatch(functionSource(name), /TAIPEI_DATE/);
+    }
+
+    const sql = fs.readFileSync(path.join(root, 'db', '086_asset_us_trading_date.sql'), 'utf8');
+    assert.match(sql, /= '美股'\s+then 'America\/New_York' else 'Asia\/Taipei' end\)::date;/);
+    // 除了「今天」的定義，函式內容必須與 085 相同。
+    const body = file => fs.readFileSync(path.join(root, 'db', file), 'utf8').replaceAll('\r\n', '\n')
+        .match(/as \$\$([\s\S]*?)\$\$;/)[1].replace(/(    --[^\n]*\n)?    today date := [\s\S]*?::date;\n/, '');
+    assert.equal(body('086_asset_us_trading_date.sql'), body('085_asset_manual_holding_replacement.sql'));
+});

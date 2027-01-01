@@ -227,6 +227,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run daily-snapshot.yml --ref main -f trading-days=300 -f publish-only=true
 
+      # 美股帳戶的每日快照記在美國交易日，金額是當天收盤；收盤檔剛推上 data 分支，這裡就可以重估。
+      # pending 不重拍持股，只算等待中的日期。
+      - name: 重估美股帳戶的每日快照
+        if: ${{ !cancelled() && steps.cache.outputs.changed == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run asset-stock-review.yml --ref main -f market=pending
+
       # 以下每一步都用 !cancelled()，回補失敗不該連帶讓對帳、心跳也整條沒跑，
       # 任何一步紅了整個 job 還是紅的，但彼此的結果不會互相拖累。
       - name: 同步到 Supabase

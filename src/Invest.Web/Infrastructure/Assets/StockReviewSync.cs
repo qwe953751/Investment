@@ -47,7 +47,7 @@ internal static class StockReviewSync
             var (pendingFrom, pendingThrough) = await PendingDatesAsync(connection, account.Id, token);
             if (pendingOnly && pendingFrom is null) continue;
 
-            // OCR uses the Taipei date, which can already be tomorrow in New York.
+            // Older US entries were filed under the Taipei date, which can be tomorrow in New York.
             var reportThrough = pendingThrough > today ? pendingThrough.Value : today;
             var usualStart = today.AddDays(-60);
             var reportFrom = pendingFrom is { } first && (pendingOnly || first < usualStart) ? first : usualStart;

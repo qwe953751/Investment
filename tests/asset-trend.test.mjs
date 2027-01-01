@@ -224,13 +224,15 @@ test('資產異常只通知尚未解決且需要處理的原因', () => {
     const waiting = (snapshot_date, reason) => ({
         snapshot_date, reason, status: 'waiting', revision: '2026-12-31T10:00:00Z'
     });
-    const earlierQuote = waiting('2026-12-30', '等待完整盤後行情');
+    const earlierQuote = waiting('2026-12-29', '等待完整盤後行情');
     const missing = waiting('2026-12-22', '缺已核對的當日現金及交割資料');
     const notices = context.assetSnapshotAlerts([
         waiting(today, '等待總覽其他帳戶的同日估值'),
         waiting(today, '等待完整盤後行情'),
         waiting(today, '盤後行情暫時無法取得'),
         waiting('2026-12-30', '等待總覽其他帳戶的同日估值'),
+        waiting('2026-12-30', '等待完整盤後行情'),
+        waiting('2026-12-24', '等待當日官方匯率'),
         { ...missing, status: 'pending' },
         { ...missing, status: 'complete' },
         earlierQuote,
@@ -238,7 +240,7 @@ test('資產異常只通知尚未解決且需要處理的原因', () => {
         missing
     ], today);
     assert.deepEqual(Array.from(notices, notice => notice.message), [
-        '2026-12-30 等待完整盤後行情',
+        '2026-12-29 等待完整盤後行情',
         '2026-12-22 缺已核對的當日現金及交割資料'
     ]);
     assert.ok(notices.every(notice => notice.source === '資產快照' && notice.resolved_at === null));

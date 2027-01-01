@@ -59,8 +59,15 @@ function assetPerformanceAnnualWindow(valuations, row) {
     return assetPerformanceWindow(valuations.find(point => point.date === start) ?? { date: start, value: null }, row);
 }
 
-// 這天起每日快照由背景工作把同一使用者的全部帳戶一起寫入，可以用來判斷帳戶當時是否存在。
+// 這天起每日快照由背景工作替同一使用者的全部帳戶寫入（美股晚約半天），可以用來判斷帳戶當時是否存在。
 const ASSET_COMPLETE_SNAPSHOTS_SINCE = '2026-12-31';
+
+// 美股帳戶只有美國交易日才有快照。12/31 若是週末就取最後一個平日；美股在平日的 12/31 不休市。
+function assetPerformanceYearEndDate(view, year) {
+    const date = new Date(Date.UTC(year, 11, 31));
+    while (view.market === '美股' && [0, 6].includes(date.getUTCDay())) date.setUTCDate(date.getUTCDate() - 1);
+    return date.toISOString().slice(0, 10);
+}
 
 // 年底總資產：每個帳戶先取手動年度資料，沒有才取 12/31 每日快照。
 // 有帳戶缺值就回 null 並列出是哪幾個，不給部分合計。
@@ -73,8 +80,14 @@ function assetPerformanceYearEnd(views, year) {
         const annual = assetAnnualSnapshotRows.filter(row => row.accountId === view.id && !row.ownerId);
         const own = snapshots.filter(row => row.accountId === view.id);
         const manual = annual.find(row => Number(row.snapshotYear) === year);
-        const value = assetNumber(manual ? manual.totalAssets : own.find(row => row.snapshotDate === date)?.totalValue);
+        const yearEnd = assetPerformanceYearEndDate(view, year);
+        const value = assetNumber(manual ? manual.totalAssets : own.find(row => row.snapshotDate === yearEnd)?.totalValue);
         if (value !== null) return value;
+        // 台北已經跨年、美國還沒：美股的新年度尚未開始，期初就是目前的金額（今年損益 0）。
+        if (!view.incomplete && Number(assetMarketToday(view.market).slice(0, 4)) === year) {
+            const current = assetNumber(view.twdTotalValue) ?? assetNumber(view.totalValue);
+            if (current !== null) return current;
+        }
         // 年底之後還有「別的帳戶有快照、這個帳戶完全沒有資料」的日子，代表帳戶是後來才新增，年底以 0 計。
         const firstSeen = [
             ...own.map(row => row.snapshotDate),
@@ -115,7 +128,7 @@ function assetPerformanceMissingNote(view, year, missing) {
 const assetPerformanceFormalTrend = makeAssetValueTrendCard;
 makeAssetValueTrendCard = function (rows, options) {
     const period = assetTrendPeriodByKey.get(options.periodKey) ?? ASSET_DEFAULT_TREND_PERIOD;
-    const year = TAIPEI_DATE.format(new Date()).slice(0, 4);
+    const year = assetMarketToday(options.market).slice(0, 4);
     const profit = assetTrendMode === 'profit';
     const inMode = points => profit ? points.filter(row => row.date.startsWith(year)) : points;
     const accounts = assetPerformanceScope(options);
@@ -187,7 +200,8 @@ assetAnnualPreviewRowsFor = function (view) {
     const valuations = assetPerformanceValuations(views);
     const last = valuations.at(-1);
     const rows = assetPerformanceFormalAnnualRows(view);
-    const currentYear = Number(TAIPEI_DATE.format(new Date()).slice(0, 4));
+    const marketToday = assetMarketToday(view.market);
+    const currentYear = Number(marketToday.slice(0, 4));
     const confirmedYearEnds = new Map(valuations
         .filter(point => point.date.slice(5) === '12-31')
         .map(point => [Number(point.date.slice(0, 4)), point.value]));
@@ -217,7 +231,7 @@ assetAnnualPreviewRowsFor = function (view) {
         if (assetCashFlowAdjusted && confirmed?.initial != null) return confirmed;
         return {
             start: (row.year - 1) + '-12-31',
-            end: row.auto ? TAIPEI_DATE.format(new Date()) : row.year + '-12-31',
+            end: row.auto ? marketToday : row.year + '-12-31',
             initial: assetPerformanceYearEnd(views, row.year - 1).value,
             final: row.auto ? views.every(account => !account.incomplete) ? row.totalAssets : null
                 : assetPerformanceYearEnd(views, row.year).value
@@ -342,7 +356,7 @@ makeAssetCashFlowSection = function (view) {
     const valuations = assetPerformanceValuations([view]);
     const latest = valuations.at(-1);
     note.textContent = assetPerformanceValuationRows === null ? '日末淨值暫時無法讀取。'
-        : '依券商資料輸入已結束台北日期的台幣帳戶淨值，包含持倉、現金及淨交割款。出入金日期請填實際入帳日。'
+        : '依券商資料輸入已結束的' + (view.market === '美股' ? '美國' : '台北') + '日期的台幣帳戶淨值，包含持倉、現金及淨交割款。出入金日期請填實際入帳日。'
             + (latest ? ' 最近一筆 ' + latest.date + ' · ' + assetCurrency(latest.value) : '');
     details.append(summary, note);
     section.append(details);
@@ -350,7 +364,9 @@ makeAssetCashFlowSection = function (view) {
 
     const form = document.createElement('form');
     form.className = 'asset-editor-form';
-    const yesterday = TAIPEI_DATE.format(new Date(Date.now() - 86_400_000));
+    const previousDay = new Date(assetMarketToday(view.market) + 'T00:00:00Z');
+    previousDay.setUTCDate(previousDay.getUTCDate() - 1);
+    const yesterday = previousDay.toISOString().slice(0, 10);
     const date = assetField(form, 'date', '估值日期', yesterday, { required: true });
     date.max = yesterday;
     const value = assetAmountField(form, '帳戶淨值（TWD）', '', { required: true });

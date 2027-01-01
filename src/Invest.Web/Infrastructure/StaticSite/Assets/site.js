@@ -508,6 +508,20 @@ const TAIPEI_DATE = new Intl.DateTimeFormat('en-CA', {
     timeZone: 'Asia/Taipei', year: 'numeric', month: '2-digit', day: '2-digit'
 });
 
+const NEW_YORK_DATE = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit'
+});
+
+// 資產帳戶的日期一律是該市場自己的日期：美股帳戶用美國日期，台股帳戶與總覽用台北日期。
+// 每日快照（AssetSnapshotSync.cs）與持股儲存函式（db/086）是同一條規則。
+function assetMarketToday(market) {
+    return (market === '美股' ? NEW_YORK_DATE : TAIPEI_DATE).format(new Date());
+}
+
+function assetMarketDateLabel(market) {
+    return market === '美股' ? '美國日期' : '台北';
+}
+
 // 下限原本寫死 09:00（台股正式開盤），但收集器其實從 schedule.intradayStart（07:00）
 // 就開始問 MIS——2026-09-11 查出 MIS 早在 08:41 左右就把 trade_date 換成當天
 // （只是還沒有成交量，是正常的開盤前狀態），08:41～09:00 之間卻完全不會自動更新：
@@ -1417,12 +1431,17 @@ async function loadAlerts() {
 
 function assetSnapshotAlerts(jobs, today) {
     const messages = new Map();
+    // 美股 D 日的收盤檔在台北 D+1 上午才到，所以前一天的工作還在等行情是正常的。
+    const yesterday = new Date(`${today}T00:00:00Z`);
+    yesterday.setUTCDate(yesterday.getUTCDate() - 1);
+    const quotesDueAfter = yesterday.toISOString().slice(0, 10);
 
     for (const job of jobs) {
-        if (job.status !== 'waiting' || !job.reason || job.reason === '等待總覽其他帳戶的同日估值') {
+        if (job.status !== 'waiting' || !job.reason
+            || ['等待總覽其他帳戶的同日估值', '等待當日官方匯率'].includes(job.reason)) {
             continue;
         }
-        if (job.snapshot_date >= today
+        if (job.snapshot_date >= quotesDueAfter
             && ['等待完整盤後行情', '盤後行情暫時無法取得'].includes(job.reason)) {
             continue;
         }
@@ -13070,7 +13089,8 @@ function assetAnnualPreviewFundingCostFor(view, year) {
 }
 
 function assetAnnualPreviewRowsFor(view) {
-    const currentYear = Number(TAIPEI_DATE.format(new Date()).slice(0, 4));
+    const marketToday = assetMarketToday(view.market);
+    const currentYear = Number(marketToday.slice(0, 4));
     const isOwner = view.annualScope === 'owner';
     const accountViews = isOwner && Array.isArray(view.accountViews) ? view.accountViews : [];
     const currentTotal = isOwner
@@ -13088,7 +13108,7 @@ function assetAnnualPreviewRowsFor(view) {
         : assetAnnualPreviewFundingCostFor(view, currentYear)
             ?? assetNumber(view.twdFundingCost)
             ?? assetNumber(view.fundingCost);
-    const today = TAIPEI_DATE.format(new Date()).slice(5).replaceAll('-', '/');
+    const today = marketToday.slice(5).replaceAll('-', '/');
     const scopeId = isOwner ? String(view.ownerId ?? '') : String(view.id ?? '');
     const accountIds = new Set(accountViews.map(account => String(account.id ?? '')));
     const storedByYear = new Map();
@@ -13231,7 +13251,7 @@ function makeAssetAnnualPreviewMetric(rows) {
 }
 
 function assetAnnualPreviewSuggestedYear(rows) {
-    const currentYear = Number(TAIPEI_DATE.format(new Date()).slice(0, 4));
+    const currentYear = rows[0]?.year ?? Number(TAIPEI_DATE.format(new Date()).slice(0, 4));
     const usedYears = new Set(rows.map(row => assetNumber(row.year)).filter(year => year !== null));
 
     for (let year = currentYear - 1; year >= 2000; year -= 1) {
@@ -13567,7 +13587,7 @@ function assetAnnualPreviewMonthRowsFor(view, year) {
         return { available: false, months: [] };
     }
 
-    const today = TAIPEI_DATE.format(new Date());
+    const today = assetMarketToday(view.market);
     const currentYear = Number(today.slice(0, 4));
     const currentMonth = Number(today.slice(5, 7));
     const isOwner = view.annualScope === 'owner';
@@ -14180,7 +14200,7 @@ function makeAssetValueTrendCard(rows, options) {
         const currentChange = row.assetPerformanceCurrent ?? assetTrendChangeMeta(options.currentValue, row.value);
 
         selectedDate.value.textContent = row.date.replaceAll('-', '/');
-        selectedSource.textContent = row.date === TAIPEI_DATE.format(new Date()) ? '今日即時估值' : '';
+        selectedSource.textContent = row.date === assetMarketToday(options.market) ? '今日即時估值' : '';
         selectedTotal.value.textContent = assetCurrency(row.assetPerformanceDisplayedValue ?? row.value);
         chartTitle.textContent = assetTrendTooltipText(row);
         updateChange(selectedChange.item, selectedChange.value, selectedAmount, previousChange);
@@ -14271,8 +14291,8 @@ function makeAssetValueTrend(owner, summary) {
         });
 }
 
-function assetAccountValueTrendRows(accountId, currentTotal) {
-    const today = TAIPEI_DATE.format(new Date());
+function assetAccountValueTrendRows(accountId, currentTotal, market) {
+    const today = assetMarketToday(market);
     const byDate = new Map(assetAccountValueSnapshotRows
         .filter(row => row.accountId === accountId && assetNumber(row.totalValue) !== null)
         .map(row => [row.snapshotDate, {
@@ -14293,8 +14313,9 @@ function assetAccountValueTrendRows(accountId, currentTotal) {
 function makeAssetAccountValueTrend(view) {
     const currentValue = view.incomplete ? null : view.twdTotalValue;
     return makeAssetValueTrendCard(
-        assetAccountValueTrendRows(view.id, currentValue),
+        assetAccountValueTrendRows(view.id, currentValue, view.market),
         {
+            market: view.market,
             periodKey: `account:${view.id}`,
             currentValue,
             available: assetAccountValueSnapshotsAvailable,
@@ -16303,7 +16324,7 @@ function makeAssetHoldings(view) {
             accountId: view.id,
             holdings: view.holdings,
             rows: assetSortHoldings(view.holdings).map(holding => ({ ...holding })),
-            effectiveDate: TAIPEI_DATE.format(new Date()),
+            effectiveDate: assetMarketToday(view.market),
             confirmCash: false
         };
         openAssetEditor('holdings');
@@ -16531,7 +16552,9 @@ function makeAssetCashFlowSection(view) {
 
     const form = document.createElement('form');
     form.className = 'asset-editor-form asset-cash-flow-form';
-    const dateInput = assetField(form, 'date', '實際入帳日', TAIPEI_DATE.format(new Date()), { required: true });
+    const dateInput = assetField(form, 'date',
+        view.market === '美股' ? '實際入帳日（美國日期）' : '實際入帳日',
+        assetMarketToday(view.market), { required: true });
     const directionLabel = document.createElement('label');
     directionLabel.textContent = '類型';
     const directionSelect = document.createElement('select');
@@ -16553,7 +16576,7 @@ function makeAssetCashFlowSection(view) {
         placeholder: '例如：轉入券商帳戶'
     });
     const actions = assetActions(form, '套用這筆出入金', () => {
-        dateInput.value = TAIPEI_DATE.format(new Date());
+        dateInput.value = assetMarketToday(view.market);
         directionSelect.value = 'deposit';
         amountInput.value = '';
         noteInput.value = '';
@@ -16992,12 +17015,12 @@ function makeAssetHoldingBatchEditor(view, draft) {
     note.className = 'asset-local-only-note';
     note.textContent = '以目前持倉為起點，可新增、移除或修改代號、庫存數量與總成本。';
 
-    const today = TAIPEI_DATE.format(new Date());
+    const today = assetMarketToday(view.market);
     const firstDate = new Date(today);
     firstDate.setUTCDate(firstDate.getUTCDate() - 366);
     const dateBlock = document.createElement('div');
     dateBlock.className = 'asset-holding-batch-date';
-    const dateInput = assetField(dateBlock, 'date', '持股生效日期（台北）', draft.effectiveDate, { required: true });
+    const dateInput = assetField(dateBlock, 'date', `持股生效日期（${assetMarketDateLabel(view.market)}）`, draft.effectiveDate, { required: true });
     dateInput.min = firstDate.toISOString().slice(0, 10);
     dateInput.max = today;
     dateInput.disabled = assetsBusy;
@@ -22036,7 +22059,7 @@ async function saveAssetHoldings(view, changes, effectiveDate, throughDate, sour
 }
 
 function saveAssetManualHoldings(view, selected) {
-    const today = TAIPEI_DATE.format(new Date());
+    const today = assetMarketToday(view.market);
     return saveAssetHoldings(view, assetOcrHoldingChanges(view.holdings, selected), today, today, 'manual');
 }
 
@@ -22256,11 +22279,11 @@ function makeAssetScreenshotFlow(view) {
     const cancel = assetButton('取消更新持股', 'asset-secondary-button', cancelAssetScreenshotUpdate);
     cancel.disabled = assetsBusy;
 
-    const today = TAIPEI_DATE.format(new Date());
+    const today = assetMarketToday(view.market);
     const dateBlock = document.createElement('div');
     dateBlock.className = 'asset-ocr-effective-date';
     const dateLabel = document.createElement('label');
-    dateLabel.textContent = '持股生效日期（台北）';
+    dateLabel.textContent = `持股生效日期（${assetMarketDateLabel(view.market)}）`;
     const dateInput = document.createElement('input');
     dateInput.type = 'date';
     dateInput.required = true;
@@ -22273,7 +22296,7 @@ function makeAssetScreenshotFlow(view) {
     dateRange.id = 'asset-ocr-date-range';
     dateRange.setAttribute('aria-live', 'polite');
     const throughLabel = document.createElement('label');
-    throughLabel.textContent = '回補截至日（台北）';
+    throughLabel.textContent = `回補截至日（${assetMarketDateLabel(view.market)}）`;
     const throughInput = document.createElement('input');
     throughInput.type = 'date';
     throughInput.max = today;

@@ -37,7 +37,7 @@ function functionSource(name) {
 
 function annualRows(storedRows, values = {}) {
     const context = {
-        TAIPEI_DATE: { format: () => '2026-09-10' },
+        TAIPEI_DATE: { format: () => '2026-09-10' }, assetMarketToday: () => '2026-09-10',
         assetAnnualSnapshotRows: storedRows
     };
     vm.createContext(context);
@@ -132,7 +132,7 @@ test('金額輸入不在每次 input 事件改寫逗號，離開欄位才格式�
 
 test('新增年度的預設年份會跳過已存在的 2025，指向 2024', () => {
     const context = {
-        TAIPEI_DATE: { format: () => '2026-09-10' }
+        TAIPEI_DATE: { format: () => '2026-09-10' }, assetMarketToday: () => '2026-09-10'
     };
     vm.createContext(context);
     vm.runInContext([
@@ -172,7 +172,7 @@ test('年度資料使用帳戶入金成本，不使用持倉投入成本', () =>
 
 test('年度成本按該曆年累計出入金紀錄，不跨年累加', () => {
     const context = {
-        TAIPEI_DATE: { format: () => '2026-09-10' },
+        TAIPEI_DATE: { format: () => '2026-09-10' }, assetMarketToday: () => '2026-09-10',
         assetAnnualSnapshotRows: [{
             id: 'history-2025',
             ownerId: '',
@@ -227,7 +227,7 @@ test('年度區塊預設收合，且年度淨值名稱改為試算淨值', () =>
 
 test('年度卡的每月 MOM 由日快照取每月最後一筆，並由 1 月向右排序', () => {
     const context = {
-        TAIPEI_DATE: { format: () => '2026-09-10' },
+        TAIPEI_DATE: { format: () => '2026-09-10' }, assetMarketToday: () => '2026-09-10',
         assetAccountValueSnapshotsAvailable: true,
         assetAccountValueSnapshotRows: [
             { accountId: 'account-1', snapshotDate: '2025-12-31', totalValue: 1_000 },
@@ -390,7 +390,7 @@ test('帳戶資料的總獲利沿用外層公式且不可編輯', () => {
 
 test('Dashboard 年度資料由各帳戶逐年彙總，且不提供年度 CRUD', () => {
     const context = {
-        TAIPEI_DATE: { format: () => '2026-09-10' },
+        TAIPEI_DATE: { format: () => '2026-09-10' }, assetMarketToday: () => '2026-09-10',
         assetAnnualSnapshotRows: [
             {
                 id: 'account-a-2025',

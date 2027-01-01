@@ -48,6 +48,7 @@ public sealed class UsDailySnapshotWorkflowTests
         Assert.Contains("changed=true", workflow, StringComparison.Ordinal);
         Assert.Contains("steps.cache.outputs.changed == 'true'", workflow, StringComparison.Ordinal);
         Assert.Contains("gh workflow run daily-snapshot.yml --ref main -f trading-days=300 -f publish-only=true", workflow, StringComparison.Ordinal);
+        Assert.Contains("gh workflow run asset-stock-review.yml --ref main -f market=pending", workflow, StringComparison.Ordinal);
         Assert.DoesNotContain("-- export", workflow, StringComparison.Ordinal);
         Assert.DoesNotContain("scripts/publish-gh-pages.sh", workflow, StringComparison.Ordinal);
     }

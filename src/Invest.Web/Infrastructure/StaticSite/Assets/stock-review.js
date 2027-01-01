@@ -55,7 +55,7 @@ globalThis.assetStockReviewPreview = (() => {
         const marketToday = new Intl.DateTimeFormat('sv-SE', {
             timeZone: payload.market === '美股' ? 'America/New_York' : 'Asia/Taipei'
         }).format(new Date());
-        // OCR 補登採台北曆日。美股市場換日前仍要能看到剛儲存的台北日期。
+        // 2027-01 以前的美股補登記的是台北日期，可能比美國日期早一天，仍要看得到。
         const today = latest?.snapshot_date > marketToday ? latest.snapshot_date : marketToday;
         const through = payload.through && payload.through < today ? payload.through : today;
         const first = new Date(through + 'T00:00:00Z');
