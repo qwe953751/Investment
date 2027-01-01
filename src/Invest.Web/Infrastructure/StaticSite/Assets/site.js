@@ -13580,6 +13580,13 @@ function toggleAssetAnnualPreviewMonth(view, year) {
     renderAssetsDashboard();
 }
 
+// 已結束的月份，最後一筆快照要夠接近月底才能當月底值；連假加週末最多差 3 天。
+// 缺月底那幾天時顯示「—」，不拿月中的數字當月底。
+function assetSnapshotNearMonthEnd(date) {
+    const monthEnd = Date.UTC(Number(date.slice(0, 4)), Number(date.slice(5, 7)), 0);
+    return monthEnd - Date.parse(`${date}T00:00:00Z`) <= 4 * 86_400_000;
+}
+
 function assetAnnualPreviewMonthRowsFor(view, year) {
     const targetYear = assetNumber(year);
 
@@ -13632,6 +13639,12 @@ function assetAnnualPreviewMonthRowsFor(view, year) {
                 byMonth.set(key, { date, value });
             }
         });
+
+        for (const [key, point] of byMonth) {
+            if (key !== today.slice(0, 7) && !assetSnapshotNearMonthEnd(point.date)) {
+                byMonth.delete(key);
+            }
+        }
 
         if (targetYear === currentYear) {
             const current = assetNumber(view.twdTotalValue) ?? assetNumber(view.totalValue);

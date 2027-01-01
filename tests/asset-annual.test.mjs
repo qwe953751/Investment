@@ -242,6 +242,7 @@ test('年度卡的每月 MOM 由日快照取每月最後一筆，並由 1 月向
     vm.createContext(context);
     vm.runInContext([
         functionSource('assetNumber'),
+        functionSource('assetSnapshotNearMonthEnd'),
         functionSource('assetAnnualPreviewMonthRowsFor')
     ].join('\n\n'), context);
 

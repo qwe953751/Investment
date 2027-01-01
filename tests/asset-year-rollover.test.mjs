@@ -58,7 +58,7 @@ function page(today, state = {}, usToday = today) {
     vm.runInContext([
         ...['assetMarketToday', 'assetNumber', 'assetSum', 'assetSumComplete', 'assetCashFlowNet', 'assetNativeToTwd', 'assetTwdToNative',
             'assetYearEndUsdTwdRate', 'assetAnnualPreviewFundingCostNativeFor', 'assetAnnualPreviewFundingCostFor',
-            'assetAnnualPreviewRowsFor', 'assetAnnualPreviewOwnerView', 'assetAnnualPreviewMonthRowsFor',
+            'assetAnnualPreviewRowsFor', 'assetAnnualPreviewOwnerView', 'assetSnapshotNearMonthEnd', 'assetAnnualPreviewMonthRowsFor',
             'assetAnnualPreviewRoundedPercent', 'assetAnnualPreviewTrendClass', 'assetAnnualPreviewPercentText'
         ].map(functionSource),
         formulas,
@@ -165,6 +165,16 @@ test('12/31 是週末時，美股年底取最後一個平日，台股仍取 12/3
     const context = page('2029-01-02', { assetAccountValueSnapshotRows: [
         snapshot('a', '2028-12-31', 100), snapshot('b', '2028-12-28', 1), snapshot('b', '2028-12-29', 200)] });
     assert.equal(context.assetPerformanceYearEnd([accounts()[0], usAccount(0)], 2028).value, 300);
+});
+
+test('缺月底快照的月份顯示缺值，不拿月中的數字當月底；長週末仍算月底', () => {
+    const context = page('2027-01-01', { assetAccountValueSnapshotRows: [
+        snapshot('b', '2026-08-28', 800), snapshot('b', '2026-09-30', 1000), snapshot('b', '2026-10-26', 1300),
+        snapshot('b', '2026-11-30', 1100), snapshot('b', '2026-12-31', 1210)] });
+    const months = context.assetAnnualPreviewMonthRowsFor(usAccount(1210), 2026).months;
+
+    assert.deepEqual([...months.slice(7)].map(row => [row.month, row.value, row.mom]),
+        [[8, 800, null], [9, 1000, 25], [10, null, null], [11, 1100, null], [12, 1210, 10]]);
 });
 
 test('手動年度資料優先於每日快照', () => {
