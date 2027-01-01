@@ -631,7 +631,7 @@ test('K 線尾端日期沿用各頁籤交易日', () => {
     assert.equal(context.klineEndDate(), '2026-09-07');
 });
 
-test('生效日期套用只傳已勾選的持股異動，未勾選的列只可能重排', () => {
+function holdingChangeContext() {
     const context = {
         crypto: { randomUUID: () => 'new-id' },
         assetHoldingSortOrders: rows => [...rows].sort((left, right) => left.ticker.localeCompare(right.ticker))
@@ -641,10 +641,17 @@ test('生效日期套用只傳已勾選的持股異動，未勾選的列只可�
     vm.runInNewContext([
         functionSource('assetHoldingTicker'),
         functionSource('assetHoldingComparable'),
+        functionSource('assetHoldingChangedFields'),
         functionSource('assetNumber'),
         functionSource('assetHoldingWriteBody'),
-        functionSource('assetOcrHoldingChanges')
+        functionSource('assetOcrHoldingChanges'),
+        functionSource('assetHoldingBatchChanges')
     ].join('\n'), context);
+    return context;
+}
+
+test('生效日期套用只傳已勾選的持股異動，未勾選的列只可能重排', () => {
+    const context = holdingChangeContext();
     const holdings = [
         { id: 'apple', ticker: 'AAPL', quantity: 4, sortOrder: 0 },
         { id: 'google', ticker: 'GOOG', quantity: 2, sortOrder: 1 },
@@ -664,4 +671,26 @@ test('生效日期套用只傳已勾選的持股異動，未勾選的列只可�
             market_value: null, unrealized: null, source: 'ocr', sort_order: 2 },
         { id: 'apple', kind: 'removal' }
     ]);
+});
+
+test('批次名單可同時更新、新增及移除，留在名單的持股依代號排序', () => {
+    const { assetHoldingBatchChanges } = holdingChangeContext();
+    const holdings = [
+        { id: 'apple', ticker: 'AAPL', name: 'Apple', quantity: 4, cost: 800, sortOrder: 0 },
+        { id: 'vt', ticker: 'VT', name: 'VT', quantity: 6, cost: 600, sortOrder: 1 }
+    ];
+    const edited = [
+        { ...holdings[1], quantity: '7', cost: '1,000' },
+        { id: 'draft', ticker: '0050', name: '元大台灣50', quantity: '2', cost: '200' }
+    ];
+    const changes = JSON.parse(JSON.stringify(assetHoldingBatchChanges(holdings, edited)));
+    assert.deepEqual(changes.map(({ id, kind, ticker, quantity, cost, sort_order }) =>
+        [id, kind, ticker, quantity, cost, sort_order]), [
+        ['vt', 'update', 'VT', 7, 1000, 1],
+        ['new-id', 'addition', '0050', 2, 200, 0],
+        ['apple', 'removal', undefined, undefined, undefined, undefined]
+    ]);
+    assert.equal(assetHoldingBatchChanges(holdings, holdings).length, 0);
+    assert.ok(assetHoldingBatchChanges(holdings, []).every(change => change.kind === 'removal'));
+    assert.equal(assetHoldingBatchChanges(holdings, []).length, holdings.length);
 });

@@ -3344,7 +3344,8 @@ body {
     line-height: 1.5;
 }
 
-.asset-ocr-effective-date {
+.asset-ocr-effective-date,
+.asset-holding-batch-date {
     display: grid;
     gap: 8px;
     padding: 10px 12px;
@@ -3353,7 +3354,8 @@ body {
     background: var(--surface-alt);
 }
 
-.asset-ocr-effective-date label {
+.asset-ocr-effective-date label,
+.asset-holding-batch-date label {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
@@ -3361,7 +3363,8 @@ body {
     font-weight: 600;
 }
 
-.asset-ocr-effective-date input {
+.asset-ocr-effective-date input,
+.asset-holding-batch-date input {
     box-sizing: border-box;
     min-height: 38px;
     max-width: 100%;
@@ -3373,7 +3376,8 @@ body {
     font: inherit;
 }
 
-.asset-ocr-effective-date p {
+.asset-ocr-effective-date p,
+.asset-holding-batch-date p {
     margin: 0;
     color: var(--text-secondary);
     font-size: 13px;
@@ -3469,6 +3473,10 @@ body {
 .asset-holding-batch-editor > h3,
 .asset-holding-batch-editor > p {
     margin-top: 0;
+}
+
+.asset-holding-batch-date {
+    margin-bottom: 12px;
 }
 
 .asset-holding-batch-table {

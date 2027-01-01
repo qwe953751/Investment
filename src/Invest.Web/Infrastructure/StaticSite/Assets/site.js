@@ -68,6 +68,7 @@ const ASSET_ANNUALIZED_LOCAL_PREVIEW = ['localhost', '127.0.0.1'].includes(windo
 let assetDashboardScreen = 'dashboard';
 let assetSelectedAccountId = '';
 let assetEditorMode = '';
+let assetHoldingBatchDraft = null;
 let assetScreenshotDraft = null;
 let assetScreenshotScanController = null;
 // 每次「開始新一批」（上傳或重整後恢復）都遞增一次，並在該批次的閉包裡記住自己的編號。
@@ -3792,6 +3793,7 @@ function resetAssetSelectionForLogin() {
     assetSelectedAccountId = '';
     assetDashboardScreen = 'dashboard';
     assetEditorMode = '';
+    assetHoldingBatchDraft = null;
     assetActionNotice = '';
 }
 
@@ -13967,6 +13969,7 @@ function openAssetAccount(accountId) {
     assetSelectedAccountId = accountId;
     assetDashboardScreen = 'account';
     assetEditorMode = '';
+    assetHoldingBatchDraft = null;
     assetActionNotice = '';
     renderAssetsDashboard();
 }
@@ -13976,6 +13979,7 @@ function returnToAssetDashboard() {
     assetSelectedAccountId = '';
     assetDashboardScreen = 'dashboard';
     assetEditorMode = '';
+    assetHoldingBatchDraft = null;
     assetActionNotice = '';
     renderAssetsDashboard();
 }
@@ -15885,11 +15889,16 @@ function makeAssetHoldings(view) {
         }
 
         discardAssetScreenshotDraft();
-        assetEditorMode = 'holdings';
-        assetActionNotice = '';
-        renderAssetsDashboard();
+        assetHoldingBatchDraft = {
+            accountId: view.id,
+            holdings: view.holdings,
+            rows: assetSortHoldings(view.holdings).map(holding => ({ ...holding })),
+            effectiveDate: TAIPEI_DATE.format(new Date()),
+            confirmCash: false
+        };
+        openAssetEditor('holdings');
     });
-    editAll.disabled = assetsBusy || view.holdings.length === 0;
+    editAll.disabled = assetsBusy || assetEditorMode === 'holdings';
     const removeAll = assetButton(
         `刪除全部持倉（${view.holdings.length}）`,
         'asset-danger-button',
@@ -15907,7 +15916,7 @@ function makeAssetHoldings(view) {
                 () => saveAssetManualHoldings(view, view.holdings.map(holding => ({ kind: 'removal', holding }))),
                 `已刪除全部 ${view.holdings.length} 筆持倉。`);
     });
-    removeAll.disabled = assetsBusy || view.holdings.length === 0;
+    removeAll.disabled = assetsBusy || assetEditorMode === 'holdings' || view.holdings.length === 0;
     if (assetActiveOwner()?.name === 'Frank' && view.market === '台股' && view.name === '台股操作') {
         headingMain.append(assetButton('Excel', 'asset-excel-entry-button', () => openAssetExcelView(view)));
     }
@@ -15916,8 +15925,8 @@ function makeAssetHoldings(view) {
     headingRow.append(headingMain, headingActions);
     section.append(headingRow);
 
-    if (assetEditorMode === 'holdings') {
-        section.append(makeAssetHoldingBatchEditor(view));
+    if (assetEditorMode === 'holdings' && assetHoldingBatchDraft?.accountId === view.id) {
+        section.append(makeAssetHoldingBatchEditor(view, assetHoldingBatchDraft));
         return section;
     }
 
@@ -16544,143 +16553,188 @@ function makeAssetHoldingEditableInput(field, value) {
     return input;
 }
 
-function makeAssetHoldingBatchEditor(view) {
+function assetHoldingBatchChanges(holdings, rows) {
+    const originals = new Map(holdings.map(holding => [holding.id, holding]));
+    const selected = [];
+
+    for (const row of rows) {
+        const holding = originals.get(row.id);
+        if (holding === undefined) {
+            selected.push({ kind: 'addition', draft: row });
+        } else if (assetHoldingChangedFields(holding, row).length > 0) {
+            selected.push({ kind: 'update', holding, draft: row });
+        }
+        originals.delete(row.id);
+    }
+
+    for (const holding of originals.values()) {
+        selected.push({ kind: 'removal', holding });
+    }
+    return assetOcrHoldingChanges(holdings, selected);
+}
+
+function makeAssetHoldingBatchEditor(view, draft) {
     const panel = document.createElement('form');
     panel.className = 'asset-editor-panel asset-holding-batch-editor';
+    panel.noValidate = true;
     const heading = document.createElement('h3');
-    heading.textContent = `編輯全部持倉（${view.holdings.length} 筆）`;
     const note = document.createElement('p');
     note.className = 'asset-local-only-note';
-    note.textContent = '只需修改代號、庫存數量與總成本；名稱、市值與未實現損益都由名冊及最新行情自動帶入。儲存後依代號重排。';
+    note.textContent = '以目前持倉為起點，可新增、移除或修改代號、庫存數量與總成本。';
+
+    const today = TAIPEI_DATE.format(new Date());
+    const firstDate = new Date(today);
+    firstDate.setUTCDate(firstDate.getUTCDate() - 366);
+    const dateBlock = document.createElement('div');
+    dateBlock.className = 'asset-holding-batch-date';
+    const dateInput = assetField(dateBlock, 'date', '持股生效日期（台北）', draft.effectiveDate, { required: true });
+    dateInput.min = firstDate.toISOString().slice(0, 10);
+    dateInput.max = today;
+    dateInput.disabled = assetsBusy;
+    const dateRange = document.createElement('p');
+    dateRange.id = 'asset-holding-batch-date-range';
+    dateRange.setAttribute('aria-live', 'polite');
+    dateInput.setAttribute('aria-describedby', dateRange.id);
+    const cashLabel = document.createElement('label');
+    const cashCheck = document.createElement('input');
+    cashCheck.type = 'checkbox';
+    cashCheck.checked = draft.confirmCash;
+    cashCheck.disabled = assetsBusy;
+    cashCheck.addEventListener('change', () => { draft.confirmCash = cashCheck.checked; });
+    cashLabel.append(cashCheck, ' 我已核對區間內的留存現金與交割資料，可用於歷史重估');
+    dateBlock.append(dateRange, cashLabel);
+
+    const refreshDateRange = () => {
+        const historical = dateInput.value !== '' && dateInput.value < today;
+        cashLabel.hidden = !historical;
+        dateRange.textContent = !dateInput.validity.valid
+            ? `請選擇 ${dateInput.min} 至 ${today} 的日期。`
+            : historical
+                ? `${dateInput.value} 至今天（${today}）的每日持股，以及目前持倉，都會覆蓋成下方名單。`
+                : `覆蓋今天（${today}）的持股快照與目前持倉。`;
+    };
+    dateInput.addEventListener('input', () => {
+        draft.effectiveDate = dateInput.value;
+        draft.confirmCash = false;
+        cashCheck.checked = false;
+        refreshDateRange();
+    });
+    refreshDateRange();
+
     const table = document.createElement('table');
     table.className = 'asset-preview-table asset-holding-batch-table';
     const body = document.createElement('tbody');
-    const labels = ['代號', '名稱（自動）', '庫存數量', '總成本'];
+    const labels = ['代號', '名稱（自動）', '庫存數量', '總成本', '操作'];
+    const savedNames = new Map(draft.holdings.map(holding => [assetHoldingTicker(holding), holding.name]));
+    const displayName = ticker => assetKnownStockName(ticker) || savedNames.get(ticker) || '';
+    const updateCount = () => {
+        heading.textContent = `編輯全部持倉（${draft.rows.length} 筆）`;
+    };
 
-    for (const holding of assetSortHoldings(view.holdings)) {
+    const appendRow = holding => {
         const row = document.createElement('tr');
-        row.dataset.holdingId = holding.id;
 
         const tickerInput = makeAssetHoldingEditableInput('ticker', holding.ticker);
+        tickerInput.disabled = assetsBusy;
         const tickerCell = document.createElement('td');
         tickerCell.append(tickerInput);
         row.append(tickerCell);
         const nameCell = document.createElement('td');
         nameCell.className = 'asset-auto-holding-name';
-        nameCell.textContent = holding.name || assetKnownStockName(holding.ticker) || '—';
+        nameCell.textContent = displayName(assetHoldingTicker(holding)) || '—';
         row.append(nameCell);
 
         for (const field of ASSET_EDITABLE_HOLDING_FIELDS.slice(1)) {
             const cell = document.createElement('td');
             const input = makeAssetHoldingEditableInput(field, holding[field]);
             input.required = true;
+            input.disabled = assetsBusy;
+            const updateDraft = () => { holding[field] = input.value; };
+            input.addEventListener('input', updateDraft);
+            if (field === 'cost') input.addEventListener('blur', updateDraft);
             cell.append(input);
             row.append(cell);
         }
 
         const updateAutomaticName = async () => {
-            tickerInput.setCustomValidity('');
-            try {
-                await ensureAssetTickerCatalog();
-                nameCell.textContent = assetKnownStockName(assetHoldingTicker({ ticker: tickerInput.value })) || '—';
-            } catch {
-                nameCell.textContent = '行情載入後自動帶入';
-            }
+            await ensureAssetTickerCatalog().catch(() => {});
+            nameCell.textContent = displayName(assetHoldingTicker(holding)) || '—';
         };
-        tickerInput.addEventListener('input', () => { void updateAutomaticName(); });
-        tickerInput.addEventListener('blur', () => { void updateAutomaticName(); });
+        tickerInput.addEventListener('input', () => {
+            holding.ticker = tickerInput.value;
+            void updateAutomaticName();
+        });
+
+        const removeCell = document.createElement('td');
+        const remove = assetButton('移除', 'asset-secondary-button', () => {
+            draft.rows.splice(draft.rows.indexOf(holding), 1);
+            row.remove();
+            updateCount();
+        });
+        remove.disabled = assetsBusy;
+        removeCell.append(remove);
+        row.append(removeCell);
         body.append(row);
+        return tickerInput;
+    };
+    for (const holding of draft.rows) {
+        appendRow(holding);
     }
+    updateCount();
 
     table.append(assetTableHead(labels), body);
+    const add = assetButton('新增一列', 'asset-secondary-button', () => {
+        const row = { id: crypto.randomUUID(), ticker: '', name: '', quantity: '', cost: '' };
+        draft.rows.push(row);
+        appendRow(row).focus();
+        updateCount();
+    });
+    add.disabled = assetsBusy;
     const actions = assetActions(panel, '儲存全部持倉', () => {
+        if (assetsBusy) return;
+        assetHoldingBatchDraft = null;
         assetEditorMode = '';
         assetActionNotice = '已取消批次編輯，持倉沒有變動。';
         renderAssetsDashboard();
     });
+    actions.prepend(add);
 
     panel.addEventListener('submit', async event => {
         event.preventDefault();
-        try {
-            await ensureAssetTickerCatalog();
-        } catch {
-            // 名冊不可用時仍能保存代號與數量；顯示端之後會再嘗試自動帶入。
-        }
-        const originals = new Map(view.holdings.map(holding => [holding.id, holding]));
-        const rows = [...body.querySelectorAll('tr')].map(element => {
-            const id = String(element.dataset.holdingId ?? '');
-            const original = originals.get(id) ?? {};
-            const tickerInput = element.querySelector('input[data-field="ticker"]');
-            const ticker = assetHoldingTicker({ ticker: tickerInput?.value ?? '' });
-            return {
-                id,
-                draft: {
-                    ...assetDraftRowFrom(original),
-                    ticker,
-                    name: assetKnownStockName(ticker)
-                        || (ticker === assetHoldingTicker(original) ? original.name : ''),
-                    quantity: element.querySelector('input[data-field="quantity"]')?.value.trim() ?? '',
-                    cost: element.querySelector('input[data-field="cost"]')?.value.trim() ?? '',
-                    marketValue: '',
-                    unrealized: ''
-                },
-                tickerInput
-            };
-        });
-        const seen = new Map();
-
-        for (const row of rows) {
-            const ticker = assetHoldingTicker(row.draft);
-            const input = row.tickerInput;
-
-            if (input === null) {
-                continue;
-            }
-
-            input.setCustomValidity('');
-
-            if (ticker === '') {
-                input.setCustomValidity('代號不可空白。');
-                input.reportValidity();
-                return;
-            }
-
-            if (seen.has(ticker)) {
-                input.setCustomValidity(`代號「${ticker}」重複。`);
-                input.reportValidity();
-                return;
-            }
-
-            seen.set(ticker, row.id);
+        if (assetsBusy || !dateInput.reportValidity()) return;
+        const seen = new Set();
+        for (const [index, holding] of draft.rows.entries()) {
+            const inputs = body.rows[index].querySelectorAll('input');
+            const [ticker, quantity, cost] = inputs;
+            const symbol = assetHoldingTicker(holding);
+            ticker.setCustomValidity(symbol === '' ? '代號不可空白。'
+                : seen.has(symbol) ? `代號「${symbol}」重複。` : '');
+            quantity.setCustomValidity(assetNumber(holding.quantity) > 0 ? '' : '庫存數量須大於零。');
+            cost.setCustomValidity(typeof assetHoldingComparable(holding.cost) === 'number' ? '' : '請輸入有效的總成本。');
+            if (![...inputs].every(input => input.reportValidity())) return;
+            seen.add(symbol);
         }
 
-        const sortOrderById = new Map(assetHoldingSortOrders(rows.map(row => ({
-            id: row.id,
-            ticker: row.draft.ticker
-        }))).map(order => [order.id, order.sortOrder]));
-        const writes = rows.filter(row => {
-            const original = originals.get(row.id);
-            return original !== undefined && (assetHoldingChangedFields(original, row.draft).length > 0
-                || (assetNumber(original.sortOrder) ?? 0) !== sortOrderById.get(row.id));
-        });
-
-        if (writes.length === 0) {
-            assetEditorMode = '';
-            assetActionNotice = '沒有持倉變更；仍維持依代號排序。';
-            assetHoldingSortKey = 'ticker';
-            assetHoldingSortDirection = 'asc';
-            renderAssetsDashboard();
-            return;
-        }
+        const effectiveDate = dateInput.value;
+        const dateText = effectiveDate === today ? today : `${effectiveDate} 至 ${today}`;
+        const listText = draft.rows.length === 0 ? '空名單（清空持倉）' : `${draft.rows.length} 筆持倉`;
+        if (!window.confirm(`確定用${listText}覆蓋「${view.name}」${dateText} 的每日持股及目前持倉？`)) return;
 
         const done = await runAssetAction(
-            `儲存 ${writes.length} 筆持倉中…`,
-            () => saveAssetManualHoldings(view, writes.map(row => ({
-                kind: 'update', holding: originals.get(row.id), draft: row.draft
-            }))),
-            `已儲存 ${writes.length} 筆持倉，並依代號重新排序。`);
+            '正在覆蓋持倉與每日快照…',
+            async () => {
+                await ensureAssetTickerCatalog().catch(() => {});
+                const changes = assetHoldingBatchChanges(draft.holdings, draft.rows.map(row => {
+                    const ticker = assetHoldingTicker(row);
+                    return { ...row, ticker, name: displayName(ticker) };
+                }));
+                await saveAssetHoldings({ ...view, holdings: draft.holdings }, changes,
+                    effectiveDate, today, 'manual_replace', draft.confirmCash && effectiveDate < today);
+            },
+            `已用${listText}更新 ${dateText} 與目前持倉。資產快照待重估。`);
 
-        if (done) {
+        if (done && assetHoldingBatchDraft === draft) {
+            assetHoldingBatchDraft = null;
             assetEditorMode = '';
             assetHoldingSortKey = 'ticker';
             assetHoldingSortDirection = 'asc';
@@ -16688,7 +16742,7 @@ function makeAssetHoldingBatchEditor(view) {
         }
     });
 
-    panel.append(heading, note, table, actions);
+    panel.append(heading, note, dateBlock, table, actions);
     return panel;
 }
 
@@ -21554,7 +21608,9 @@ async function saveAssetHoldings(view, changes, effectiveDate, throughDate, sour
             throw new Error('目前登入的帳號不能更新這個帳戶的持股');
         }
         if (error?.message === 'asset_ocr_holdings_changed') {
-            throw new Error('帳戶持股已更新，請重新核對差異');
+            throw new Error(source === 'manual_replace'
+                ? '帳戶持股已更新，請取消並重新開啟批次編輯'
+                : '帳戶持股已更新，請重新核對差異');
         }
         if (error?.message === 'asset_confirmed_holdings_after_effective_date') {
             throw new Error('區間內已有後續持倉異動，請縮短區間並重新核對');
