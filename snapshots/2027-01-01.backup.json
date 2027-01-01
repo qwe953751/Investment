@@ -1,0 +1,70 @@
+{
+  "schemaVersion": 2,
+  "date": "2027-01-01",
+  "createdAt": "2027-01-01T10:18:42.446802+00:00",
+  "publicRows": {
+    "asset_accounts": 5,
+    "asset_annual_snapshots": 3,
+    "asset_cash_flows": 10,
+    "asset_holdings": 45,
+    "asset_operation_rows": 26,
+    "asset_operation_settings": 1,
+    "asset_owners": 2,
+    "exchange_rates": 84,
+    "heartbeat": 145,
+    "intraday_curve": 8591,
+    "market_flags": 37,
+    "notes": 78,
+    "podcast_prompts": 1,
+    "podcast_sources": 34,
+    "schema_migrations": 86,
+    "securities": 2820,
+    "site_alerts": 127,
+    "site_permission_version": 1,
+    "topic_edits": 6,
+    "topic_source": 2,
+    "us_watchlist": 25
+  },
+  "protectedRows": {
+    "access_share_links": 8,
+    "asset_operation_group_columns": 48,
+    "asset_operation_snapshots": 119,
+    "asset_operation_sync_operations": 109,
+    "asset_operation_sync_state": 1,
+    "ocr_evaluations": 45,
+    "ocr_jobs": 412,
+    "ocr_user_routing": 2,
+    "ocr_workers": 2,
+    "asset_performance_valuations": 0,
+    "asset_stock_review": 170,
+    "asset_value_snapshots": 206,
+    "asset_account_value_snapshots": 493,
+    "asset_snapshot_jobs": 8
+  },
+  "files": {
+    "2027-01-01.backup.cms": {
+      "sha256": "f409420341c50f6717361accc797417dbdaf6843793eed2d641a6a9f1f72a233",
+      "bytes": 829077
+    }
+  },
+  "materialEvents": {
+    "file": "2027-01-01.json.gz.cms",
+    "sha256": "a94247788e5ecc11b97a68b25769f4225600b62edcb5773109f0ec89f4c6ef75",
+    "chainFiles": 41,
+    "rows": 22613
+  },
+  "omitted": [
+    "daily_quotes",
+    "intraday_quotes",
+    "intraday_runs",
+    "intraday_topic_heat",
+    "monthly_revenue",
+    "revenue_history",
+    "revenue_latest",
+    "material_events",
+    "device_sessions",
+    "private_notes",
+    "admin_bgm"
+  ],
+  "encryption": "CMS AES-256-GCM"
+}
