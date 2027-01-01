@@ -187,17 +187,36 @@ function createEdgeHarness({
             if (target === 'https://generativelanguage.googleapis.com/v1beta/files/mock-ep724' && options.method === 'DELETE') {
                 return new Response('{}', { status: 200 });
             }
-            if (target.includes(':generateContent')) {
+            if (target === 'https://generativelanguage.googleapis.com/v1beta/interactions' && options.method === 'POST') {
                 if (typeof geminiHandler === 'function') {
                     return geminiHandler(target, options);
                 }
                 return Response.json({
-                    candidates: [{ content: { parts: [
-                        { thought: true, text: 'separate thought part' },
-                        { text: JSON.stringify(SAMPLE_GEMINI_RESULT) }
-                    ] } }],
-                    usageMetadata: { promptTokenCount: 112000, candidatesTokenCount: 1850 }
-                });
+                    id: 'int_mock_ep724',
+                    model: 'gemini-4-helium',
+                    status: 'in_progress'
+                }, { status: 200 });
+            }
+            if (target.startsWith('https://generativelanguage.googleapis.com/v1beta/interactions/') && target.endsWith('/cancel') && options.method === 'POST') {
+                if (typeof geminiHandler === 'function') {
+                    return geminiHandler(target, options);
+                }
+                return Response.json({ id: 'int_mock_ep724', status: 'cancelled' }, { status: 200 });
+            }
+            if (target.startsWith('https://generativelanguage.googleapis.com/v1beta/interactions/') && options.method === 'GET') {
+                if (typeof geminiHandler === 'function') {
+                    return geminiHandler(target, options);
+                }
+                return Response.json({
+                    id: 'int_mock_ep724',
+                    model: 'gemini-4-helium',
+                    status: 'completed',
+                    steps: [
+                        { type: 'thought', content: [{ type: 'thought', text: 'separate thought part' }] },
+                        { type: 'model_output', content: [{ type: 'text', text: JSON.stringify(SAMPLE_GEMINI_RESULT) }] }
+                    ],
+                    usage: { input_tokens: 112000, output_tokens: 1850 }
+                }, { status: 200 });
             }
             throw new Error(`unexpected fetch: ${target}`);
         }
@@ -254,7 +273,7 @@ test('Edge Function rejects private/unavailable YouTube videos and unsafe Apple 
     const response = await harness.handler(makeRequest());
     assert.equal(response.status, 422);
     assert.equal((await response.json()).error, 'youtube_unavailable');
-    assert.equal(harness.calls.some(call => call.url.includes(':generateContent')), false);
+    assert.equal(harness.calls.some(call => call.url.includes('/v1beta/interactions')), false);
 
     const privateAudioHarness = createEdgeHarness({
         audioFinalUrl: 'https://169.254.169.254/latest/meta-data'
@@ -264,73 +283,101 @@ test('Edge Function rejects private/unavailable YouTube videos and unsafe Apple 
     }));
     assert.equal(ssrfResp.status, 422);
     assert.equal((await ssrfResp.json()).error, 'podcast_unavailable');
-    assert.equal(privateAudioHarness.calls.some(call => call.url.includes(':generateContent')), false);
+    assert.equal(privateAudioHarness.calls.some(call => call.url.includes('/v1beta/interactions')), false);
 });
 
-test('Edge Function parses YouTube EP724 metadata, uses sampled fps=0.05 without broken transcript mode, and calls Helium Medium first', async () => {
+test('Edge Function Route A starts YouTube EP724 background interaction on Helium Medium and polls to completion', async () => {
     const harness = createEdgeHarness();
-    const response = await harness.handler(makeRequest());
-    assert.equal(response.status, 200);
-    const data = await response.json();
+    const startResp = await harness.handler(makeRequest());
+    assert.equal(startResp.status, 202);
+    const started = await startResp.json();
 
-    assert.equal(data.time, '2026-12-19T15:30');
+    assert.equal(started.status, 'in_progress');
+    assert.equal(started.interactionId, 'int_mock_ep724');
+    assert.equal(started.time, '2026-12-19T15:30');
+    assert.equal(started.episode, 'EP724');
+    assert.equal(started.meta.sourceType, 'youtube');
+    assert.equal(started.meta.videoId, 'okDII8G-uvo');
+    assert.equal(started.meta.canonicalUrl, 'https://www.youtube.com/watch?v=okDII8G-uvo');
+    assert.equal(started.meta.model, 'gemini-4-helium');
+    assert.equal(started.meta.thinkingLevel, 'MEDIUM');
+    assert.equal(started.meta.mediaMode, 'youtube_url');
+    assert.equal(started.meta.durationSeconds, 3203);
+
+    const startCall = harness.calls.find(call => call.url.endsWith('/v1beta/interactions') && call.options.method === 'POST');
+    assert.ok(startCall);
+    assert.equal(startCall.url.includes('key='), false, 'API key must not be placed in query string');
+    assert.equal(startCall.options.headers['x-goog-api-key'], 'fake-gemini-key');
+    const payload = JSON.parse(startCall.options.body);
+    assert.equal(payload.model, 'gemini-4-helium');
+    assert.equal(payload.background, true);
+    assert.equal(payload.store, true);
+    assert.deepEqual(payload.generation_config, { thinking_level: 'medium' });
+    assert.deepEqual(payload.input[0], { type: 'video', uri: 'https://www.youtube.com/watch?v=okDII8G-uvo' });
+    assert.equal(payload.response_format.mime_type, 'application/json');
+
+    const pollResp = await harness.handler(makeRequest({
+        action: 'poll',
+        interactionId: started.interactionId
+    }));
+    assert.equal(pollResp.status, 200);
+    const data = await pollResp.json();
+    assert.equal(data.status, 'completed');
     assert.equal(data.episode, 'EP724');
     assert.match(data.analysis, /【核心主題與市場背景】/);
     assert.deepEqual(data.generated.targets, ['聯發科 (2454)', 'Broadcom (AVGO)']);
     assert.equal(data.generated.stance, '偏多');
-    assert.equal(data.meta.sourceType, 'youtube');
-    assert.equal(data.meta.videoId, 'okDII8G-uvo');
-    assert.equal(data.meta.canonicalUrl, 'https://www.youtube.com/watch?v=okDII8G-uvo');
-    assert.equal(data.meta.model, 'gemini-4-helium');
-    assert.equal(data.meta.thinkingLevel, 'MEDIUM');
-    assert.equal(data.meta.mediaMode, 'sampled');
-    assert.equal(data.meta.durationSeconds, 3203);
-
-    const geminiCall = harness.calls.find(call => call.url.includes(':generateContent'));
-    assert.ok(geminiCall);
-    assert.match(geminiCall.url, /\/models\/gemini-4-helium:generateContent$/);
-    assert.equal(geminiCall.url.includes('key='), false, 'API key must not be placed in query string');
-    assert.equal(geminiCall.options.headers['x-goog-api-key'], 'fake-gemini-key');
-    const payload = JSON.parse(geminiCall.options.body);
-    assert.equal(payload.contents[0].parts[0].fileData.fileUri, 'https://www.youtube.com/watch?v=okDII8G-uvo');
-    assert.equal(payload.contents[0].parts[0].mediaProcessing, undefined);
-    assert.deepEqual(payload.contents[0].parts[0].videoMetadata, { fps: 0.05 });
-    assert.equal(payload.generationConfig.mediaResolution, 'MEDIA_RESOLUTION_LOW');
-    assert.deepEqual(payload.generationConfig.thinkingConfig, { thinkingLevel: 'MEDIUM' });
-    assert.equal(payload.generationConfig.responseMimeType, 'application/json');
+    assert.equal(data.meta.promptTokens, 112000);
+    assert.equal(data.meta.outputTokens, 1850);
 });
 
-test('Edge Function parses Apple Podcast EP724, streams MP3 to Gemini File API, and always deletes temporary file', async () => {
+test('Edge Function Route A keeps uploaded Apple Podcast audio alive during background run and deletes on poll completion or failure', async () => {
     const harness = createEdgeHarness();
-    const response = await harness.handler(makeRequest({
+    const startResp = await harness.handler(makeRequest({
+        action: 'start',
         url: 'https://podcasts.apple.com/tw/podcast/ep724/id1500839292?i=1000808359453'
     }));
-    assert.equal(response.status, 200);
-    const data = await response.json();
+    assert.equal(startResp.status, 202);
+    const started = await startResp.json();
 
-    assert.equal(data.time, '2026-12-19T14:43');
-    assert.equal(data.episode, 'EP724');
-    assert.equal(data.meta.sourceType, 'apple_podcast');
-    assert.equal(data.meta.podcastId, '1500839292');
-    assert.equal(data.meta.episodeId, '1000808359453');
-    assert.equal(data.meta.timeSource, 'itunes');
-    assert.equal(data.meta.mediaMode, 'audio_file');
-    assert.equal(data.meta.durationSeconds, 3203);
-    assert.equal(typeof data.meta.uploadMs, 'number');
+    assert.equal(started.time, '2026-12-19T14:43');
+    assert.equal(started.episode, 'EP724');
+    assert.equal(started.uploadedFileName, 'files/mock-ep724');
+    assert.equal(started.meta.sourceType, 'apple_podcast');
+    assert.equal(started.meta.podcastId, '1500839292');
+    assert.equal(started.meta.episodeId, '1000808359453');
+    assert.equal(started.meta.timeSource, 'itunes');
+    assert.equal(started.meta.mediaMode, 'audio_file');
+    assert.equal(started.meta.durationSeconds, 3203);
+    assert.equal(typeof started.meta.uploadMs, 'number');
 
-    const geminiCall = harness.calls.find(call => call.url.includes(':generateContent'));
-    assert.ok(geminiCall);
-    const payload = JSON.parse(geminiCall.options.body);
-    assert.equal(payload.contents[0].parts[0].fileData.fileUri, 'https://generativelanguage.googleapis.com/v1beta/files/mock-ep724');
-    assert.equal(payload.contents[0].parts[0].fileData.mimeType, 'audio/mpeg');
-    assert.equal(payload.contents[0].parts[0].videoMetadata, undefined);
-    assert.equal(payload.generationConfig.mediaResolution, undefined);
+    const startCall = harness.calls.find(call => call.url.endsWith('/v1beta/interactions') && call.options.method === 'POST');
+    assert.ok(startCall);
+    const payload = JSON.parse(startCall.options.body);
+    assert.deepEqual(payload.input[0], {
+        type: 'audio',
+        uri: 'https://generativelanguage.googleapis.com/v1beta/files/mock-ep724',
+        mime_type: 'audio/mpeg'
+    });
 
-    const deleteCall = harness.calls.find(call =>
-        call.url === 'https://generativelanguage.googleapis.com/v1beta/files/mock-ep724' && call.options.method === 'DELETE');
-    assert.ok(deleteCall, 'temporary Gemini audio file must be deleted in finally');
+    // start 成功進入背景時不可提前刪檔
+    assert.equal(
+        harness.calls.some(call => call.url === 'https://generativelanguage.googleapis.com/v1beta/files/mock-ep724' && call.options.method === 'DELETE'),
+        false,
+        'uploaded audio must remain available while background interaction is in progress'
+    );
 
-    // Verify cleanup also runs when Gemini fails
+    // poll 完成後立即刪除暫存音檔
+    const pollResp = await harness.handler(makeRequest({
+        action: 'poll',
+        interactionId: started.interactionId,
+        uploadedFileName: started.uploadedFileName
+    }));
+    assert.equal(pollResp.status, 200);
+    assert.ok(harness.calls.some(call =>
+        call.url === 'https://generativelanguage.googleapis.com/v1beta/files/mock-ep724' && call.options.method === 'DELETE'));
+
+    // start 階段失敗時立即清理暫存音檔
     const failHarness = createEdgeHarness({
         geminiHandler: () => Response.json({ error: { message: 'Forbidden' } }, { status: 403 })
     });
@@ -342,7 +389,7 @@ test('Edge Function parses Apple Podcast EP724, streams MP3 to Gemini File API, 
         call.url === 'https://generativelanguage.googleapis.com/v1beta/files/mock-ep724' && call.options.method === 'DELETE'));
 });
 
-test('Edge Function falls back from overloaded Helium Medium to Helium Low / Alias within 2-minute budget', async () => {
+test('Edge Function fails fast on 429 daily quota without retrying, retries fast 503 at most once on Helium only, and validates cancel/poll params', async () => {
     const fastTimers = {
         setTimeout(callback, delay) {
             return setTimeout(callback, delay < 5000 ? 0 : delay);
@@ -350,88 +397,112 @@ test('Edge Function falls back from overloaded Helium Medium to Helium Low / Ali
         clearTimeout
     };
 
-    // Case 1: Helium Medium 503 -> Helium Low succeeds
-    let call1 = 0;
-    const case1 = createEdgeHarness({
+    // 429 每日額度用完：立即停止（僅 1 次請求），回傳明確每日額度重置提示
+    const dailyQuota = createEdgeHarness({
+        timers: fastTimers,
+        geminiHandler: () => Response.json({
+            error: {
+                message: 'You exceeded your current quota, limit: 20 GenerateRequestsPerDayPerProjectPerModel-FreeTier'
+            }
+        }, { status: 429 })
+    });
+    const rpdResp = await dailyQuota.handler(makeRequest());
+    assert.equal(rpdResp.status, 429);
+    const rpdData = await rpdResp.json();
+    assert.equal(rpdData.error, 'gemini_daily_quota_exceeded');
+    assert.match(rpdData.message, /16:00/);
+    assert.equal(rpdData.diagnostics.attempts.length, 1, '429 must stop immediately without wasting quota');
+
+    // 429 短時間 RPM：同樣只打 1 次
+    const rpmQuota = createEdgeHarness({
+        timers: fastTimers,
+        geminiHandler: () => Response.json({
+            error: { message: 'Resource exhausted: rate limit per minute' }
+        }, { status: 429 })
+    });
+    const rpmResp = await rpmQuota.handler(makeRequest());
+    assert.equal(rpmResp.status, 429);
+    const rpmData = await rpmResp.json();
+    assert.equal(rpmData.error, 'gemini_rate_limited');
+    assert.equal(rpmData.diagnostics.attempts.length, 1);
+
+    // start 階段遇快速 503：最多重試 1 次（共 2 次，皆為 gemini-4-helium）
+    let calls503 = 0;
+    const retry503 = createEdgeHarness({
         timers: fastTimers,
         geminiHandler: () => {
-            call1 += 1;
-            if (call1 === 1) {
+            calls503 += 1;
+            if (calls503 === 1) {
                 return Response.json({ error: { message: 'High demand' } }, { status: 503 });
             }
-            return Response.json({
-                candidates: [{ content: { parts: [{ text: JSON.stringify(SAMPLE_GEMINI_RESULT) }] } }]
-            });
+            return Response.json({ id: 'int_retry_ok', model: 'gemini-4-helium', status: 'in_progress' });
         }
     });
-    const resp1 = await case1.handler(makeRequest());
-    assert.equal(resp1.status, 200);
-    const data1 = await resp1.json();
-    assert.equal(data1.meta.model, 'gemini-4-helium');
-    assert.equal(data1.meta.thinkingLevel, 'LOW');
+    const retryResp = await retry503.handler(makeRequest());
+    assert.equal(retryResp.status, 202);
+    const retryData = await retryResp.json();
     assert.deepEqual(
-        data1.meta.attempts.map(a => [a.model, a.thinkingLevel, a.status]),
-        [
-            ['gemini-4-helium', 'MEDIUM', 503],
-            ['gemini-4-helium', 'LOW', 200]
-        ]
+        retryData.meta.attempts.map(a => [a.model, a.status]),
+        [['gemini-4-helium', 503], ['gemini-4-helium', 200]]
     );
 
-    // Case 2: Helium Medium 503 -> Helium Low 503 -> gemini-helium Low succeeds
-    let callCount = 0;
-    const case2 = createEdgeHarness({
+    // 連續 503：最多 2 次即回 503，不混用非 Helium 模型
+    const all503 = createEdgeHarness({
         timers: fastTimers,
-        geminiHandler: (_url, options) => {
-            callCount += 1;
-            const payload = JSON.parse(options.body);
-            if (callCount <= 2) {
-                return Response.json({ error: { message: 'High demand' } }, { status: 503 });
-            }
-            assert.equal(payload.generationConfig.thinkingConfig.thinkingLevel, 'LOW');
-            return Response.json({
-                candidates: [{ content: { parts: [{ text: JSON.stringify(SAMPLE_GEMINI_RESULT) }] } }]
-            });
-        }
+        geminiHandler: () => Response.json({ error: { message: 'Unavailable' } }, { status: 503 })
     });
-    const resp2 = await case2.handler(makeRequest());
-    assert.equal(resp2.status, 200);
-    const data2 = await resp2.json();
-    assert.equal(data2.meta.model, 'gemini-helium');
-    assert.equal(data2.meta.thinkingLevel, 'LOW');
+    const all503Resp = await all503.handler(makeRequest());
+    assert.equal(all503Resp.status, 503);
+    const all503Data = await all503Resp.json();
+    assert.equal(all503Data.error, 'gemini_overloaded');
     assert.deepEqual(
-        data2.meta.attempts.map(a => [a.model, a.thinkingLevel, a.status]),
-        [
-            ['gemini-4-helium', 'MEDIUM', 503],
-            ['gemini-4-helium', 'LOW', 503],
-            ['gemini-helium', 'LOW', 200]
-        ]
+        all503Data.diagnostics.attempts.map(a => a.model),
+        ['gemini-4-helium', 'gemini-4-helium']
     );
+
+    // poll / cancel 嚴格驗證 interactionId 與 uploadedFileName 防路徑注入
+    const badPoll = await all503.handler(makeRequest({ action: 'poll', interactionId: '../bad/path' }));
+    assert.equal(badPoll.status, 400);
+    assert.equal((await badPoll.json()).error, 'invalid_interaction_id');
+
+    const badFile = await all503.handler(makeRequest({ action: 'poll', interactionId: 'int_valid_1', uploadedFileName: '../etc/passwd' }));
+    assert.equal(badFile.status, 400);
+    assert.equal((await badFile.json()).error, 'invalid_file_name');
+
+    // cancel 正常取消背景任務並刪檔
+    const cancelHarness = createEdgeHarness();
+    const cancelResp = await cancelHarness.handler(makeRequest({
+        action: 'cancel',
+        interactionId: 'int_mock_ep724',
+        uploadedFileName: 'files/mock-ep724'
+    }));
+    assert.equal(cancelResp.status, 200);
+    assert.ok(cancelHarness.calls.some(call => call.url.endsWith('/interactions/int_mock_ep724/cancel') && call.options.method === 'POST'));
+    assert.ok(cancelHarness.calls.some(call => call.url.endsWith('/v1beta/files/mock-ep724') && call.options.method === 'DELETE'));
 });
 
-test('Edge Function retries incompatible sampled video options with default mode and fails fast on 401/403', async () => {
-    const harness = createEdgeHarness({
-        geminiHandler: (_url, options) => {
-            const payload = JSON.parse(options.body);
-            if (payload.contents[0].parts[0].videoMetadata) {
-                return Response.json(
-                    { error: { message: 'Invalid JSON payload received. Unknown name "videoMetadata"' } },
-                    { status: 400 }
-                );
-            }
-            return Response.json({
-                candidates: [{ content: { parts: [{ text: JSON.stringify(SAMPLE_GEMINI_RESULT) }] } }]
-            });
-        }
+test('Edge Function restores newlines for flattened Markdown and supports legacy outputs array', async () => {
+    const flattened = '### 1. 【核心主題與市場背景】 ' + '背景內容詳述。'.repeat(25)
+        + ' ### 2. 【主要論點與邏輯推演】 ' + '論點推演詳述。'.repeat(25)
+        + ' ### 4. 【Q&A 精華整理】 **Q1（聽眾甲）：問題** 回覆細節。 --- ### 5. 【總結與行動啟示】 **1. 紀律** 內容。';
+    const flatHarness = createEdgeHarness({
+        geminiHandler: () => Response.json({
+            id: 'int_flat_1',
+            model: 'gemini-4-helium',
+            status: 'completed',
+            outputs: [{
+                type: 'text',
+                text: JSON.stringify({ ...SAMPLE_GEMINI_RESULT, analysisMarkdown: flattened })
+            }]
+        })
     });
+    const flatResp = await flatHarness.handler(makeRequest({ action: 'poll', interactionId: 'int_flat_1' }));
+    assert.equal(flatResp.status, 200);
+    const flatData = await flatResp.json();
+    assert.ok(flatData.analysis.includes('\n\n### 2. 【主要論點與邏輯推演】'));
+    assert.ok(flatData.analysis.includes('\n\n- **Q1（聽眾甲）：問題**'));
 
-    const response = await harness.handler(makeRequest());
-    assert.equal(response.status, 200);
-    const data = await response.json();
-    assert.deepEqual(
-        data.meta.attempts.map(attempt => [attempt.status, attempt.mediaMode]),
-        [[400, 'sampled'], [200, 'default']]
-    );
-
+    // 401/403 立即失敗
     const authHarness = createEdgeHarness({
         geminiHandler: () => Response.json({ error: { message: 'API key invalid' } }, { status: 403 })
     });
@@ -440,91 +511,6 @@ test('Edge Function retries incompatible sampled video options with default mode
     const authData = await authResp.json();
     assert.equal(authData.error, 'gemini_auth_failed');
     assert.equal(authData.diagnostics.attempts.length, 1);
-});
-
-test('Edge Function reports 503 when every ladder step is overloaded and restores newlines for flattened Markdown', async () => {
-    const fastTimers = {
-        setTimeout(callback, delay) {
-            return setTimeout(callback, delay < 5000 ? 0 : delay);
-        },
-        clearTimeout
-    };
-
-    const overloaded = createEdgeHarness({
-        timers: fastTimers,
-        geminiHandler: () => Response.json({ error: { message: 'Unavailable' } }, { status: 503 })
-    });
-    const overResp = await overloaded.handler(makeRequest());
-    assert.equal(overResp.status, 503);
-    const overData = await overResp.json();
-    assert.equal(overData.error, 'gemini_overloaded');
-    // 只用 Helium 系列：全部過載時直接回報 503，不改用 gemini-4-hydrogen（2026-12-24 移除）。
-    assert.deepEqual(
-        overData.diagnostics.attempts.map(a => [a.model, a.thinkingLevel]),
-        [
-            ['gemini-4-helium', 'MEDIUM'],
-            ['gemini-4-helium', 'LOW'],
-            ['gemini-helium', 'LOW'],
-            ['gemini-4-helium', 'LOW']
-        ]
-    );
-
-    const flattened = '### 1. 【核心主題與市場背景】 ' + '背景內容詳述。'.repeat(25)
-        + ' ### 2. 【主要論點與邏輯推演】 ' + '論點推演詳述。'.repeat(25)
-        + ' ### 4. 【Q&A 精華整理】 **Q1（聽眾甲）：問題** 回覆細節。 --- ### 5. 【總結與行動啟示】 **1. 紀律** 內容。';
-    const flatHarness = createEdgeHarness({
-        geminiHandler: () => Response.json({
-            candidates: [{
-                content: {
-                    parts: [{
-                        text: JSON.stringify({ ...SAMPLE_GEMINI_RESULT, analysisMarkdown: flattened })
-                    }]
-                }
-            }]
-        })
-    });
-    const flatResp = await flatHarness.handler(makeRequest());
-    assert.equal(flatResp.status, 200);
-    const flatData = await flatResp.json();
-    assert.ok(flatData.analysis.includes('\n\n### 2. 【主要論點與邏輯推演】'));
-    assert.ok(flatData.analysis.includes('\n\n- **Q1（聽眾甲）：問題**'));
-
-    // Verify slow upload / elapsed time skips Helium Medium when remaining budget < 68s and jumps straight to Helium Low
-    let fakeNow = 1_700_000_000_000;
-    const FakeDate = class extends Date {
-        static now() { return fakeNow; }
-    };
-    let stepCalls = 0;
-    const budgetHarness = createEdgeHarness({
-        dateImpl: FakeDate,
-        timers: fastTimers,
-        geminiHandler: (_url, options) => {
-            stepCalls += 1;
-            const payload = JSON.parse(options.body);
-            if (stepCalls === 1) {
-                // First attempt is Helium Medium; simulate 50s elapsed -> remaining 65s
-                fakeNow += 50_000;
-                assert.equal(payload.generationConfig.thinkingConfig.thinkingLevel, 'MEDIUM');
-                return Response.json({ error: { message: 'High demand' } }, { status: 503 });
-            }
-            assert.equal(payload.generationConfig.thinkingConfig.thinkingLevel, 'LOW');
-            return Response.json({
-                candidates: [{ content: { parts: [{ text: JSON.stringify(SAMPLE_GEMINI_RESULT) }] } }]
-            });
-        }
-    });
-    const budgetResp = await budgetHarness.handler(makeRequest());
-    assert.equal(budgetResp.status, 200);
-    const budgetData = await budgetResp.json();
-    assert.equal(budgetData.meta.model, 'gemini-4-helium');
-    assert.equal(budgetData.meta.thinkingLevel, 'LOW');
-    assert.deepEqual(
-        budgetData.meta.attempts.map(a => [a.model, a.thinkingLevel, a.status]),
-        [
-            ['gemini-4-helium', 'MEDIUM', 503],
-            ['gemini-4-helium', 'LOW', 200]
-        ]
-    );
 });
 
 test('frontend podcast YouTube / Apple Podcast URL normalizer, Taiwan ticker parser, and form wiring contract', () => {
@@ -612,14 +598,14 @@ test('Edge Function falls back to public YouTube channel RSS when watch page lac
         watchHtml: '<html><body>consent interstitial without publish date</body></html>'
     });
     const response = await harness.handler(makeRequest());
-    assert.equal(response.status, 200);
+    assert.equal(response.status, 202);
     const data = await response.json();
     assert.equal(data.time, '2026-12-19T15:30');
     assert.equal(data.meta.timeDetected, true);
     assert.ok(harness.calls.some(call => call.url.includes('feeds/videos.xml?channel_id=UC23rnlQU_qE3cec9x709peA')));
-    const geminiCall = harness.calls.find(call => call.url.includes(':generateContent'));
+    const geminiCall = harness.calls.find(call => call.url.endsWith('/v1beta/interactions') && call.options.method === 'POST');
     const payload = JSON.parse(geminiCall.options.body);
-    assert.match(payload.contents[0].parts[1].text, /發布日期（台北時間）：2026-12-19 15:30/);
+    assert.match(payload.input[1].text, /發布日期（台北時間）：2026-12-19 15:30/);
 });
 
 test('60s notes background refresh and passive renderNotes must not wipe an open podcast import panel', () => {
@@ -700,12 +686,12 @@ test('Edge Function uses database-saved prompt, falls back to request prompt and
         url: 'https://youtu.be/okDII8G-uvo',
         prompt: '這段應被資料庫最新版本覆蓋'
     }));
-    assert.equal(dbResp.status, 200);
+    assert.equal(dbResp.status, 202);
     const dbData = await dbResp.json();
     assert.equal(dbData.meta.promptSource, 'database');
-    const dbGeminiCall = dbHarness.calls.find(call => call.url.includes(':generateContent'));
+    const dbGeminiCall = dbHarness.calls.find(call => call.url.endsWith('/v1beta/interactions') && call.options.method === 'POST');
     const dbPayload = JSON.parse(dbGeminiCall.options.body);
-    assert.match(dbPayload.contents[0].parts[1].text, /你是資深半導體研究員，請聚焦 CoWoS 與 ASIC 供應鏈產能變化。/);
+    assert.match(dbPayload.input[1].text, /你是資深半導體研究員，請聚焦 CoWoS 與 ASIC 供應鏈產能變化。/);
 
     const reqCustomPrompt = '請著重整理美股科技巨頭資本支出與台灣供應鏈受惠族群。';
     const reqHarness = createEdgeHarness({ savedPrompt: null });
@@ -713,21 +699,21 @@ test('Edge Function uses database-saved prompt, falls back to request prompt and
         url: 'https://youtu.be/okDII8G-uvo',
         prompt: reqCustomPrompt
     }));
-    assert.equal(reqResp.status, 200);
+    assert.equal(reqResp.status, 202);
     const reqData = await reqResp.json();
     assert.equal(reqData.meta.promptSource, 'request');
-    const reqGeminiCall = reqHarness.calls.find(call => call.url.includes(':generateContent'));
+    const reqGeminiCall = reqHarness.calls.find(call => call.url.endsWith('/v1beta/interactions') && call.options.method === 'POST');
     const reqPayload = JSON.parse(reqGeminiCall.options.body);
-    assert.match(reqPayload.contents[0].parts[1].text, /請著重整理美股科技巨頭資本支出與台灣供應鏈受惠族群。/);
+    assert.match(reqPayload.input[1].text, /請著重整理美股科技巨頭資本支出與台灣供應鏈受惠族群。/);
 
     const defaultHarness = createEdgeHarness({ savedPrompt: null });
     const defaultResp = await defaultHarness.handler(makeRequest({ url: 'https://youtu.be/okDII8G-uvo' }));
-    assert.equal(defaultResp.status, 200);
+    assert.equal(defaultResp.status, 202);
     const defaultData = await defaultResp.json();
     assert.equal(defaultData.meta.promptSource, 'default');
-    const defaultGeminiCall = defaultHarness.calls.find(call => call.url.includes(':generateContent'));
+    const defaultGeminiCall = defaultHarness.calls.find(call => call.url.endsWith('/v1beta/interactions') && call.options.method === 'POST');
     const defaultPayload = JSON.parse(defaultGeminiCall.options.body);
-    assert.ok(defaultPayload.contents[0].parts[1].text.includes(EXPECTED_DEFAULT_GOOAYE_PROMPT));
+    assert.ok(defaultPayload.input[1].text.includes(EXPECTED_DEFAULT_GOOAYE_PROMPT));
 
     const overLimit = await defaultHarness.handler(makeRequest({
         url: 'https://youtu.be/okDII8G-uvo',
@@ -771,4 +757,119 @@ test('gooaye-prompt tab HTML, CSS, JS default prompt, and migration 079 contract
     assert.match(promptMigrationSql, /grant select on public\.podcast_prompts to anon, authenticated, invest_writer/);
     assert.match(promptMigrationSql, /'079_podcast_prompts\.sql'/);
     assert.ok(promptMigrationSql.replaceAll('\r\n', '\n').includes(EXPECTED_DEFAULT_GOOAYE_PROMPT));
+});
+
+test('Plan 2A: expireAuthSession defers kicking user off page while AI analysis or unsaved work is active', () => {
+    const fnMatch = siteSource.match(/^function expireAuthSession\([^\n]*\) \{[\s\S]*?^\}/m);
+    assert.ok(fnMatch, 'missing expireAuthSession');
+
+    const events = [];
+    const ctx = vm.createContext({
+        loginAccount: { email: 'admin@example.com' },
+        accessBarReady: true,
+        blocking: true,
+        clearAuthSession: () => events.push('clear'),
+        applyEffectiveAccess: () => events.push('apply'),
+        showAuthNotice: msg => events.push(['notice', msg]),
+        renderAccessBar: () => events.push('renderAccessBar'),
+        afterAccessChange: () => events.push('afterAccessChange'),
+        hasActiveWorkBlockingRefresh: () => ctx.blocking
+    });
+    vm.runInContext(fnMatch[0], ctx);
+
+    ctx.expireAuthSession('登入已失效，請重新登入。');
+    assert.equal(events.includes('afterAccessChange'), false, 'must not kick user off active AI table');
+    assert.ok(events.includes('renderAccessBar'));
+    assert.ok(events.some(e => Array.isArray(e) && e[0] === 'notice' && e[1].includes('草稿已保留')));
+
+    events.length = 0;
+    ctx.blocking = false;
+    ctx.expireAuthSession('登入已失效，請重新登入。');
+    assert.ok(events.includes('afterAccessChange'), 'idle page should still run afterAccessChange');
+});
+
+test('Plan 2A: refreshAssetsIfDue re-checks assetsAreEditing after async refreshAssets completes', async () => {
+    const fnMatch = siteSource.match(/^async function refreshAssetsIfDue\([^\n]*\) \{[\s\S]*?^\}/m);
+    assert.ok(fnMatch, 'missing refreshAssetsIfDue');
+
+    let editing = false;
+    let renders = 0;
+    let resolveRefresh;
+    const ctx = vm.createContext({
+        state: { view: 'assets' },
+        document: { hidden: false },
+        assetsAreStale: () => true,
+        assetsAreEditing: () => editing,
+        refreshAssets: () => new Promise(resolve => { resolveRefresh = resolve; }),
+        renderAssetsDashboard: () => { renders += 1; }
+    });
+    vm.runInContext(fnMatch[0], ctx);
+
+    const pending = ctx.refreshAssetsIfDue();
+    editing = true; // User picked a screenshot and started AI OCR while refreshAssets was in-flight
+    resolveRefresh();
+    await pending;
+    assert.equal(renders, 0, 'must not re-render assets dashboard after editing/OCR started mid-refresh');
+});
+
+test('Plan 2A: podcast localStorage draft persistence, pending update banner, non-destructive notice close, and beforeunload guard', async () => {
+    const extractBlock = pattern => {
+        const match = siteSource.match(pattern);
+        assert.ok(match, `missing ${pattern}`);
+        return match[0];
+    };
+    const store = new Map();
+    const ctx = vm.createContext({
+        PODCAST_IMPORT_DRAFT_KEY: 'invest.podcast.gooaye.import-draft.v1',
+        PODCAST_NOTES_LOCAL_PREVIEW: false,
+        podcastYouTubeActiveJob: null,
+        localStorage: {
+            getItem: key => (store.has(key) ? store.get(key) : null),
+            setItem: (key, val) => store.set(key, String(val)),
+            removeItem: key => store.delete(key)
+        }
+    });
+    vm.runInContext([
+        extractBlock(/^function readPodcastImportDraft\([\s\S]*?^\}/m),
+        extractBlock(/^function writePodcastImportDraft\([\s\S]*?^\}/m),
+        extractBlock(/^function clearPodcastImportDraft\([\s\S]*?^\}/m)
+    ].join('\n'), ctx);
+
+    assert.equal(ctx.readPodcastImportDraft(), null);
+    ctx.writePodcastImportDraft({
+        editingId: '',
+        rows: [{ youtubeUrl: 'https://youtu.be/okDII8G-uvo', time: '2026-12-19T15:30', episode: 'EP724', analysis: '深度報告' }],
+        activeJob: { interactionId: 'int_ep724', uploadedFileName: 'files/ep724', rowIndex: 0, url: 'https://youtu.be/okDII8G-uvo', startedAt: 1000 }
+    });
+    const restored = ctx.readPodcastImportDraft();
+    assert.equal(restored.rows.length, 1);
+    assert.equal(restored.rows[0].episode, 'EP724');
+    assert.equal(restored.activeJob.interactionId, 'int_ep724');
+    assert.equal(restored.activeJob.uploadedFileName, 'files/ep724');
+
+    ctx.clearPodcastImportDraft();
+    assert.equal(ctx.readPodcastImportDraft(), null);
+
+    // reloadIfStale shows pending banner instead of reloading when blocked by isCurrent() === false
+    let bannerVersion = null;
+    const reloads = [];
+    const reloadCtx = vm.createContext({
+        version: 'old',
+        URL,
+        location: { href: 'https://frank-invest.github.io/', replace: url => reloads.push(url) },
+        fetchJsonWithRetry: async () => ({ version: 'new-v2' }),
+        showPendingSiteUpdateBanner: v => { bannerVersion = v; }
+    });
+    vm.runInContext(extractBlock(/^async function reloadIfStale\([\s\S]*?^\}/m), reloadCtx);
+    const didReload = await reloadCtx.reloadIfStale(() => false);
+    assert.equal(didReload, false);
+    assert.deepEqual(reloads, []);
+    assert.equal(bannerVersion, 'new-v2');
+
+    // Contract checks: notice close removes only itself, beforeunload is wired, manual refresh button confirms
+    assert.match(siteSource, /podcastPreviewNotice = '';\s*notice\.remove\(\);/);
+    assert.match(siteSource, /window\.addEventListener\('beforeunload', event => \{\s*if \(hasActiveWorkBlockingRefresh\(\)\)/);
+    assert.match(siteSource, /if \(hasActiveWorkBlockingRefresh\(\)\s*&& !window\.confirm\(/);
+    assert.match(siteSource, /if \(state\.view === 'assets' && !assetsAreEditing\(\)\)/);
+    assert.match(cssSource, /\.site-update-pending-banner\s*\{/);
 });

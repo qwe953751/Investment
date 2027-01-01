@@ -7,6 +7,7 @@ const SERVICE_KEY = Deno.env.get('INVEST_SERVICE_ROLE_KEY') ?? Deno.env.get('SUP
 const GEMINI_API_KEY = Deno.env.get('GEMINI_API_KEY') ?? '';
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
+const GEMINI_INTERACTIONS_BASE = `${GEMINI_API_BASE}/interactions`;
 const GEMINI_UPLOAD_BASE = 'https://generativelanguage.googleapis.com/upload/v1beta/files';
 const ALLOWED_ORIGINS = new Set([
     'https://frank-invest.github.io',
@@ -30,22 +31,22 @@ const YOUTUBE_BROWSER_HEADERS = {
 };
 const VALID_STANCES = new Set(['偏多', '偏空', '待驗證', '中性']);
 
-// 總預算控制在 115 秒內，連同前端往返確保在 2 分鐘內產出結果。
-// 實測 gemini-4-hydrogen 與 gemini-3.8-flash 在免費層長期 503 且單次可拖延 30~42 秒；
-// 改以同世代衍生的高吞吐 gemini-4-helium（MEDIUM → LOW）與 gemini-helium 為首選主力，
-// 遇瞬間 503 快速退避重試，兼顧 25~70 秒極速與 NotebookLM 級深度。
-// 只使用 Helium 系列：gemini-4-hydrogen 的分析品質不符需求，2026-12-24 起不再作為備援；全部失敗就回報錯誤。
-const TOTAL_GEMINI_BUDGET_MS = 115_000;
+// 路線 A：改採 Gemini Interactions API 背景執行（background: true），將請求拆為 start 與 poll：
+// - start（約 5~10 秒）：抓 metadata、Apple Podcast 串流上傳音檔、建立背景任務並立即回傳 interactionId，
+//   完全不受 Supabase Edge Function 150 秒上限限制。
+// - poll（約 0.5 秒）：前端每 5 秒輪詢進度；completed／failed／cancelled 時才清理暫存音檔。
+// 只使用 Helium 系列（gemini-4-helium），不再因逾時切斷或 4 階重複連打浪費每日 20 次免費額度；
+// 遇 429 立即中止並區分每日額度（RPD）與短時間限流（RPM），僅 start 階段快速 503 允許退避重試 1 次。
+const GEMINI_PRIMARY_MODEL = 'gemini-4-helium';
+const GEMINI_PRIMARY_THINKING_LEVEL = 'medium';
+const GEMINI_START_TIMEOUT_MS = 30_000;
+const GEMINI_POLL_TIMEOUT_MS = 15_000;
 const GEMINI_OVERLOAD_BACKOFF_MS = 1_500;
-const MIN_GEMINI_RETRY_BUDGET_MS = 15_000;
+const GEMINI_START_MAX_503_RETRIES = 1;
 const MAX_AUDIO_BYTES = 200 * 1024 * 1024;
 const AUDIO_UPLOAD_TIMEOUT_MS = 45_000;
-const GEMINI_ANALYSIS_LADDER = [
-    { model: 'gemini-4-helium', thinkingLevel: 'MEDIUM', maxAttemptMs: 74_000, minRemainingMs: 68_000 },
-    { model: 'gemini-4-helium', thinkingLevel: 'LOW', maxAttemptMs: 42_000, minRemainingMs: 18_000 },
-    { model: 'gemini-helium', thinkingLevel: 'LOW', maxAttemptMs: 42_000, minRemainingMs: 18_000 },
-    { model: 'gemini-4-helium', thinkingLevel: 'LOW', maxAttemptMs: 42_000, minRemainingMs: 18_000 }
-];
+const INTERACTION_ID_PATTERN = /^[A-Za-z0-9_.:-]{4,200}$/;
+const GEMINI_FILE_NAME_PATTERN = /^files\/[A-Za-z0-9_-]{4,120}$/;
 
 const PODCAST_PROMPT_KEY = 'gooaye';
 const PODCAST_PROMPT_MAX_LENGTH = 4000;
@@ -591,7 +592,7 @@ async function uploadAudioToGeminiFileApi(audioUrl, mimeType, displayName, timeo
 }
 
 async function deleteGeminiFile(fileName) {
-    if (!fileName) return;
+    if (typeof fileName !== 'string' || !GEMINI_FILE_NAME_PATTERN.test(fileName)) return;
     try {
         await fetchWithTimeout(`${GEMINI_API_BASE}/${fileName}`, {
             method: 'DELETE',
@@ -599,6 +600,18 @@ async function deleteGeminiFile(fileName) {
         }, 5_000);
     } catch {
         // Best-effort cleanup of temporary uploaded audio file.
+    }
+}
+
+async function cancelGeminiInteraction(interactionId) {
+    if (typeof interactionId !== 'string' || !INTERACTION_ID_PATTERN.test(interactionId)) return;
+    try {
+        await fetchWithTimeout(`${GEMINI_INTERACTIONS_BASE}/${encodeURIComponent(interactionId)}/cancel`, {
+            method: 'POST',
+            headers: { 'x-goog-api-key': GEMINI_API_KEY }
+        }, 5_000);
+    } catch {
+        // Best-effort cancellation; interaction may have already completed or expired.
     }
 }
 
@@ -693,30 +706,27 @@ const GEMINI_RESPONSE_SCHEMA = {
     }
 };
 
-function buildGeminiPayload(mediaInput, prompt, thinkingLevel, mediaMode) {
-    const filePart = mediaInput.kind === 'audio_file'
-        ? { fileData: { fileUri: mediaInput.fileUri, mimeType: mediaInput.mimeType } }
-        : { fileData: { fileUri: mediaInput.fileUri } };
-
-    const generationConfig = {
-        responseMimeType: 'application/json',
-        responseSchema: GEMINI_RESPONSE_SCHEMA,
-        thinkingConfig: { thinkingLevel }
-    };
-
-    if (mediaInput.kind === 'youtube' && mediaMode === 'sampled') {
-        filePart.videoMetadata = { fps: 0.05 };
-        generationConfig.mediaResolution = 'MEDIA_RESOLUTION_LOW';
-    }
+function buildInteractionPayload(mediaInput, prompt, thinkingLevel = GEMINI_PRIMARY_THINKING_LEVEL) {
+    const mediaPart = mediaInput.kind === 'audio_file'
+        ? { type: 'audio', uri: mediaInput.fileUri, mime_type: mediaInput.mimeType }
+        : { type: 'video', uri: mediaInput.fileUri };
 
     return {
-        contents: [
-            {
-                role: 'user',
-                parts: [filePart, { text: prompt }]
-            }
+        model: GEMINI_PRIMARY_MODEL,
+        input: [
+            mediaPart,
+            { type: 'text', text: prompt }
         ],
-        generationConfig
+        background: true,
+        store: true,
+        generation_config: {
+            thinking_level: String(thinkingLevel || GEMINI_PRIMARY_THINKING_LEVEL).toLowerCase()
+        },
+        response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: GEMINI_RESPONSE_SCHEMA
+        }
     };
 }
 
@@ -755,15 +765,51 @@ function normalizeAnalysisMarkdown(raw) {
         .trim();
 }
 
+function extractInteractionText(interaction) {
+    const chunks = [];
+    if (Array.isArray(interaction?.steps)) {
+        for (const step of interaction.steps) {
+            if (step?.type !== 'model_output' && step?.role !== 'model') continue;
+            const content = Array.isArray(step?.content) ? step.content : [];
+            for (const item of content) {
+                if (!item || item.thought || item.type === 'thought') continue;
+                if (typeof item.text === 'string' && item.text.trim()) {
+                    chunks.push(item.text);
+                }
+            }
+        }
+    }
+    if (chunks.length === 0 && Array.isArray(interaction?.outputs)) {
+        for (const output of interaction.outputs) {
+            if (!output || output.thought || output.type === 'thought') continue;
+            if (typeof output.text === 'string' && output.text.trim()) {
+                chunks.push(output.text);
+            }
+        }
+    }
+    if (chunks.length === 0 && typeof interaction?.output_text === 'string' && interaction.output_text.trim()) {
+        chunks.push(interaction.output_text);
+    }
+    if (chunks.length === 0) {
+        const parts = interaction?.candidates?.[0]?.content?.parts;
+        if (Array.isArray(parts)) {
+            for (const part of parts) {
+                if (!part?.thought && typeof part?.text === 'string' && part.text.trim()) {
+                    chunks.push(part.text);
+                }
+            }
+        }
+    }
+    return chunks.join('\n').trim();
+}
+
 function parseGeminiStructuredOutput(responseBody) {
-    const parts = responseBody?.candidates?.[0]?.content?.parts;
-    const rawText = Array.isArray(parts)
-        ? parts.filter(part => !part?.thought && typeof part?.text === 'string')
-            .map(part => part.text).join('\n').trim()
-        : '';
+    const rawText = extractInteractionText(responseBody);
     if (!rawText) {
-        const blockReason = responseBody?.promptFeedback?.blockReason
+        const blockReason = responseBody?.error?.message
+            ?? responseBody?.promptFeedback?.blockReason
             ?? responseBody?.candidates?.[0]?.finishReason
+            ?? responseBody?.status
             ?? 'empty_response';
         throw new Error(`Gemini 未回傳分析文字（${blockReason}）。`);
     }
@@ -777,7 +823,7 @@ function parseGeminiStructuredOutput(responseBody) {
     try {
         parsed = JSON.parse(stripped);
     } catch {
-        // Fallback if model returned plain markdown despite responseMimeType
+        // Fallback if model returned plain markdown despite response_format
         return {
             episode: '',
             analysis: normalizeAnalysisMarkdown(rawText),
@@ -807,6 +853,54 @@ function parseGeminiStructuredOutput(responseBody) {
     };
 }
 
+function extractGeminiErrorDetail(body) {
+    const parts = [];
+    if (typeof body?.error?.message === 'string' && body.error.message.trim()) {
+        parts.push(body.error.message.trim());
+    }
+    if (Array.isArray(body?.error?.details)) {
+        for (const item of body.error.details) {
+            if (Array.isArray(item?.violations)) {
+                for (const v of item.violations) {
+                    if (typeof v?.quotaId === 'string' && v.quotaId.trim()) parts.push(v.quotaId.trim());
+                    if (typeof v?.quotaMetric === 'string' && v.quotaMetric.trim()) parts.push(v.quotaMetric.trim());
+                }
+            }
+        }
+    }
+    return parts.join(' ').slice(0, 320);
+}
+
+function classifyGeminiRateLimit(body) {
+    const detail = extractGeminiErrorDetail(body);
+    const isDailyQuota = /(per\s*day|perday|\brpd\b|daily|dayperproject|requestsperday|limit:\s*20\b)/i.test(detail);
+    if (isDailyQuota) {
+        return {
+            error: 'gemini_daily_quota_exceeded',
+            isDailyQuota: true,
+            message: 'Gemini 今日免費額度已用完（HTTP 429，每日上限 20 次），預計台北時間隔日 16:00 左右重置，請勿重複點擊。',
+            detail: detail.slice(0, 200)
+        };
+    }
+    return {
+        error: 'gemini_rate_limited',
+        isDailyQuota: false,
+        message: 'Gemini 短時間用量達上限（HTTP 429），請稍候 1～2 分鐘再試。',
+        detail: detail.slice(0, 200)
+    };
+}
+
+function extractInteractionUsage(interaction) {
+    const usage = interaction?.usage ?? interaction?.usageMetadata ?? null;
+    if (!usage || typeof usage !== 'object') {
+        return { promptTokens: null, outputTokens: null };
+    }
+    return {
+        promptTokens: usage.input_tokens ?? usage.total_input_tokens ?? usage.promptTokenCount ?? null,
+        outputTokens: usage.output_tokens ?? usage.total_output_tokens ?? usage.candidatesTokenCount ?? null
+    };
+}
+
 function geminiRetryAfterMs(value, now) {
     if (!value) return 0;
     const seconds = Number(value);
@@ -815,150 +909,168 @@ function geminiRetryAfterMs(value, now) {
     return Number.isFinite(retryAt) ? Math.max(0, retryAt - now) : 0;
 }
 
-async function invokeGemini(mediaInput, metadata, startedAt, analysisPrompt = DEFAULT_GOOAYE_PROMPT) {
+async function startGeminiInteraction(mediaInput, metadata, analysisPrompt = DEFAULT_GOOAYE_PROMPT) {
     const prompt = buildAnalysisPrompt(metadata, analysisPrompt);
+    const mediaMode = mediaInput.kind === 'audio_file' ? 'audio_file' : 'youtube_url';
+    const payload = buildInteractionPayload(mediaInput, prompt, GEMINI_PRIMARY_THINKING_LEVEL);
     const attempts = [];
-    const failure = (status, error, message) => ({ ok: false, status, error, message, attempts });
-    const timeout = () => failure(504, 'gemini_timeout',
-        '分析耗時超過 2 分鐘上限，請稍後重試或改以手動匯入。');
+    const failure = (status, error, message, extra = {}) => ({ ok: false, status, error, message, attempts, ...extra });
 
-    let sawOverloaded = false;
-    let sawRateLimited = false;
-    let sawTimeout = false;
-    let lastErrorStatus = 502;
-    let lastErrorDetail = '';
+    for (let attempt = 0; attempt <= GEMINI_START_MAX_503_RETRIES; attempt += 1) {
+        const attemptStartedAt = Date.now();
+        const recordAttempt = status => attempts.push({
+            model: GEMINI_PRIMARY_MODEL,
+            thinkingLevel: GEMINI_PRIMARY_THINKING_LEVEL.toUpperCase(),
+            mediaMode,
+            background: true,
+            status,
+            elapsedMs: Date.now() - attemptStartedAt
+        });
 
-    for (let stepIndex = 0; stepIndex < GEMINI_ANALYSIS_LADDER.length; stepIndex += 1) {
-        const step = GEMINI_ANALYSIS_LADDER[stepIndex];
-        const remainingMs = TOTAL_GEMINI_BUDGET_MS - (Date.now() - startedAt);
-        if (remainingMs < MIN_GEMINI_RETRY_BUDGET_MS) {
-            break;
+        let resp;
+        let body;
+        try {
+            resp = await fetchWithTimeout(GEMINI_INTERACTIONS_BASE, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'x-goog-api-key': GEMINI_API_KEY
+                },
+                body: JSON.stringify(payload)
+            }, GEMINI_START_TIMEOUT_MS);
+            body = await resp.json().catch(() => null);
+        } catch (error) {
+            if (error?.name === 'AbortError') {
+                recordAttempt('timeout');
+                return failure(504, 'gemini_start_timeout',
+                    '建立 Gemini 背景分析任務逾時，請稍後再試（未自動重試以免重複扣額度）。');
+            }
+            recordAttempt('network_error');
+            return failure(502, 'gemini_unavailable', '無法連線至 Gemini API，請稍後重試。');
         }
-        // 若剩餘時間不足以安全跑完較慢的 Medium 階梯（且後面還有較快的 LOW 階梯），直接跳往下一階。
-        if (remainingMs < step.minRemainingMs && stepIndex < GEMINI_ANALYSIS_LADDER.length - 1) {
-            continue;
-        }
 
-        let mediaMode = mediaInput.kind === 'audio_file' ? 'audio_file' : 'sampled';
-
-        while (true) {
-            const leftMs = TOTAL_GEMINI_BUDGET_MS - (Date.now() - startedAt);
-            if (leftMs <= 0) {
-                sawTimeout = true;
-                break;
+        if (resp.ok) {
+            const interactionId = String(body?.id ?? '').trim();
+            if (!INTERACTION_ID_PATTERN.test(interactionId)) {
+                recordAttempt('invalid_id');
+                return failure(502, 'gemini_unavailable', 'Gemini 未回傳有效的背景任務編號。');
             }
-            const isLastStep = stepIndex === GEMINI_ANALYSIS_LADDER.length - 1;
-            const attemptTimeoutMs = isLastStep ? leftMs : Math.min(leftMs, step.maxAttemptMs);
-
-            const attemptStartedAt = Date.now();
-            const recordAttempt = status => attempts.push({
-                model: step.model,
-                thinkingLevel: step.thinkingLevel,
-                mediaMode,
-                optimized: mediaMode === 'sampled',
-                status,
-                elapsedMs: Date.now() - attemptStartedAt
-            });
-
-            const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(), attemptTimeoutMs);
-            let resp;
-            let body;
-            try {
-                resp = await fetch(`${GEMINI_API_BASE}/models/${step.model}:generateContent`, {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'x-goog-api-key': GEMINI_API_KEY
-                    },
-                    body: JSON.stringify(buildGeminiPayload(mediaInput, prompt, step.thinkingLevel, mediaMode)),
-                    signal: controller.signal
-                });
-                body = await resp.json().catch(error => {
-                    if (controller.signal.aborted) throw error;
-                    return null;
-                });
-            } catch (error) {
-                if (controller.signal.aborted || error?.name === 'AbortError') {
-                    recordAttempt('timeout');
-                    sawTimeout = true;
-                    break;
-                }
-                recordAttempt('network_error');
-                return failure(502, 'gemini_unavailable', '無法連線至 Gemini API，請稍後重試。');
-            } finally {
-                clearTimeout(timer);
-            }
-
-            if (resp.ok) {
-                try {
-                    const parsed = parseGeminiStructuredOutput(body);
-                    recordAttempt(200);
-                    return {
-                        ok: true,
-                        model: step.model,
-                        thinkingLevel: step.thinkingLevel,
-                        mediaMode,
-                        parsed,
-                        usage: body?.usageMetadata ?? null,
-                        attempts
-                    };
-                } catch (error) {
-                    recordAttempt('parse_error');
-                    return failure(502, 'gemini_unavailable', error.message);
-                }
-            }
-
-            const detail = String(body?.error?.message ?? '').trim().slice(0, 200);
             recordAttempt(resp.status);
+            return {
+                ok: true,
+                interactionId,
+                interaction: body,
+                model: String(body?.model || GEMINI_PRIMARY_MODEL),
+                thinkingLevel: GEMINI_PRIMARY_THINKING_LEVEL.toUpperCase(),
+                mediaMode,
+                attempts
+            };
+        }
 
-            if (resp.status === 400 && mediaMode === 'sampled'
-                && /(video.?metadata|media.?resolution|\bfps\b)/i.test(detail)) {
-                mediaMode = 'default';
+        recordAttempt(resp.status);
+        const detail = extractGeminiErrorDetail(body).slice(0, 200);
+
+        if (resp.status === 401 || resp.status === 403) {
+            return failure(502, 'gemini_auth_failed',
+                'Gemini API 拒絕存取，請檢查 Google AI Studio 金鑰與模型使用權限。');
+        }
+        if (resp.status === 429) {
+            const rate = classifyGeminiRateLimit(body);
+            return failure(429, rate.error, rate.message, { isDailyQuota: rate.isDailyQuota });
+        }
+        if (resp.status === 503) {
+            if (attempt < GEMINI_START_MAX_503_RETRIES) {
+                const retryAfterMs = geminiRetryAfterMs(resp.headers.get('Retry-After'), Date.now());
+                const delayMs = Math.min(4_000, Math.max(retryAfterMs > 0 && retryAfterMs <= 4_000 ? retryAfterMs : 0, GEMINI_OVERLOAD_BACKOFF_MS));
+                await new Promise(resolve => setTimeout(resolve, delayMs));
                 continue;
             }
-            if (resp.status === 401 || resp.status === 403) {
-                return failure(502, 'gemini_auth_failed',
-                    'Gemini API 拒絕存取，請檢查 Google AI Studio 金鑰與模型使用權限。');
-            }
-            if (resp.status === 503) {
-                sawOverloaded = true;
-                const now = Date.now();
-                const retryAfterMs = geminiRetryAfterMs(resp.headers.get('Retry-After'), now);
-                const backoffMs = Math.min(3_500, GEMINI_OVERLOAD_BACKOFF_MS + stepIndex * 600);
-                const delayMs = Math.min(4_000, Math.max(retryAfterMs > 0 && retryAfterMs <= 4_000 ? retryAfterMs : 0, backoffMs));
-                const nextLeftMs = TOTAL_GEMINI_BUDGET_MS - (now - startedAt) - delayMs;
-                if (stepIndex < GEMINI_ANALYSIS_LADDER.length - 1 && nextLeftMs >= MIN_GEMINI_RETRY_BUDGET_MS) {
-                    await new Promise(resolve => setTimeout(resolve, delayMs));
-                }
-                break;
-            }
-            if (resp.status === 429) {
-                sawRateLimited = true;
-                break;
-            }
-            if (resp.status === 404) {
-                lastErrorStatus = 404;
-                lastErrorDetail = detail;
-                break;
-            }
-            return failure(resp.status === 400 ? 422 : 502, 'gemini_request_failed',
-                `Gemini 無法分析這集節目（HTTP ${resp.status}${detail ? `：${detail}` : ''}）。`);
+            return failure(503, 'gemini_overloaded',
+                'Gemini 目前高負載過載（HTTP 503），請稍後重試或改以手動匯入。');
         }
+
+        return failure(resp.status === 400 ? 422 : 502, 'gemini_request_failed',
+            `Gemini 無法啟動背景分析（HTTP ${resp.status}${detail ? `：${detail}` : ''}）。`);
     }
 
-    if (sawOverloaded) {
-        return failure(503, 'gemini_overloaded',
-            'Gemini 目前全線高負載過載（HTTP 503），請稍後重試或改以手動匯入。');
+    return failure(503, 'gemini_overloaded',
+        'Gemini 目前高負載過載（HTTP 503），請稍後重試或改以手動匯入。');
+}
+
+async function pollGeminiInteraction(interactionId) {
+    let resp;
+    let body;
+    try {
+        resp = await fetchWithTimeout(`${GEMINI_INTERACTIONS_BASE}/${encodeURIComponent(interactionId)}`, {
+            method: 'GET',
+            headers: {
+                'x-goog-api-key': GEMINI_API_KEY
+            }
+        }, GEMINI_POLL_TIMEOUT_MS);
+        body = await resp.json().catch(() => null);
+    } catch (error) {
+        return {
+            ok: false,
+            transient: true,
+            status: error?.name === 'AbortError' ? 504 : 502,
+            error: 'gemini_poll_transient',
+            message: '暫時無法查詢 Gemini 背景分析進度，將自動重試。'
+        };
     }
-    if (sawRateLimited) {
-        return failure(429, 'gemini_rate_limited', 'Gemini 用量暫時達上限（HTTP 429），請稍候再試。');
+
+    if (resp.ok) {
+        return { ok: true, interaction: body };
     }
-    if (sawTimeout) {
-        return timeout();
+
+    const detail = extractGeminiErrorDetail(body).slice(0, 200);
+    if (resp.status === 401 || resp.status === 403) {
+        return {
+            ok: false,
+            transient: false,
+            status: 502,
+            error: 'gemini_auth_failed',
+            message: 'Gemini API 拒絕存取，請檢查 Google AI Studio 金鑰與模型使用權限。'
+        };
     }
-    return failure(lastErrorStatus === 400 ? 422 : 502, 'gemini_request_failed',
-        `Gemini 無法分析這集節目（HTTP ${lastErrorStatus}${lastErrorDetail ? `：${lastErrorDetail}` : ''}）。`);
+    if (resp.status === 404) {
+        return {
+            ok: false,
+            transient: false,
+            terminal: true,
+            status: 404,
+            error: 'interaction_not_found',
+            message: '找不到這筆 Gemini 背景分析任務（可能已過期或已清除），請重新送出分析。'
+        };
+    }
+    if (resp.status === 429) {
+        const rate = classifyGeminiRateLimit(body);
+        return {
+            ok: false,
+            transient: !rate.isDailyQuota,
+            terminal: rate.isDailyQuota,
+            status: 429,
+            error: rate.error,
+            message: rate.message
+        };
+    }
+    if (resp.status >= 500) {
+        return {
+            ok: false,
+            transient: true,
+            status: 503,
+            error: 'gemini_poll_transient',
+            message: `Gemini 查詢進度暫時異常（HTTP ${resp.status}），將自動重試。`
+        };
+    }
+
+    return {
+        ok: false,
+        transient: false,
+        terminal: true,
+        status: 502,
+        error: 'gemini_poll_failed',
+        message: `查詢 Gemini 背景分析失敗（HTTP ${resp.status}${detail ? `：${detail}` : ''}）。`
+    };
 }
 
 Deno.serve(async request => {
@@ -979,6 +1091,7 @@ Deno.serve(async request => {
 
     const startedAt = Date.now();
     let uploadedAudioFile = null;
+    let keepUploadedAudioFile = false;
 
     try {
         const userResponse = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
@@ -1004,6 +1117,102 @@ Deno.serve(async request => {
             body = await request.json();
         } catch {
             return json(request, 400, { error: 'invalid_json', message: '請求格式錯誤。' });
+        }
+
+        const action = typeof body?.action === 'string' && body.action.trim()
+            ? body.action.trim().toLowerCase()
+            : 'start';
+
+        if (action === 'cancel') {
+            const interactionId = String(body?.interactionId ?? '').trim();
+            const uploadedFileName = String(body?.uploadedFileName ?? '').trim();
+            if (interactionId && !INTERACTION_ID_PATTERN.test(interactionId)) {
+                return json(request, 400, { error: 'invalid_interaction_id', message: '無效的任務編號。' });
+            }
+            if (uploadedFileName && !GEMINI_FILE_NAME_PATTERN.test(uploadedFileName)) {
+                return json(request, 400, { error: 'invalid_file_name', message: '無效的暫存音檔名稱。' });
+            }
+            await Promise.all([
+                interactionId ? cancelGeminiInteraction(interactionId) : Promise.resolve(),
+                uploadedFileName ? deleteGeminiFile(uploadedFileName) : Promise.resolve()
+            ]);
+            return json(request, 200, { ok: true, cancelled: true });
+        }
+
+        if (action === 'poll') {
+            const interactionId = String(body?.interactionId ?? '').trim();
+            const uploadedFileName = String(body?.uploadedFileName ?? '').trim();
+            if (!INTERACTION_ID_PATTERN.test(interactionId)) {
+                return json(request, 400, { error: 'invalid_interaction_id', message: '缺少或無效的 Gemini 任務編號。' });
+            }
+            if (uploadedFileName && !GEMINI_FILE_NAME_PATTERN.test(uploadedFileName)) {
+                return json(request, 400, { error: 'invalid_file_name', message: '無效的暫存音檔名稱。' });
+            }
+
+            const polled = await pollGeminiInteraction(interactionId);
+            if (!polled.ok) {
+                if (polled.terminal && uploadedFileName) {
+                    await deleteGeminiFile(uploadedFileName);
+                }
+                return json(request, polled.status, {
+                    error: polled.error,
+                    transient: Boolean(polled.transient),
+                    message: polled.message
+                });
+            }
+
+            const interaction = polled.interaction;
+            const status = String(interaction?.status ?? '').toLowerCase();
+            if (status === 'in_progress' || status === 'queued' || status === 'pending' || status === 'running') {
+                return json(request, 200, {
+                    status: 'in_progress',
+                    interactionId
+                });
+            }
+
+            if (uploadedFileName) {
+                await deleteGeminiFile(uploadedFileName);
+            }
+
+            if (status === 'completed') {
+                try {
+                    const parsed = parseGeminiStructuredOutput(interaction);
+                    const usage = extractInteractionUsage(interaction);
+                    return json(request, 200, {
+                        status: 'completed',
+                        interactionId,
+                        episode: parsed.episode || '',
+                        meta: {
+                            model: String(interaction?.model || GEMINI_PRIMARY_MODEL),
+                            thinkingLevel: GEMINI_PRIMARY_THINKING_LEVEL.toUpperCase(),
+                            promptTokens: usage.promptTokens,
+                            outputTokens: usage.outputTokens
+                        },
+                        generated: parsed.generated,
+                        analysis: parsed.analysis
+                    });
+                } catch (error) {
+                    return json(request, 502, {
+                        error: 'gemini_parse_failed',
+                        message: error instanceof Error ? error.message : 'Gemini 回傳格式無法解析。'
+                    });
+                }
+            }
+
+            const detail = extractGeminiErrorDetail(interaction).slice(0, 200);
+            if (/(429|quota|rate.?limit|per.?day)/i.test(detail)) {
+                const rate = classifyGeminiRateLimit(interaction);
+                return json(request, 429, { error: rate.error, message: rate.message });
+            }
+            return json(request, 502, {
+                error: 'gemini_interaction_failed',
+                interactionStatus: status || 'unknown',
+                message: `Gemini 背景分析未完成（${status || 'failed'}${detail ? `：${detail}` : ''}）。`
+            });
+        }
+
+        if (action !== 'start') {
+            return json(request, 400, { error: 'invalid_action', message: '不支援的操作類型。' });
         }
 
         const normalized = normalizeMediaUrl(body?.url);
@@ -1084,7 +1293,7 @@ Deno.serve(async request => {
         const effectivePrompt = dbPrompt || customPrompt.value || DEFAULT_GOOAYE_PROMPT;
         const promptSource = dbPrompt ? 'database' : (customPrompt.value ? 'request' : 'default');
 
-        const gemini = await invokeGemini(mediaInput, metadata, startedAt, effectivePrompt);
+        const gemini = await startGeminiInteraction(mediaInput, metadata, effectivePrompt);
         if (!gemini.ok) {
             return json(request, gemini.status, {
                 error: gemini.error,
@@ -1100,37 +1309,84 @@ Deno.serve(async request => {
             });
         }
 
-        const episode = metadata.episode || gemini.parsed.episode || '';
-        const elapsedMs = Date.now() - startedAt;
+        const interactionStatus = String(gemini.interaction?.status ?? 'in_progress').toLowerCase();
+        const baseMeta = {
+            sourceType: normalized.sourceType,
+            videoId: normalized.videoId ?? null,
+            podcastId: normalized.podcastId ?? null,
+            episodeId: normalized.episodeId ?? null,
+            canonicalUrl: normalized.canonicalUrl,
+            title: metadata.title,
+            author: metadata.author,
+            durationSeconds: metadata.durationSeconds,
+            model: gemini.model,
+            thinkingLevel: gemini.thinkingLevel,
+            mediaMode: gemini.mediaMode,
+            elapsedMs: Date.now() - startedAt,
+            metadataMs,
+            uploadMs,
+            timeDetected: Boolean(metadata.time),
+            timeSource: metadata.timeSource ?? 'none',
+            promptSource,
+            promptLength: effectivePrompt.length,
+            attempts: gemini.attempts ?? []
+        };
 
-        return json(request, 200, {
+        if (interactionStatus === 'completed') {
+            try {
+                const parsed = parseGeminiStructuredOutput(gemini.interaction);
+                const usage = extractInteractionUsage(gemini.interaction);
+                const episode = metadata.episode || parsed.episode || '';
+                return json(request, 200, {
+                    status: 'completed',
+                    interactionId: gemini.interactionId,
+                    time: metadata.time,
+                    episode,
+                    meta: {
+                        ...baseMeta,
+                        promptTokens: usage.promptTokens,
+                        outputTokens: usage.outputTokens
+                    },
+                    generated: parsed.generated,
+                    analysis: parsed.analysis
+                });
+            } catch (error) {
+                return json(request, 502, {
+                    error: 'gemini_parse_failed',
+                    message: error instanceof Error ? error.message : 'Gemini 回傳格式無法解析。',
+                    diagnostics: {
+                        sourceType: normalized.sourceType,
+                        metadataMs,
+                        uploadMs,
+                        attempts: gemini.attempts ?? []
+                    }
+                });
+            }
+        }
+
+        if (interactionStatus === 'failed' || interactionStatus === 'cancelled') {
+            const detail = extractGeminiErrorDetail(gemini.interaction).slice(0, 200);
+            return json(request, 502, {
+                error: 'gemini_interaction_failed',
+                message: `Gemini 背景分析未完成（${interactionStatus}${detail ? `：${detail}` : ''}）。`,
+                diagnostics: {
+                    sourceType: normalized.sourceType,
+                    metadataMs,
+                    uploadMs,
+                    attempts: gemini.attempts ?? []
+                }
+            });
+        }
+
+        // 背景任務進行中：保留 Gemini 暫存音檔直到 poll 收到終止狀態或 cancel 時再刪除。
+        keepUploadedAudioFile = true;
+        return json(request, 202, {
+            status: 'in_progress',
+            interactionId: gemini.interactionId,
+            uploadedFileName: uploadedAudioFile?.name ?? null,
             time: metadata.time,
-            episode,
-            meta: {
-                sourceType: normalized.sourceType,
-                videoId: normalized.videoId ?? null,
-                podcastId: normalized.podcastId ?? null,
-                episodeId: normalized.episodeId ?? null,
-                canonicalUrl: normalized.canonicalUrl,
-                title: metadata.title,
-                author: metadata.author,
-                durationSeconds: metadata.durationSeconds,
-                model: gemini.model,
-                thinkingLevel: gemini.thinkingLevel,
-                mediaMode: gemini.mediaMode,
-                elapsedMs,
-                metadataMs,
-                uploadMs,
-                timeDetected: Boolean(metadata.time),
-                timeSource: metadata.timeSource ?? 'none',
-                promptSource,
-                promptLength: effectivePrompt.length,
-                promptTokens: gemini.usage?.promptTokenCount ?? null,
-                outputTokens: gemini.usage?.candidatesTokenCount ?? null,
-                attempts: gemini.attempts ?? []
-            },
-            generated: gemini.parsed.generated,
-            analysis: gemini.parsed.analysis
+            episode: metadata.episode,
+            meta: baseMeta
         });
     } catch (error) {
         console.error('podcast-youtube-analyze failed', error?.name ?? 'Error');
@@ -1139,7 +1395,7 @@ Deno.serve(async request => {
             message: 'Podcast／YouTube AI 分析暫時無法使用，請稍後重試。'
         });
     } finally {
-        if (uploadedAudioFile?.name) {
+        if (uploadedAudioFile?.name && !keepUploadedAudioFile) {
             await deleteGeminiFile(uploadedAudioFile.name);
         }
     }

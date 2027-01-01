@@ -2812,12 +2812,16 @@ const PODCAST_PROMPT_DEFAULT_GOOAYE = [
     '5. 【總結與行動啟示】',
     '   - 提煉 3~5 點能應用於實際決策的核心啟示。'
 ].join('\n');
+const PODCAST_IMPORT_DRAFT_KEY = 'invest.podcast.gooaye.import-draft.v1';
+const PODCAST_AI_POLL_INTERVAL_MS = 5_000;
+const PODCAST_AI_POLL_MAX_TRANSIENT_ERRORS = 12;
 let podcastPreviewEditingId = '';
 let podcastPreviewImportOpen = false;
 let podcastPreviewGeneratedDraft = null;
 let podcastPreviewGeneratedSource = '';
 let podcastYouTubeAnalyzeBusy = false;
 let podcastYouTubeAnalyzeSession = 0;
+let podcastYouTubeActiveJob = null;
 const podcastPreviewRowGenerated = new WeakMap();
 let podcastPreviewActiveModal = null;
 let podcastPreviewModalKeyHandler = null;
@@ -3961,7 +3965,14 @@ function expireAuthSession(message) {
     const hadAccess = loginAccount !== null;
     clearAuthSession();
     applyEffectiveAccess();
-    showAuthNotice(message);
+    const blocked = typeof hasActiveWorkBlockingRefresh === 'function' && hasActiveWorkBlockingRefresh();
+    showAuthNotice(blocked
+        ? `${message}目前進行中的分析與草稿已保留，請先複製或重新登入後再儲存。`
+        : message);
+    if (blocked) {
+        if (typeof renderAccessBar === 'function') renderAccessBar();
+        return;
+    }
     if (hadAccess && accessBarReady) afterAccessChange();
 }
 
@@ -7885,6 +7896,13 @@ function renderNotes() {
             privateLayout.hidden = true;
         }
         if (podcastPreview) {
+            if (!podcastPreviewImportOpen && !podcastPreviewEditingId) {
+                const pendingDraft = readPodcastImportDraft();
+                if (pendingDraft) {
+                    podcastPreviewImportOpen = true;
+                    podcastPreviewEditingId = pendingDraft.editingId || '';
+                }
+            }
             const keepOpenImportPanel = isPodcastImportPanelBusyOrOpen()
                 && podcastPreview.querySelector('.podcast-preview-import-panel:not([hidden])') !== null;
             podcastPreview.hidden = false;
@@ -8689,10 +8707,120 @@ function podcastPreviewSourceFromInput(values, id, preferredGenerated = null) {
     };
 }
 
+function readPodcastImportDraft() {
+    if (PODCAST_NOTES_LOCAL_PREVIEW) {
+        return null;
+    }
+    try {
+        const raw = localStorage.getItem(PODCAST_IMPORT_DRAFT_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object') return null;
+        const rows = Array.isArray(parsed.rows)
+            ? parsed.rows.filter(item => item && typeof item === 'object').map(item => ({
+                youtubeUrl: String(item.youtubeUrl ?? ''),
+                time: String(item.time ?? ''),
+                episode: String(item.episode ?? ''),
+                analysis: String(item.analysis ?? ''),
+                generated: item.generated && typeof item.generated === 'object' ? item.generated : null,
+                analysisSnapshot: String(item.analysisSnapshot ?? '')
+            }))
+            : [];
+        const activeJob = parsed.activeJob && typeof parsed.activeJob === 'object'
+            && typeof parsed.activeJob.interactionId === 'string'
+            && parsed.activeJob.interactionId.trim() !== ''
+            ? {
+                interactionId: parsed.activeJob.interactionId.trim(),
+                uploadedFileName: typeof parsed.activeJob.uploadedFileName === 'string'
+                    ? parsed.activeJob.uploadedFileName.trim() || null
+                    : null,
+                rowIndex: Number.isInteger(parsed.activeJob.rowIndex) && parsed.activeJob.rowIndex >= 0
+                    ? parsed.activeJob.rowIndex
+                    : 0,
+                url: String(parsed.activeJob.url ?? ''),
+                time: String(parsed.activeJob.time ?? ''),
+                episode: String(parsed.activeJob.episode ?? ''),
+                startedAt: Number.isFinite(Number(parsed.activeJob.startedAt))
+                    ? Number(parsed.activeJob.startedAt)
+                    : Date.now(),
+                meta: parsed.activeJob.meta && typeof parsed.activeJob.meta === 'object'
+                    ? parsed.activeJob.meta
+                    : null
+            }
+            : null;
+        const hasContent = activeJob !== null
+            || rows.some(r => r.youtubeUrl.trim() || r.time.trim() || r.episode.trim() || r.analysis.trim());
+        if (!hasContent) return null;
+        return {
+            editingId: typeof parsed.editingId === 'string' ? parsed.editingId : '',
+            rows,
+            activeJob,
+            updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : ''
+        };
+    } catch {
+        return null;
+    }
+}
+
+function writePodcastImportDraft(draft) {
+    if (PODCAST_NOTES_LOCAL_PREVIEW) {
+        return;
+    }
+    try {
+        if (!draft) {
+            localStorage.removeItem(PODCAST_IMPORT_DRAFT_KEY);
+            return;
+        }
+        const rows = Array.isArray(draft.rows) ? draft.rows : [];
+        const activeJob = draft.activeJob ?? null;
+        const hasContent = activeJob !== null
+            || rows.some(r => String(r?.youtubeUrl ?? '').trim()
+                || String(r?.time ?? '').trim()
+                || String(r?.episode ?? '').trim()
+                || String(r?.analysis ?? '').trim());
+        if (!hasContent) {
+            localStorage.removeItem(PODCAST_IMPORT_DRAFT_KEY);
+            return;
+        }
+        localStorage.setItem(PODCAST_IMPORT_DRAFT_KEY, JSON.stringify({
+            editingId: typeof draft.editingId === 'string' ? draft.editingId : '',
+            rows,
+            activeJob,
+            updatedAt: new Date().toISOString()
+        }));
+    } catch {
+        // 無痕模式或儲存空間滿時仍保留記憶體與畫面狀態。
+    }
+}
+
+function clearPodcastImportDraft() {
+    podcastYouTubeActiveJob = null;
+    if (PODCAST_NOTES_LOCAL_PREVIEW) {
+        return;
+    }
+    try {
+        localStorage.removeItem(PODCAST_IMPORT_DRAFT_KEY);
+    } catch {
+    }
+}
+
+function isPodcastPromptDirty() {
+    return typeof podcastPromptDraft === 'string'
+        && podcastPromptDraft.trim() !== getSavedPodcastPrompt();
+}
+
 function isPodcastImportPanelBusyOrOpen() {
     return podcastPreviewImportOpen
         || Boolean(podcastPreviewEditingId)
-        || podcastYouTubeAnalyzeBusy;
+        || podcastYouTubeAnalyzeBusy
+        || (typeof podcastYouTubeActiveJob !== 'undefined' && podcastYouTubeActiveJob !== null);
+}
+
+function hasActiveWorkBlockingRefresh() {
+    return (typeof assetOcrBlocksSiteReload === 'function' && assetOcrBlocksSiteReload())
+        || (typeof assetsAreEditing === 'function' && assetsAreEditing())
+        || isPodcastImportPanelBusyOrOpen()
+        || (typeof isPodcastPromptDirty === 'function' && isPodcastPromptDirty());
 }
 
 function canUsePodcastYouTubeAi() {
@@ -9044,7 +9172,7 @@ function renderPodcastPrompt() {
     status.className = 'podcast-prompt-status' + (tone ? ` is-${tone}` : '');
 }
 
-async function analyzePodcastYouTubeRemote(youtubeUrl, retryAuthentication = true) {
+async function callPodcastAnalyzeEdge(requestBody, retryAuthentication = true) {
     if (!canUsePodcastYouTubeAi()) {
         throw new Error('只有已登入的最高權限帳號可以使用 Podcast／YouTube AI 自動填寫。');
     }
@@ -9054,9 +9182,6 @@ async function analyzePodcastYouTubeRemote(youtubeUrl, retryAuthentication = tru
     if (authAccessToken === null && !await refreshAuthAccessToken()) {
         throw new Error('登入已失效，請重新登入最高權限帳號。');
     }
-    if (!podcastPromptLoaded) {
-        await refreshPodcastPrompt();
-    }
 
     const response = await fetch(`${supabase.url}/functions/v1/podcast-youtube-analyze`, {
         method: 'POST',
@@ -9065,17 +9190,14 @@ async function analyzePodcastYouTubeRemote(youtubeUrl, retryAuthentication = tru
             Authorization: `Bearer ${authAccessToken}`,
             'Content-Type': 'application/json'
         },
-        body: JSON.stringify({
-            url: youtubeUrl,
-            prompt: getSavedPodcastPrompt()
-        }),
+        body: JSON.stringify(requestBody),
         cache: 'no-store'
     });
 
     if (response.status === 401
         && retryAuthentication
         && await refreshAuthAccessToken()) {
-        return analyzePodcastYouTubeRemote(youtubeUrl, false);
+        return callPodcastAnalyzeEdge(requestBody, false);
     }
 
     let payload = null;
@@ -9087,10 +9209,47 @@ async function analyzePodcastYouTubeRemote(youtubeUrl, retryAuthentication = tru
 
     if (!response.ok) {
         const message = String(payload?.message ?? payload?.error ?? '').trim();
-        throw new Error(message || `YouTube AI 分析失敗（HTTP ${response.status}）。`);
+        const error = new Error(message || `Podcast／YouTube AI 分析失敗（HTTP ${response.status}）。`);
+        error.status = response.status;
+        error.code = payload?.error ?? '';
+        error.transient = payload?.transient === true || response.status === 503 || response.status === 504;
+        error.diagnostics = payload?.diagnostics ?? null;
+        throw error;
     }
 
     return payload;
+}
+
+async function analyzePodcastYouTubeRemote(youtubeUrl, retryAuthentication = true) {
+    if (!podcastPromptLoaded) {
+        await refreshPodcastPrompt();
+    }
+    return callPodcastAnalyzeEdge({
+        action: 'start',
+        url: youtubeUrl,
+        prompt: getSavedPodcastPrompt()
+    }, retryAuthentication);
+}
+
+async function pollPodcastYouTubeRemote(interactionId, uploadedFileName = null) {
+    return callPodcastAnalyzeEdge({
+        action: 'poll',
+        interactionId,
+        uploadedFileName: uploadedFileName || null
+    });
+}
+
+async function cancelPodcastYouTubeRemote(interactionId, uploadedFileName = null) {
+    if (!interactionId && !uploadedFileName) return;
+    try {
+        await callPodcastAnalyzeEdge({
+            action: 'cancel',
+            interactionId: interactionId || '',
+            uploadedFileName: uploadedFileName || null
+        });
+    } catch {
+        // Best-effort cleanup on cancel.
+    }
 }
 
 // 早期匯入的分析會把小標題整行存進 coreTheme／market（例如「【核心主題與市場背景】」、
@@ -9327,7 +9486,7 @@ function podcastPreviewMakeNotice() {
     notice.setAttribute('role', 'status');
     notice.append(podcastPreviewButton('×', 'podcast-preview-notice-close', () => {
         podcastPreviewNotice = '';
-        renderPodcastNotesPreview();
+        notice.remove();
     }));
     return notice;
 }
@@ -9971,6 +10130,10 @@ function podcastPreviewMakeImportRow(number, onRemove, options = {}) {
     youtubeButton.dataset.podcastYoutubeTrigger = 'true';
     youtubeButton.disabled = !aiAllowed || podcastYouTubeAnalyzeBusy;
 
+    const cancelButton = podcastPreviewButton('取消分析', 'podcast-preview-secondary-button podcast-preview-youtube-cancel');
+    cancelButton.dataset.podcastYoutubeCancel = 'true';
+    cancelButton.hidden = true;
+
     const youtubeStatus = podcastPreviewElement('p', 'podcast-preview-youtube-status');
     youtubeStatus.dataset.podcastYoutubeStatus = 'true';
     if (!aiAllowed) {
@@ -9987,6 +10150,11 @@ function podcastPreviewMakeImportRow(number, onRemove, options = {}) {
         }
     };
     youtubeButton.addEventListener('click', triggerAnalyze);
+    cancelButton.addEventListener('click', () => {
+        if (typeof options.onCancelYouTube === 'function') {
+            options.onCancelYouTube(row);
+        }
+    });
     youtubeInput.addEventListener('keydown', event => {
         if (event.key === 'Enter') {
             event.preventDefault();
@@ -9994,7 +10162,7 @@ function podcastPreviewMakeImportRow(number, onRemove, options = {}) {
         }
     });
 
-    youtubeControls.append(youtubeInput, youtubeButton);
+    youtubeControls.append(youtubeInput, youtubeButton, cancelButton);
     youtubeField.append(youtubeControls, youtubeStatus);
 
     const timeField = podcastPreviewElement('label', 'podcast-preview-import-field');
@@ -10120,6 +10288,45 @@ function podcastPreviewMakeGeneratedPreview(generated, source = '') {
     return section;
 }
 
+function podcastPreviewCloseImportPanelWithConfirm() {
+    const draft = readPodcastImportDraft();
+    const hasBusy = podcastYouTubeAnalyzeBusy || podcastYouTubeActiveJob !== null;
+    const hasDraft = draft !== null;
+    if (hasBusy) {
+        if (!window.confirm('Gemini 背景分析正在進行中，關閉將會停止追蹤並清除草稿，確定要關閉嗎？')) {
+            return false;
+        }
+    } else if (hasDraft) {
+        if (!window.confirm('匯入表單還有尚未儲存的內容，關閉後將清除草稿，確定要關閉嗎？')) {
+            return false;
+        }
+    }
+    const activeJob = podcastYouTubeActiveJob || draft?.activeJob || null;
+    if (activeJob) {
+        void cancelPodcastYouTubeRemote(activeJob.interactionId, activeJob.uploadedFileName);
+    }
+    podcastYouTubeAnalyzeSession += 1;
+    podcastYouTubeAnalyzeBusy = false;
+    podcastPreviewEditingId = '';
+    podcastPreviewImportOpen = false;
+    podcastPreviewGeneratedDraft = null;
+    podcastPreviewGeneratedSource = '';
+    clearPodcastImportDraft();
+    podcastPreviewNotice = '';
+    renderPodcastNotesPreview();
+    return true;
+}
+
+function podcastPreviewToggleImportPanel() {
+    if (podcastPreviewImportOpen || podcastPreviewEditingId) {
+        podcastPreviewCloseImportPanelWithConfirm();
+        return;
+    }
+    podcastPreviewImportOpen = true;
+    podcastPreviewNotice = '';
+    renderPodcastNotesPreview();
+}
+
 function podcastPreviewMakeSourcePanel(options = {}) {
     const compact = options.compact === true;
     const page = podcastPreviewElement('section', 'podcast-preview-source-page');
@@ -10148,16 +10355,10 @@ function podcastPreviewMakeSourcePanel(options = {}) {
     importHeading.firstChild.append(
         podcastPreviewElement('h2', '', isEditing ? '編輯 Podcast 來源' : '多筆匯入'),
         podcastPreviewElement('p', '',
-            '可貼上 Apple Podcast 單集連結或公開 YouTube 連結由 Gemini AI 依「股癌 Prompt」設定自動填寫，或手動輸入時間、集數與逐字稿分析；確認後儲存至資料庫，任何裝置打開網站都看得到。'));
+            '可貼上 Apple Podcast 單集連結或公開 YouTube 連結由 Gemini AI 背景分析並自動填寫（重整頁面可續接，未存內容會自動暫存草稿），或手動輸入後儲存至資料庫。'));
     if (compact) {
         const close = podcastPreviewButton('×', 'podcast-preview-popover-close', () => {
-            podcastYouTubeAnalyzeSession += 1;
-            podcastYouTubeAnalyzeBusy = false;
-            podcastPreviewEditingId = '';
-            podcastPreviewImportOpen = false;
-            podcastPreviewGeneratedDraft = null;
-            podcastPreviewGeneratedSource = '';
-            renderPodcastNotesPreview();
+            podcastPreviewCloseImportPanelWithConfirm();
         });
         close.setAttribute('aria-label', '關閉多筆匯入');
         importHeading.append(close);
@@ -10172,6 +10373,7 @@ function podcastPreviewMakeSourcePanel(options = {}) {
         episode: row.querySelector('[data-podcast-field="episode"]'),
         analysis: row.querySelector('[data-podcast-field="analysis"]'),
         trigger: row.querySelector('[data-podcast-youtube-trigger]'),
+        cancel: row.querySelector('[data-podcast-youtube-cancel]'),
         status: row.querySelector('[data-podcast-youtube-status]')
     });
 
@@ -10186,9 +10388,12 @@ function podcastPreviewMakeSourcePanel(options = {}) {
     const syncYouTubeTriggers = () => {
         const allowed = canUsePodcastYouTubeAi();
         for (const row of Array.from(rows.children)) {
-            const { trigger } = rowInputs(row);
+            const { trigger, cancel } = rowInputs(row);
             if (trigger) {
                 trigger.disabled = !allowed || podcastYouTubeAnalyzeBusy;
+            }
+            if (cancel && !podcastYouTubeAnalyzeBusy) {
+                cancel.hidden = true;
             }
         }
     };
@@ -10202,6 +10407,216 @@ function podcastPreviewMakeSourcePanel(options = {}) {
         const next = podcastPreviewMakeGeneratedPreview(generated, source);
         generatedPreview.replaceWith(next);
         generatedPreview = next;
+    };
+
+    const persistImportDraft = (activeJobOverride = undefined) => {
+        const activeJob = activeJobOverride === undefined ? podcastYouTubeActiveJob : activeJobOverride;
+        const serializedRows = Array.from(rows.children).map(row => {
+            const fields = rowInputs(row);
+            const stored = podcastPreviewRowGenerated.get(row);
+            return {
+                youtubeUrl: fields.youtubeUrl?.value ?? '',
+                time: fields.time?.value ?? '',
+                episode: fields.episode?.value ?? '',
+                analysis: fields.analysis?.value ?? '',
+                generated: stored?.generated ?? null,
+                analysisSnapshot: stored?.analysisSnapshot ?? ''
+            };
+        });
+        writePodcastImportDraft({
+            editingId: isEditing ? editingSource.id : '',
+            rows: serializedRows,
+            activeJob
+        });
+    };
+
+    const applyCompletedAnalysis = (row, fields, result, startedAt, metaFallback = null) => {
+        const resolvedTime = result?.time || metaFallback?.time || '';
+        const resolvedEpisode = result?.episode || metaFallback?.episode || '';
+        if (resolvedTime && fields.time) {
+            fields.time.value = resolvedTime;
+        }
+        if (resolvedEpisode && fields.episode) {
+            fields.episode.value = resolvedEpisode;
+        }
+        if (result?.analysis && fields.analysis) {
+            fields.analysis.value = result.analysis;
+        }
+
+        const normalizedGenerated = podcastPreviewNormalizeGenerated(result?.generated, result?.analysis);
+        podcastPreviewRowGenerated.set(row, {
+            generated: normalizedGenerated,
+            analysisSnapshot: String(result?.analysis ?? '').trim()
+        });
+        updateGeneratedPreview(normalizedGenerated, 'gemini');
+
+        podcastYouTubeActiveJob = null;
+        persistImportDraft(null);
+
+        const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+        const meta = result?.meta ?? metaFallback?.meta ?? null;
+        const rawThinking = String(meta?.thinkingLevel ?? '').trim().toUpperCase();
+        const thinkingText = rawThinking === 'HIGH' ? ' · High'
+            : rawThinking === 'MEDIUM' ? ' · Medium'
+            : rawThinking === 'LOW' ? ' · Low'
+            : '';
+        const modelText = meta?.model ? ` · ${meta.model}${thinkingText}` : '';
+        const epText = resolvedEpisode || meta?.title || '本集';
+        const warnings = [];
+        if (!resolvedTime && !fields.time?.value) {
+            warnings.push('未能自動取得發布時間，請手動補填時間');
+        }
+        if (!resolvedEpisode && !fields.episode?.value) {
+            warnings.push('未能自動辨識集數，請手動補填集數');
+        }
+        const normalizedEp = String(resolvedEpisode || fields.episode?.value || '').trim().toUpperCase().replace(/\s+/g, '');
+        const duplicateExists = normalizedEp.length > 0 && podcastPreviewSources().some(source =>
+            source.id !== editingSource?.id
+            && String(source.episode ?? '').trim().toUpperCase().replace(/\s+/g, '') === normalizedEp);
+        if (duplicateExists) {
+            warnings.push(`資料庫已有 ${resolvedEpisode || fields.episode?.value}，儲存前請確認是否為重複匯入`);
+        }
+
+        if (warnings.length > 0) {
+            setRowYouTubeStatus(
+                row,
+                `已自動填寫 ${epText}（${elapsedSec} 秒${modelText}）。注意：${warnings.join('；')}。`,
+                'warning');
+        } else {
+            setRowYouTubeStatus(
+                row,
+                `已自動填寫 ${epText}（${elapsedSec} 秒${modelText}），請確認內容後按「${isEditing ? '更新分析結果' : '儲存分析結果'}」。`,
+                'success');
+        }
+    };
+
+    const runBackgroundPolling = async (row, job) => {
+        const fields = rowInputs(row);
+        const startedAt = Number.isFinite(Number(job.startedAt)) ? Number(job.startedAt) : Date.now();
+        const isPodcastLink = String(job.url ?? '').startsWith('https://podcasts.apple.com/');
+        const progressLabel = isPodcastLink
+            ? 'Gemini 正在背景分析 Podcast 音檔'
+            : 'Gemini 正在背景分析影片';
+
+        podcastYouTubeAnalyzeBusy = true;
+        podcastYouTubeActiveJob = job;
+        syncYouTubeTriggers();
+        if (fields.trigger) fields.trigger.textContent = '背景分析中…';
+        if (fields.cancel) fields.cancel.hidden = false;
+        persistImportDraft(job);
+
+        let elapsedTimer = null;
+        let pollTimer = null;
+        let analyzing = true;
+        let transientErrors = 0;
+
+        const updateElapsedText = () => {
+            const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+            setRowYouTubeStatus(
+                row,
+                `${progressLabel}（已等待 ${elapsedSec} 秒，重整頁面可自動續接）…`,
+                'loading');
+        };
+        updateElapsedText();
+
+        const scheduleElapsedTick = () => {
+            if (!analyzing || panelSession !== podcastYouTubeAnalyzeSession || !row.isConnected) {
+                return;
+            }
+            elapsedTimer = setTimeout(() => {
+                elapsedTimer = null;
+                if (!analyzing || panelSession !== podcastYouTubeAnalyzeSession || !row.isConnected) {
+                    return;
+                }
+                updateElapsedText();
+                scheduleElapsedTick();
+            }, 1000);
+        };
+        scheduleElapsedTick();
+
+        const finish = () => {
+            analyzing = false;
+            if (elapsedTimer !== null) {
+                clearTimeout(elapsedTimer);
+                elapsedTimer = null;
+            }
+            if (pollTimer !== null) {
+                clearTimeout(pollTimer);
+                pollTimer = null;
+            }
+            if (panelSession === podcastYouTubeAnalyzeSession) {
+                podcastYouTubeAnalyzeBusy = false;
+                if (fields.trigger && row.isConnected) {
+                    fields.trigger.textContent = 'AI 自動填寫';
+                }
+                if (fields.cancel && row.isConnected) {
+                    fields.cancel.hidden = true;
+                }
+                syncYouTubeTriggers();
+            }
+        };
+
+        const waitNextPoll = () => new Promise(resolve => {
+            pollTimer = setTimeout(() => {
+                pollTimer = null;
+                resolve();
+            }, PODCAST_AI_POLL_INTERVAL_MS);
+        });
+
+        try {
+            while (analyzing && panelSession === podcastYouTubeAnalyzeSession && row.isConnected) {
+                try {
+                    const polled = await pollPodcastYouTubeRemote(job.interactionId, job.uploadedFileName);
+                    if (!analyzing || panelSession !== podcastYouTubeAnalyzeSession || !row.isConnected) {
+                        return;
+                    }
+                    transientErrors = 0;
+
+                    if (polled?.status === 'completed') {
+                        applyCompletedAnalysis(row, fields, polled, startedAt, job);
+                        return;
+                    }
+                } catch (error) {
+                    if (!analyzing || panelSession !== podcastYouTubeAnalyzeSession || !row.isConnected) {
+                        return;
+                    }
+                    if (error?.transient && transientErrors < PODCAST_AI_POLL_MAX_TRANSIENT_ERRORS) {
+                        transientErrors += 1;
+                    } else {
+                        podcastYouTubeActiveJob = null;
+                        persistImportDraft(null);
+                        const message = error instanceof Error ? error.message : '查詢 Gemini 背景分析失敗，請稍後重試。';
+                        setRowYouTubeStatus(row, message, 'error');
+                        return;
+                    }
+                }
+                await waitNextPoll();
+            }
+        } finally {
+            finish();
+        }
+    };
+
+    const cancelRowYouTube = row => {
+        if (!podcastYouTubeAnalyzeBusy && podcastYouTubeActiveJob === null) {
+            return;
+        }
+        if (!window.confirm('確定取消目前的 Gemini 背景分析嗎？')) {
+            return;
+        }
+        const job = podcastYouTubeActiveJob;
+        podcastYouTubeAnalyzeSession += 1;
+        podcastYouTubeAnalyzeBusy = false;
+        podcastYouTubeActiveJob = null;
+        persistImportDraft(null);
+        if (job) {
+            void cancelPodcastYouTubeRemote(job.interactionId, job.uploadedFileName);
+        }
+        const fields = rowInputs(row);
+        if (fields.trigger) fields.trigger.textContent = 'AI 自動填寫';
+        if (fields.cancel) fields.cancel.hidden = true;
+        setRowYouTubeStatus(row, '已取消本次 AI 分析。', 'warning');
+        syncYouTubeTriggers();
     };
 
     const analyzeRowYouTube = async row => {
@@ -10229,108 +10644,65 @@ function podcastPreviewMakeSourcePanel(options = {}) {
 
         podcastYouTubeAnalyzeBusy = true;
         syncYouTubeTriggers();
-        if (fields.trigger) fields.trigger.textContent = '分析中…';
+        if (fields.trigger) fields.trigger.textContent = '建立任務…';
+        if (fields.cancel) fields.cancel.hidden = false;
 
         const startedAt = Date.now();
         const isPodcastLink = normalizedUrl.startsWith('https://podcasts.apple.com/');
-        const progressLabel = isPodcastLink
-            ? 'Gemini 正在讀取 Podcast 音檔並整理深度解析報告'
-            : 'Gemini 正在讀取影片並整理深度解析報告';
-        setRowYouTubeStatus(row, `${progressLabel}…`, 'loading');
-        let elapsedTimer = null;
-        let analyzing = true;
-        const scheduleElapsedTick = () => {
-            if (!analyzing || panelSession !== podcastYouTubeAnalyzeSession || !row.isConnected) {
-                return;
-            }
-            elapsedTimer = setTimeout(() => {
-                elapsedTimer = null;
-                if (!analyzing || panelSession !== podcastYouTubeAnalyzeSession || !row.isConnected) {
-                    return;
-                }
-                const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
-                setRowYouTubeStatus(row, `${progressLabel}（已等待 ${elapsedSec} 秒）…`, 'loading');
-                scheduleElapsedTick();
-            }, 1000);
-        };
-        scheduleElapsedTick();
+        const startLabel = isPodcastLink
+            ? '正在上傳 Podcast 音檔並啟動 Gemini 背景分析'
+            : '正在讀取影片資訊並啟動 Gemini 背景分析';
+        setRowYouTubeStatus(row, `${startLabel}…`, 'loading');
 
+        let startedResult = null;
         try {
-            const result = await analyzePodcastYouTubeRemote(normalizedUrl);
+            startedResult = await analyzePodcastYouTubeRemote(normalizedUrl);
             if (panelSession !== podcastYouTubeAnalyzeSession || !row.isConnected) {
                 return;
             }
 
-            if (result?.time && fields.time) {
-                fields.time.value = result.time;
+            if (startedResult?.time && fields.time) {
+                fields.time.value = startedResult.time;
             }
-            if (result?.episode && fields.episode) {
-                fields.episode.value = result.episode;
-            }
-            if (result?.analysis && fields.analysis) {
-                fields.analysis.value = result.analysis;
+            if (startedResult?.episode && fields.episode) {
+                fields.episode.value = startedResult.episode;
             }
 
-            const normalizedGenerated = podcastPreviewNormalizeGenerated(result?.generated, result?.analysis);
-            podcastPreviewRowGenerated.set(row, {
-                generated: normalizedGenerated,
-                analysisSnapshot: String(result?.analysis ?? '').trim()
-            });
-            updateGeneratedPreview(normalizedGenerated, 'gemini');
-
-            const elapsedSec = Math.max(1, Math.round((Number(result?.meta?.elapsedMs) || (Date.now() - startedAt)) / 1000));
-            const rawThinking = String(result?.meta?.thinkingLevel ?? '').trim().toUpperCase();
-            const thinkingText = rawThinking === 'HIGH' ? ' · High'
-                : rawThinking === 'MEDIUM' ? ' · Medium'
-                : rawThinking === 'LOW' ? ' · Low'
-                : '';
-            const modelText = result?.meta?.model ? ` · ${result.meta.model}${thinkingText}` : '';
-            const epText = result?.episode || result?.meta?.title || '本集';
-            const warnings = [];
-            if (!result?.time) {
-                warnings.push('未能自動取得發布時間，請手動補填時間');
-            }
-            if (!result?.episode) {
-                warnings.push('未能自動辨識集數，請手動補填集數');
-            }
-            const normalizedEp = String(result?.episode ?? '').trim().toUpperCase().replace(/\s+/g, '');
-            const duplicateExists = normalizedEp.length > 0 && podcastPreviewSources().some(source =>
-                source.id !== editingSource?.id
-                && String(source.episode ?? '').trim().toUpperCase().replace(/\s+/g, '') === normalizedEp);
-            if (duplicateExists) {
-                warnings.push(`資料庫已有 ${result.episode}，儲存前請確認是否為重複匯入`);
+            if (startedResult?.status === 'completed' || (startedResult?.analysis && !startedResult?.interactionId)) {
+                applyCompletedAnalysis(row, fields, startedResult, startedAt);
+                podcastYouTubeAnalyzeBusy = false;
+                if (fields.trigger) fields.trigger.textContent = 'AI 自動填寫';
+                if (fields.cancel) fields.cancel.hidden = true;
+                syncYouTubeTriggers();
+                return;
             }
 
-            if (warnings.length > 0) {
-                setRowYouTubeStatus(
-                    row,
-                    `已自動填寫 ${epText}（${elapsedSec} 秒${modelText}）。注意：${warnings.join('；')}。`,
-                    'warning');
-            } else {
-                setRowYouTubeStatus(
-                    row,
-                    `已自動填寫 ${epText}（${elapsedSec} 秒${modelText}），請確認內容後按「${isEditing ? '更新分析結果' : '儲存分析結果'}」。`,
-                    'success');
-            }
+            const rowIndex = Math.max(0, Array.from(rows.children).indexOf(row));
+            const job = {
+                interactionId: startedResult.interactionId,
+                uploadedFileName: startedResult.uploadedFileName ?? null,
+                rowIndex,
+                url: normalizedUrl,
+                time: startedResult.time || fields.time?.value || '',
+                episode: startedResult.episode || fields.episode?.value || '',
+                startedAt,
+                meta: startedResult.meta ?? null
+            };
+            await runBackgroundPolling(row, job);
         } catch (error) {
             if (panelSession !== podcastYouTubeAnalyzeSession || !row.isConnected) {
                 return;
             }
-            const message = error instanceof Error ? error.message : 'YouTube AI 分析失敗，請稍後重試。';
-            setRowYouTubeStatus(row, message, 'error');
-        } finally {
-            analyzing = false;
-            if (elapsedTimer !== null) {
-                clearTimeout(elapsedTimer);
-                elapsedTimer = null;
-            }
-            if (panelSession === podcastYouTubeAnalyzeSession) {
-                podcastYouTubeAnalyzeBusy = false;
-                if (fields.trigger && row.isConnected) {
-                    fields.trigger.textContent = 'AI 自動填寫';
-                }
-                syncYouTubeTriggers();
-            }
+            podcastYouTubeAnalyzeBusy = false;
+            podcastYouTubeActiveJob = null;
+            persistImportDraft(null);
+            if (fields.trigger) fields.trigger.textContent = 'AI 自動填寫';
+            if (fields.cancel) fields.cancel.hidden = true;
+            syncYouTubeTriggers();
+            const attempts = Array.isArray(error?.diagnostics?.attempts) ? error.diagnostics.attempts : [];
+            const diagSuffix = attempts.length > 0 ? `（嘗試 ${attempts.length} 次）` : '';
+            const message = error instanceof Error ? error.message : 'Podcast／YouTube AI 分析失敗，請稍後重試。';
+            setRowYouTubeStatus(row, `${message}${diagSuffix}`, 'error');
         }
     };
 
@@ -10338,17 +10710,57 @@ function podcastPreviewMakeSourcePanel(options = {}) {
         const row = podcastPreviewMakeImportRow(rows.children.length + 1, isEditing ? null : () => {
             if (rows.children.length > 1) {
                 row.remove();
+                persistImportDraft();
             }
-        }, { onAnalyzeYouTube: analyzeRowYouTube });
+        }, {
+            onAnalyzeYouTube: analyzeRowYouTube,
+            onCancelYouTube: cancelRowYouTube
+        });
+        const fields = rowInputs(row);
         if (values) {
-            const fields = rowInputs(row);
-            if (fields.time) fields.time.value = values[0];
-            if (fields.episode) fields.episode.value = values[1];
-            if (fields.analysis) fields.analysis.value = values[2];
+            if (Array.isArray(values)) {
+                if (fields.time) fields.time.value = values[0];
+                if (fields.episode) fields.episode.value = values[1];
+                if (fields.analysis) fields.analysis.value = values[2];
+            } else if (typeof values === 'object') {
+                if (fields.youtubeUrl) fields.youtubeUrl.value = values.youtubeUrl || '';
+                if (fields.time) fields.time.value = values.time || '';
+                if (fields.episode) fields.episode.value = values.episode || '';
+                if (fields.analysis) fields.analysis.value = values.analysis || '';
+                if (values.generated && typeof values.generated === 'object') {
+                    podcastPreviewRowGenerated.set(row, {
+                        generated: podcastPreviewNormalizeGenerated(values.generated, values.analysis),
+                        analysisSnapshot: String(values.analysisSnapshot || values.analysis || '').trim()
+                    });
+                }
+            }
+        }
+        for (const input of [fields.youtubeUrl, fields.time, fields.episode, fields.analysis]) {
+            input?.addEventListener('input', () => persistImportDraft());
+            input?.addEventListener('change', () => persistImportDraft());
         }
         rows.append(row);
+        return row;
     };
-    if (editingSource) {
+
+    const savedDraft = readPodcastImportDraft();
+    const draftMatchesContext = savedDraft !== null
+        && (isEditing ? savedDraft.editingId === editingSource.id : !savedDraft.editingId);
+    let restoredNoticeText = '';
+    if (draftMatchesContext && savedDraft.rows.length > 0) {
+        for (const draftRow of savedDraft.rows) {
+            appendRow(draftRow);
+        }
+        const firstWithGen = savedDraft.rows.find(r => r.generated);
+        if (firstWithGen?.generated) {
+            updateGeneratedPreview(
+                podcastPreviewNormalizeGenerated(firstWithGen.generated, firstWithGen.analysis),
+                'gemini');
+        }
+        restoredNoticeText = savedDraft.activeJob
+            ? '已自動恢復進行中的 Gemini 背景分析任務。'
+            : '已從本機草稿還原尚未儲存的表單內容；確認後請按「儲存分析結果」。';
+    } else if (editingSource) {
         appendRow([editingSource.time, editingSource.episode, editingSource.analysis]);
     } else {
         appendRow();
@@ -10397,13 +10809,7 @@ function podcastPreviewMakeSourcePanel(options = {}) {
         }));
     if (isEditing) {
         importActions.append(podcastPreviewButton('取消編輯', 'podcast-preview-secondary-button', () => {
-                podcastYouTubeAnalyzeSession += 1;
-                podcastYouTubeAnalyzeBusy = false;
-                podcastPreviewEditingId = '';
-                podcastPreviewImportOpen = false;
-                podcastPreviewGeneratedDraft = null;
-                podcastPreviewGeneratedSource = '';
-                renderPodcastNotesPreview();
+                podcastPreviewCloseImportPanelWithConfirm();
             }));
     }
     importActions.append(podcastPreviewButton(isEditing ? '更新分析結果' : '儲存分析結果',
@@ -10457,6 +10863,7 @@ function podcastPreviewMakeSourcePanel(options = {}) {
                         podcastPreviewImportOpen = false;
                         podcastPreviewGeneratedDraft = null;
                         podcastPreviewGeneratedSource = '';
+                        clearPodcastImportDraft();
                         podcastPreviewNotice = isEditing
                             ? `已更新 ${editingSource.episode}。`
                             : `已儲存 ${completeRecords.length} 筆 Podcast 來源。`;
@@ -10466,15 +10873,33 @@ function podcastPreviewMakeSourcePanel(options = {}) {
                         setImportMessage('儲存失敗，請檢查網路連線後重試。');
                     });
             }));
+    if (restoredNoticeText) {
+        setImportMessage(restoredNoticeText);
+    }
     importPanel.append(importHeading, rows, generatedPreview, importMessage, importActions);
     page.append(importPanel);
+
+    if (draftMatchesContext && savedDraft?.activeJob?.interactionId) {
+        const targetRow = rows.children[savedDraft.activeJob.rowIndex] ?? rows.children[0];
+        if (targetRow) {
+            setTimeout(() => {
+                if (panelSession === podcastYouTubeAnalyzeSession && targetRow.isConnected) {
+                    void runBackgroundPolling(targetRow, savedDraft.activeJob);
+                }
+            }, 0);
+        }
+    }
 
     if (!compact) {
         page.append(podcastPreviewMakeHistoryTable());
         toggle.addEventListener('click', () => {
-            importPanel.hidden = !importPanel.hidden;
-            podcastPreviewImportOpen = !importPanel.hidden;
-            toggle.textContent = importPanel.hidden ? '＋ 多筆匯入' : '收合匯入';
+            if (!importPanel.hidden) {
+                podcastPreviewCloseImportPanelWithConfirm();
+                return;
+            }
+            importPanel.hidden = false;
+            podcastPreviewImportOpen = true;
+            toggle.textContent = '收合匯入';
         });
     }
 
@@ -10809,11 +11234,7 @@ function podcastPreviewMakeFusionTimeline(summary, title, description, showManag
         manage.append(podcastPreviewButton(
             podcastPreviewImportOpen ? '收合匯入' : '＋ 多筆匯入',
             'podcast-preview-primary-button',
-            () => {
-                podcastPreviewImportOpen = !podcastPreviewImportOpen;
-                podcastPreviewNotice = '';
-                renderPodcastNotesPreview();
-            }));
+            podcastPreviewToggleImportPanel));
         if (podcastPreviewImportOpen || podcastPreviewEditingId) {
             const popover = podcastPreviewElement('div', 'podcast-preview-source-popover');
             popover.append(podcastPreviewMakeSourcePanel({ compact: true }));
@@ -10890,11 +11311,7 @@ function podcastPreviewMakeVerticalTimeline(summary, title, description, showMan
         manage.append(podcastPreviewButton(
             podcastPreviewImportOpen ? '收合匯入' : '＋ 多筆匯入',
             'podcast-preview-primary-button',
-            () => {
-                podcastPreviewImportOpen = !podcastPreviewImportOpen;
-                podcastPreviewNotice = '';
-                renderPodcastNotesPreview();
-            }));
+            podcastPreviewToggleImportPanel));
         if (podcastPreviewImportOpen || podcastPreviewEditingId) {
             const popover = podcastPreviewElement('div', 'podcast-preview-source-popover');
             popover.append(podcastPreviewMakeSourcePanel({ compact: true }));
@@ -10993,11 +11410,7 @@ function podcastPreviewRenderVariantB(host) {
     const importButton = podcastPreviewButton(
         podcastPreviewImportOpen ? '收合匯入' : '＋ 多筆匯入',
         'podcast-preview-primary-button',
-        () => {
-            podcastPreviewImportOpen = !podcastPreviewImportOpen;
-            podcastPreviewNotice = '';
-            renderPodcastNotesPreview();
-        });
+        podcastPreviewToggleImportPanel);
     heading.append(headingCopy, importButton);
     page.append(heading, podcastPreviewMakeSummaryMetrics(summary, 'podcast-preview-fusion-metrics'));
 
@@ -11055,11 +11468,7 @@ function podcastPreviewRenderVariantC(host) {
     const importButton = podcastPreviewButton(
         podcastPreviewImportOpen ? '收合匯入' : '＋ 管理來源',
         'podcast-preview-primary-button',
-        () => {
-            podcastPreviewImportOpen = !podcastPreviewImportOpen;
-            podcastPreviewNotice = '';
-            renderPodcastNotesPreview();
-        });
+        podcastPreviewToggleImportPanel);
     heading.append(headingCopy, importButton);
     page.append(heading, podcastPreviewMakeSummaryMetrics(summary, 'podcast-preview-fusion-metrics'));
 
@@ -11110,11 +11519,7 @@ function podcastPreviewRenderVariantD(host) {
     const importButton = podcastPreviewButton(
         podcastPreviewImportOpen ? '收合匯入' : '＋ 多筆匯入',
         'podcast-preview-primary-button',
-        () => {
-            podcastPreviewImportOpen = !podcastPreviewImportOpen;
-            podcastPreviewNotice = '';
-            renderPodcastNotesPreview();
-        });
+        podcastPreviewToggleImportPanel);
     heading.append(headingCopy, importButton);
     page.append(heading, podcastPreviewMakeSummaryMetrics(summary, 'podcast-preview-timeline-metrics'));
 
@@ -12219,7 +12624,12 @@ function assetsAreStale() {
 
 // 背景重讀會整頁重畫，正在打字的表單就被清掉了。有東西開著就先別動。
 function assetsAreEditing() {
-    return assetsBusy || assetEditorMode !== '' || assetScreenshotDraft !== null;
+    return assetsBusy
+        || assetEditorMode !== ''
+        || assetScreenshotDraft !== null
+        || assetAnnualPreviewEditingKey !== ''
+        || assetEditingCashFlowId !== ''
+        || assetHoldingBatchDraft !== null;
 }
 
 async function refreshAssetsIfDue() {
@@ -12229,7 +12639,7 @@ async function refreshAssetsIfDue() {
 
     await refreshAssets();
 
-    if (state.view === 'assets') {
+    if (state.view === 'assets' && !assetsAreEditing()) {
         renderAssetsDashboard();
     }
 }
@@ -28522,6 +28932,49 @@ function reportStartupFailure(diagnostic, error) {
     el('notice').append(makeStartupDiagnosticButton('匯出 log（啟動診斷）', logContent, 'toggle-button load-retry'));
 }
 
+let siteUpdatePendingVersion = null;
+
+function showPendingSiteUpdateBanner(latestVersion) {
+    if (typeof document === 'undefined' || !latestVersion || siteUpdatePendingVersion === latestVersion) {
+        return;
+    }
+    siteUpdatePendingVersion = latestVersion;
+    const existing = document.getElementById('site-update-pending-banner');
+    if (existing) {
+        existing.hidden = false;
+        return;
+    }
+    const banner = document.createElement('div');
+    banner.id = 'site-update-pending-banner';
+    banner.className = 'site-update-pending-banner';
+    banner.setAttribute('role', 'status');
+    const text = document.createElement('span');
+    text.textContent = '網站已有新版本，目前為保護進行中的分析／表單已暫緩自動更新；儲存完成後可按右側按鈕更新。';
+    const reloadBtn = document.createElement('button');
+    reloadBtn.type = 'button';
+    reloadBtn.className = 'toggle-button';
+    reloadBtn.textContent = '立即更新';
+    reloadBtn.addEventListener('click', () => {
+        if (typeof hasActiveWorkBlockingRefresh === 'function'
+            && hasActiveWorkBlockingRefresh()
+            && !window.confirm('目前仍有進行中的 AI 分析或未儲存表單，確定要立即更新頁面嗎？')) {
+            return;
+        }
+        const next = new URL(location.href);
+        next.searchParams.set('v', latestVersion);
+        location.replace(next.toString());
+    });
+    const dismissBtn = document.createElement('button');
+    dismissBtn.type = 'button';
+    dismissBtn.className = 'toggle-button';
+    dismissBtn.textContent = '稍後';
+    dismissBtn.addEventListener('click', () => {
+        banner.hidden = true;
+    });
+    banner.append(text, reloadBtn, dismissBtn);
+    document.body?.prepend(banner);
+}
+
 /// 舊的 index.html / site.js 可能還躺在瀏覽器快取裡（GitHub Pages 給十分鐘）。
 /// 版本號對不上就換一個帶查詢字串的網址重載，一次把 HTML 與 JS 都換成新的。
 async function reloadIfStale(isCurrent = () => true) {
@@ -28533,7 +28986,14 @@ async function reloadIfStale(isCurrent = () => true) {
         return false;
     }
 
-    if (!isCurrent() || latest.version === version) {
+    if (latest.version === version) {
+        return false;
+    }
+
+    if (!isCurrent()) {
+        if (typeof showPendingSiteUpdateBanner === 'function') {
+            showPendingSiteUpdateBanner(latest.version);
+        }
         return false;
     }
 
@@ -28559,7 +29019,8 @@ function startSiteVersionChecker() {
     // 版本查詢送出後仍可能開啟匯入面板，真正重載前要再判斷一次。
     const canReload = () => !document.hidden
         && !assetOcrBlocksSiteReload()
-        && !isPodcastImportPanelBusyOrOpen();
+        && !isPodcastImportPanelBusyOrOpen()
+        && !(typeof hasActiveWorkBlockingRefresh === 'function' && hasActiveWorkBlockingRefresh());
     const check = async () => {
         if (!document.hidden && (authRetryPending || authAccessToken)) void recheckActiveSiteSession();
         if (canReload()) {
@@ -28638,8 +29099,15 @@ function wireRefreshButton() {
             }
 
             if (state.view === 'assets') {
+                if (assetsAreEditing()
+                    && !window.confirm('目前有進行中的截圖辨識或編輯表單，重新讀取可能會重繪畫面，確定要更新嗎？')) {
+                    button.disabled = false;
+                    return;
+                }
                 await refreshAssets();
-                renderAssetsDashboard();
+                if (!assetsAreEditing()) {
+                    renderAssetsDashboard();
+                }
                 showStatusPopup(assetsLoadError ?? '已是最新');
                 button.disabled = false;
                 return;
@@ -28657,6 +29125,12 @@ function wireRefreshButton() {
                 showStatusPopup(intradayTopicLoadError || (revenueLoaded && intradayTopicPeriod
                     ? `已更新（資料時間 ${toTaipeiText(intradayTopicPeriod.capturedAt)}）`
                     : revenueLoaded ? '還沒有盤中族群熱度' : '族群已更新；營收暫時讀取失敗，保留上一份資料'));
+                button.disabled = false;
+                return;
+            }
+
+            if (hasActiveWorkBlockingRefresh()
+                && !window.confirm('目前有進行中的 AI 分析或未儲存表單，若有新版本將會重載頁面，確定要檢查更新嗎？')) {
                 button.disabled = false;
                 return;
             }
@@ -34586,7 +35060,7 @@ async function load() {
             viewerSupplement
         ]);
 
-        if (state.view === 'assets') {
+        if (state.view === 'assets' && !assetsAreEditing()) {
             renderAssetsDashboard();
         }
 
@@ -39609,6 +40083,12 @@ async function start() {
     initializeIntradayBroadcastChannel();
     startIntradayTimer();
     startSiteVersionChecker();
+    window.addEventListener('beforeunload', event => {
+        if (hasActiveWorkBlockingRefresh()) {
+            event.preventDefault();
+            event.returnValue = '';
+        }
+    });
     renderFilters();
 
     // 鈴鐺是附加資訊，不擋第一次畫面：連不上資料庫時整頁還是要照常出來。

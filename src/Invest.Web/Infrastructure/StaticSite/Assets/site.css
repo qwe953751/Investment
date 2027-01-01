@@ -12104,3 +12104,28 @@ html {
     .exception-record-state { margin-left: 0; }
     .exception-record-actions { justify-content: flex-start; }
 }
+
+.site-update-pending-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 16px;
+    background: var(--notice-bg, #fff7e6);
+    border-bottom: 1px solid var(--border-strong);
+    color: var(--text);
+    font-size: 13px;
+    line-height: 1.5;
+}
+
+.site-update-pending-banner > span {
+    margin-right: auto;
+}
+
+:root[data-theme="dark"] .site-update-pending-banner {
+    background: #2b2416;
+}
+
+.podcast-preview-youtube-cancel {
+    white-space: nowrap;
+}
