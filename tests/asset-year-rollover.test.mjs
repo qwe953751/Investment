@@ -116,6 +116,22 @@ test('跨年後當年損益圖以去年 12/31 快照為基準', () => {
         [['2027-01-01', -1], ['2027-01-02', 50]]);
 });
 
+test('報酬率＝投資損益 ÷ 期初總資產，與出入金日期無關，年度、今年與月份相同', () => {
+    for (const date of ['2026-01-02', '2026-07-01', '2026-12-31']) {
+        const views = [account('a', '台股存股', 1500, [flow(date, 100)]), account('b', '美股', 2860)];
+        const context = page('2027-01-02', yearEndState());
+        const percents = view => context.assetAnnualPreviewRowsFor(view)
+            .map(row => context.assetAnnualPreviewPercentText(row.assetPerformanceResult.percent));
+
+        assert.deepEqual([...percents(views[0])], ['0.0%', '+40.0%', '—']);
+        assert.deepEqual([...percents(views[1])], ['+10.0%', '+30.0%', '—']);
+        assert.deepEqual([...percents(context.assetAnnualPreviewOwnerView({ id: 'o' }, views))], ['+6.3%', '+33.3%', '—']);
+        assert.equal(context.assetAnnualPreviewMonthRowsFor(views[1], 2026).months.at(-1).mom, 4);
+    }
+
+    assert.doesNotMatch(performanceScript, /Dietz|估算）|估算，/);
+});
+
 test('手動年度資料優先於每日快照', () => {
     const state = yearEndState();
     state.assetAnnualSnapshotRows.push(manual('a', 2026, 1700));

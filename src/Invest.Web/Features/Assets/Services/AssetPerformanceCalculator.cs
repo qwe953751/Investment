@@ -31,11 +31,8 @@ public static class AssetPerformanceCalculator
         if (request.Adjusted && w.Initial == 0 && w.Final > 0 && !flows.Any(f => f.Amount > 0))
             return new(null, null, net, "期初為零且沒有入金紀錄，無法區分投入與獲利");
         var gain = AssetPerformanceFormulas.CalculateGain(w.Initial.Value, w.Final.Value, net, request.Adjusted);
-        var days = w.End.DayNumber - w.Start.DayNumber;
-        var capital = w.Initial.Value;
-        if (request.Adjusted && days > 0)
-            capital += flows.Sum(f => AssetPerformanceFormulas.CalculateWeight(f.Amount ?? 0, w.End.DayNumber - f.Date.DayNumber, days));
-        return new(gain, AssetPerformanceFormulas.CalculatePercent(gain, capital), net,
-            capital <= 0 ? "計算基準資金不大於零，無可用報酬率" : null, w.Initial.Value + gain);
+        // 報酬率固定以期初總資產為分母，不按出入金的時間加權（2027-01-01 使用者定案）。
+        return new(gain, AssetPerformanceFormulas.CalculatePercent(gain, w.Initial.Value), net,
+            w.Initial <= 0 ? "期初總資產不大於零，無法計算報酬率" : null, w.Initial.Value + gain);
     }
 }

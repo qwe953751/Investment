@@ -235,9 +235,9 @@ assetAnnualPreviewRowsFor = function (view) {
 const assetPerformanceFormalAnnualMetric = makeAssetAnnualPreviewMetric;
 makeAssetAnnualPreviewMetric = function (rows) {
     const card = assetPerformanceFormalAnnualMetric(rows);
-    card.querySelector('.asset-preview-metric-label').textContent = assetCashFlowAdjusted ? '今年報酬（估算）' : '今年資產增減率';
+    card.querySelector('.asset-preview-metric-label').textContent = assetCashFlowAdjusted ? '今年報酬' : '今年資產增減率';
     card.title = rows[0]?.assetPerformanceResult?.reason ?? '計算截至 ' + rows[0]?.performanceDate
-        + (assetCashFlowAdjusted ? ' · Modified Dietz 估算' : ' · 資產增減率');
+        + (assetCashFlowAdjusted ? ' · 年度投資損益 ÷ 去年底總資產' : ' · 資產增減率');
     return card;
 };
 
@@ -297,7 +297,7 @@ const assetPerformanceFormalMonthChart = makeAssetAnnualPreviewMonthChart;
 makeAssetAnnualPreviewMonthChart = function (view, row) {
     const chart = assetPerformanceFormalMonthChart(view, row);
     chart.querySelector('.asset-annual-preview-month-heading strong').textContent =
-        assetCashFlowAdjusted ? '每月報酬（估算，%）' : '每月 MOM（%）';
+        assetCashFlowAdjusted ? '每月報酬（%）' : '每月 MOM（%）';
     const empty = chart.querySelector('.asset-annual-preview-month-empty');
     if (empty) empty.textContent = '日末淨值暫時無法讀取。';
     return chart;

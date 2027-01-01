@@ -38,12 +38,35 @@ public class AssetPerformancePreviewTests
     }
 
     [Fact]
-    public void DepositIsWeightedByTimeAndOpeningDateFlowIsNotCountedTwice()
+    public void OpeningDateFlowIsNotCountedTwiceAndReturnIsBasedOnOpeningAssets()
     {
         var result = Calculate(new([new(new(2026, 1, 1), new(2026, 1, 11), 100, 215)],
             [new(new(2026, 1, 1), 100), new(new(2026, 1, 6), 100)], true, true))[0];
         Assert.Equal(15m, result.Gain);
-        Assert.Equal(10m, result.Percent);
+        Assert.Equal(15m, result.Percent);
+    }
+
+    [Fact]
+    public void ReturnDividesProfitByLastYearAssetsRegardlessOfWhenCashMoved()
+    {
+        var window = new Window(new(2025, 12, 31), new(2026, 12, 31), 1000, 1100);
+        foreach (var date in new DateOnly[] { new(2026, 1, 1), new(2026, 7, 1), new(2026, 12, 31) })
+        {
+            var result = Calculate(new([window], [new(date, -400)], true, true))[0];
+            Assert.Equal(500m, result.Gain);
+            Assert.Equal(50m, result.Percent);
+            Assert.Null(result.Reason);
+        }
+    }
+
+    [Fact]
+    public void AccountWithoutOpeningAssetsKeepsProfitButHasNoReturn()
+    {
+        var result = Calculate(new([new(new(2025, 12, 31), new(2026, 12, 31), 0, 1100)],
+            [new(new(2026, 3, 1), 1000)], true, true))[0];
+        Assert.Equal(100m, result.Gain);
+        Assert.Null(result.Percent);
+        Assert.Contains("期初總資產", result.Reason);
     }
 
     [Fact]
