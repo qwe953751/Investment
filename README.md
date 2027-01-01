@@ -408,7 +408,7 @@ publish-only run [33509783439](https://github.com/qwe953751/Investment/actions/r
 冪等、受控 fallback 取回與每 5 分鐘逾期清理已驗證；公司 Windows Worker 的隱藏背景排程與正式心跳也已驗證。
 Golden Set 的正確率門檻與修復後的新手機圖片 AI 成功仍是外部驗收，不會因管線成功就宣稱達到九成。
 
-**目前狀態（2026-12-31）**：公司 Windows 與家裡 Mac Worker 都是 AI OCR v6；Mac 的 Codex、Claude 都可用，公司 Windows 的 Claude 登入已過期，重新登入前只有 Codex。
+**目前狀態（2027-01-01）**：公司 Windows 與家裡 Mac Worker 都是 AI OCR v6，兩台的 Codex、Claude 都可用。
 
 **2026-09-09 的狀態紀錄**：前端、佇列、Worker claim 與 CLI 路徑接線已生效。健康探測與實際
 Runner 共用 `OcrAgentExecutableResolver`；公司 Windows 的專用 Worker 已在正式 Supabase 持續回報 Codex
