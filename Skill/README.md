@@ -6,6 +6,7 @@
 
 - 每個資料夾就是一個 skill：資料夾名稱＝`SKILL.md` 裡的 `name`，**整個資料夾一起複製**（有些附了腳本或範本）。
 - 格式是 Claude Code 與 Codex 共用的 `SKILL.md`（frontmatter 只有 `name`、`description`），兩邊放同一份即可。
+- `cross-project-reuse/` 不是 skill：它是「實作前先查現成模板與其他專案」的規則、工具與模板，用自己的安裝腳本裝進全域指令，見[說明](cross-project-reuse/README.md)。
 - `global-instructions.md` 不是 skill：裡面的規則每一句回覆都要遵守，要貼進全域指令檔。
 - 寫著「最後驗證」的內容（CLI 參數、雲端額度、API 行為）會隨時間改變，在新專案使用前重新驗證一次。
 

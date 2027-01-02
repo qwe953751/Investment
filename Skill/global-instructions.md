@@ -1,7 +1,7 @@
 # 全域指令（不是 skill）
 
 這份不做成 skill，因為 skill 只在描述符合任務時才載入，下面這些卻是**每一句回覆都要遵守**。
-將〈A〉的共用指令加入 `~/.claude/CLAUDE.md` 和 `~/.codex/AGENTS.md`。將〈B〉加入 `~/.claude/CLAUDE.md`，將〈C〉加入 `~/.codex/AGENTS.md`。
+將〈A〉的共用指令加入 `~/.claude/CLAUDE.md` 和 `~/.codex/AGENTS.md`。將〈B〉加入 `~/.claude/CLAUDE.md`，〈C〉由安裝腳本寫入兩邊。
 
 來源：Invest 專案 2026-08～12 的使用者回饋與記憶筆記，2026-12-06 整理。
 
@@ -68,12 +68,10 @@
 
 ---
 
-## C. 只貼 Codex（`~/.codex/AGENTS.md`）
+## C. 跨專案重用（Claude 與 Codex 都要）
 
-```markdown
-## 跨專案搜尋與重用
+全域只放一句指引（[pointer.md](cross-project-reuse/pointer.md)），完整規則只在個人專案裡才由工具印出來，公司專案會被拒絕。所有電腦用同一份，但工具路徑不同，所以不要手動貼。在 Investment 主資料夾執行：
 
-- 開始實作新功能前，根據當前需求自行推導搜尋詞、同義詞與可能的程式符號。透過 GitHub 工具列出 `qwe953751` 帳號下當下可讀取的 repo，搜尋目前專案及其他 repo 的原始碼與測試。
-- 若程式碼搜尋沒有命中、只涵蓋部分 repo 或索引尚未更新，查閱相關候選 repo 的檔案樹、原始碼與測試。可用已授權的本機 checkout 補查。若有存取限制，在實作計畫中說明查找範圍。
-- 找到相容的實作時優先沿用，並在實作計畫列出來源 repo、檔案與需要調整的部分。若找到的實作不適用，簡述原因後再實作。
+```bash
+node Skill/cross-project-reuse/install.mjs
 ```

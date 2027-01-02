@@ -1,0 +1,6 @@
+{
+  "summary": "選照片、縮小壓縮成 JPEG、去除定位資訊、顯示預覽（React，不需其他套件）",
+  "source": "Outfit processPhoto",
+  "packages": ["react"],
+  "next": ["import PhotoPicker from \"./PhotoPicker\"，放 <PhotoPicker onChange={(photo) => …} />；photo.blob 是壓縮後的檔案，maxDimension 可調長邊（預設 1200）"]
+}

@@ -1,0 +1,20 @@
+{
+  "summary": "登入、註冊、管理者核准／停用帳號（React＋Supabase，含 migration 與測試）",
+  "source": "AestheticMedicine 2026-12-15",
+  "params": {
+    "prefix": "資料表前綴，英文小寫加底線，例如 collect_"
+  },
+  "packages": [
+    "react",
+    "@supabase/supabase-js",
+    "vitest（測試用）"
+  ],
+  "next": [
+    "App.tsx：import AccessGate from \"./auth/AccessGate\"，用 <AccessGate title=\"網站名稱\">…</AccessGate> 包住需要登入的畫面",
+    "環境變數：VITE_SUPABASE_URL、VITE_SUPABASE_KEY（publishable key）",
+    "SQL 是由已上線的版本改名整理而來，這份模板本身還沒在真的資料庫執行過：套用前先在同一個交易裡跑 migration 與 tests/sql/member-access.sql 再 rollback 演練",
+    "套用 migration 並登入一次後，在 SQL Editor 執行 select __PREFIX__private.grant_owner('你的信箱', '你的名字');",
+    "之後每張資料表的 RLS 都要加 (select __PREFIX__private.is_active())，否則未核准的帳號仍讀得到",
+    "Supabase 有開 email 驗證時，註冊要用真的信箱"
+  ]
+}
