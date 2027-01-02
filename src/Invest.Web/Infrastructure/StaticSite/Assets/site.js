@@ -14718,7 +14718,7 @@ function makeAssetAccountTable(owner, views) {
         const visible = annual ? assetAccountTableAnnualRows(periods, year) : views.map(view => ({ view }));
         archiveNotice.hidden = !annual || assetArchivedAccounts !== null;
         accountHeading.title = annual ? '以所選年度的期末帳戶名單為準，當年度顯示目前名單。' : '';
-        totalHeading.title = unrealizedHeading.title = annual ? '所選年度最後一筆帳戶日快照。' : '';
+        totalHeading.title = unrealizedHeading.title = annual ? '所選年度最後一筆帳戶日快照。當年度尚無快照時，顯示目前持倉估值。' : '';
         timeHeading.title = annual ? '最後一筆帳戶日快照的市場日期。' : '';
         cashHeading.title = annual ? '當年顯示目前現金，歷史年度採年底現金。' : '';
         fundingHeading.title = annual ? '所選年度的入金減出金。' : '';
@@ -14731,7 +14731,8 @@ function makeAssetAccountTable(owner, views) {
         }
 
         body.replaceChildren(...visible.map(period => {
-            const { view, deleted, latestSnapshot } = period;
+            const { view, deleted, latestSnapshot, useCurrentHoldings } = period;
+            const showSnapshotAmounts = annual && !useCurrentHoldings;
             const row = document.createElement('tr');
             const name = view.name || '（未命名帳戶）';
             const accountCell = document.createElement('td');
@@ -14748,9 +14749,9 @@ function makeAssetAccountTable(owner, views) {
             const totalProfit = annual ? null : assetTotalProfitFor(view);
             const cells = [
                 [view.market, view.broker].filter(Boolean).join('／') || '—',
-                annual ? assetCurrency(latestSnapshot?.totalValue) : view.market === '美股'
+                showSnapshotAmounts ? assetCurrency(latestSnapshot?.totalValue) : view.market === '美股'
                     ? assetDualCurrencyValue(view.twdTotalValue, view.totalValue) : assetAccountTotalText(view),
-                annual ? assetUnrealizedText(latestSnapshot?.unrealized, latestSnapshot?.cost)
+                showSnapshotAmounts ? assetUnrealizedText(latestSnapshot?.unrealized, latestSnapshot?.cost)
                     : assetUnrealizedDualCurrency(view.twdUnrealized, view.twdCost, view.unrealized, view.market),
                 annual ? (amounts.cashNative === null ? assetCurrency(amounts.cashTwd)
                     : assetMarketCurrencyValue(amounts.cashTwd, amounts.cashNative, view.market))
@@ -14767,7 +14768,8 @@ function makeAssetAccountTable(owner, views) {
                 cell.append(content);
                 row.append(cell);
             }
-            row.children[3].className = assetSignClass(annual ? latestSnapshot?.unrealized : view.unrealized);
+            row.children[3].className = assetSignClass(showSnapshotAmounts ? latestSnapshot?.unrealized : view.unrealized);
+            if (useCurrentHoldings) row.children[2].title = row.children[3].title = '目前持倉估值';
             row.children[6].className = assetSignClass(annual ? amounts.gain : totalProfit.native);
             if (annual && latestSnapshot?.updatedAt) row.children[7].title = `快照更新 ${assetTimeText(latestSnapshot.updatedAt)}（台北時間）`;
             return row;

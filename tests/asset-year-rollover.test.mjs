@@ -230,6 +230,21 @@ test('帳戶表沿用年度期末名單，資料日期取最新市場快照而�
     assert.deepEqual([archive.cashTwd, archive.funding.twdNet, archive.gain], [40, 100, 100]);
 });
 
+test('今年尚無日快照時延續目前持倉，歷史年度及已有同年快照的帳戶維持快照口徑', () => {
+    const views = [account('a', '台股', 1700, [flow('2025-03-01', 500)]), usAccount(2700)];
+    const context = page('2027-01-01', yearEndState(), '2026-12-31');
+    const periods = () => context.assetAccountTablePeriods({ id: 'o' }, views);
+    const rows = year => Array.from(context.assetAccountTableAnnualRows(periods(), year), row =>
+        [row.view.id, row.useCurrentHoldings, row.latestSnapshot?.snapshotDate]);
+
+    assert.deepEqual(rows(2027), [['a', true, undefined], ['b', true, undefined]]);
+    assert.deepEqual(rows(2026), [['a', false, '2026-12-31'], ['b', false, '2026-12-31']]);
+    assert.deepEqual(rows(2025), [['a', false, undefined], ['b', false, undefined]]);
+
+    context.assetAccountValueSnapshotRows.push(snapshot('a', '2027-01-01', 1600), snapshot('b', '2027-01-01', 2600));
+    assert.deepEqual(rows(2027), [['a', false, '2027-01-01'], ['b', true, undefined]]);
+});
+
 test('缺月底快照的月份顯示缺值，不拿月中的數字當月底；長週末仍算月底', () => {
     const context = page('2027-01-01', { assetAccountValueSnapshotRows: [
         snapshot('b', '2026-08-28', 800), snapshot('b', '2026-09-30', 1000), snapshot('b', '2026-10-26', 1300),

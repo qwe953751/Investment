@@ -152,19 +152,21 @@ function assetAccountTableYears(periods) {
 
 function assetAccountTableAnnualRows(periods, year) {
     const today = assetMarketToday();
-    const yearEnd = `${year}-12-31`;
+    const yearPrefix = `${year}-`;
+    const yearEnd = `${yearPrefix}12-31`;
     const asOf = today < yearEnd ? today : yearEnd;
     return periods.filter(period => period.firstKnownDate <= asOf
         && (!period.closedDate || period.closedDate > asOf)).map(period => {
         let latestSnapshot = null;
         const marketToday = assetMarketToday(period.view.market);
         for (const snapshot of period.snapshots) {
-            if (snapshot.snapshotDate.startsWith(`${year}-`) && snapshot.snapshotDate <= marketToday
+            if (snapshot.snapshotDate.startsWith(yearPrefix) && snapshot.snapshotDate <= marketToday
                 && (!latestSnapshot || snapshot.snapshotDate > latestSnapshot.snapshotDate)) {
                 latestSnapshot = snapshot;
             }
         }
-        return { ...period, latestSnapshot };
+        const useCurrentHoldings = latestSnapshot === null && !period.deleted && today.startsWith(yearPrefix);
+        return { ...period, latestSnapshot, useCurrentHoldings };
     });
 }
 
