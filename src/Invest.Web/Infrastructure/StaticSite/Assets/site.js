@@ -1098,6 +1098,8 @@ const AUTHENTICATED_FETCH_TABLES = new Set([
     'asset_performance_valuations',
     'asset_value_snapshots',
     'asset_account_value_snapshots',
+    'asset_accounts',
+    'asset_account_archive',
     'asset_snapshot_jobs'
 ]);
 
@@ -11652,6 +11654,7 @@ const ASSET_CASH_FLOWS_TABLE = 'asset_cash_flows';
 const ASSET_VALUE_SNAPSHOTS_TABLE = 'asset_value_snapshots';
 const ASSET_ACCOUNT_VALUE_SNAPSHOTS_TABLE = 'asset_account_value_snapshots';
 const ASSET_ANNUAL_SNAPSHOTS_TABLE = 'asset_annual_snapshots';
+const ASSET_ACCOUNT_ARCHIVE_TABLE = 'asset_account_archive';
 const ASSET_EXCHANGE_RATES_TABLE = 'exchange_rates';
 const ASSET_OPERATION_ROWS_TABLE = 'asset_operation_rows';
 const ASSET_OPERATION_SETTINGS_TABLE = 'asset_operation_settings';
@@ -11679,6 +11682,8 @@ let assetValueSnapshotRows = [];
 let assetValueSnapshotsAvailable = false;
 let assetAccountValueSnapshotRows = [];
 let assetAccountValueSnapshotsAvailable = false;
+let assetAccountCreatedDates = new Map();
+let assetArchivedAccounts = null;
 let assetAnnualSnapshotRows = [];
 let assetAnnualSnapshotsAvailable = false;
 let assetsLoaded = false;
@@ -11686,6 +11691,7 @@ let assetsLoadError = null;
 let assetsBusy = false;
 let lastAssetsLoadedAt = 0;
 let assetSelectedOwnerId = '';
+let assetAccountTableYear = null;
 let assetLatestUsdTwdRate = null;
 let assetYearEndUsdTwdRates = null;
 let assetLatestUsQuotes = new Map();
@@ -12035,7 +12041,8 @@ function assetTrendRowsForPeriod(rows, period = ASSET_DEFAULT_TREND_PERIOD) {
 }
 
 async function loadAssets() {
-    const [owners, accounts, holdings, cashFlows, valueSnapshots, accountValueSnapshots, annualSnapshots, exchangeRates, usQuotes, performanceValuations, yearEndRates]
+    const [owners, accounts, holdings, cashFlows, valueSnapshots, accountValueSnapshots, annualSnapshots, exchangeRates,
+        usQuotes, performanceValuations, yearEndRates, accountCreatedDates, accountArchive]
         = await Promise.all([
         fetchAllRows(
             ASSET_OWNERS_TABLE,
@@ -12071,12 +12078,54 @@ async function loadAssets() {
             'asset_performance_valuations', 'account_id,valuation_date,net_value_twd',
             '&order=valuation_date.asc,account_id.asc').catch(() => null) : null,
         // 過去年度的匯率不會再變，每次開頁讀一次就好，不跟著每分鐘的資產更新重抓。
-        assetYearEndUsdTwdRates ?? fetchAssetYearEndUsdTwdRates().catch(() => null)
+        assetYearEndUsdTwdRates ?? fetchAssetYearEndUsdTwdRates().catch(() => null),
+        loginTier === 'admin' ? fetchAuthenticatedAllRows(ASSET_ACCOUNTS_TABLE, 'id,created_at', '&order=id.asc')
+            .catch(() => null) : null,
+        loginTier === 'admin' ? fetchAuthenticatedAllRows(ASSET_ACCOUNT_ARCHIVE_TABLE,
+            'id,owner_id,name,market,broker,sort_order,created_at,deleted_at,snapshots,annual_snapshots,valuations,cash_flows',
+            '&order=sort_order.asc,id.asc').catch(() => null) : null
     ]);
+
+    const readCashFlow = (row, accountId = String(row.account_id)) => ({
+        id: String(row.id ?? ''),
+        accountId,
+        flowDate: String(row.flow_date ?? ''),
+        direction: row.direction === 'withdrawal' || row.direction === 'deposit' ? row.direction : '',
+        amount: assetNumber(row.amount),
+        currency: String(row.currency ?? ''),
+        fxRate: assetNumber(row.fx_rate),
+        fxDate: row.fx_date == null ? null : String(row.fx_date),
+        fxSource: String(row.fx_source ?? ''),
+        amountTwd: assetNumber(row.amount_twd),
+        note: typeof row.note === 'string' ? row.note : '',
+        createdAt: String(row.created_at ?? ''),
+        updatedAt: String(row.updated_at ?? '')
+    });
+    const readAccountSnapshot = (row, accountId = String(row.account_id)) => ({
+        accountId,
+        snapshotDate: String(row.snapshot_date ?? ''),
+        totalValue: assetNumber(row.total_value_twd),
+        marketValue: assetNumber(row.market_value_twd),
+        cash: assetNumber(row.cash_twd),
+        cost: assetNumber(row.cost_twd),
+        unrealized: assetNumber(row.unrealized_twd),
+        updatedAt: String(row.updated_at ?? '')
+    });
 
     return {
         performanceValuations,
         yearEndRates,
+        accountCreatedDates: new Map((accountCreatedDates ?? []).map(row => [String(row.id), row.created_at])),
+        archivedAccounts: accountArchive?.map(row => ({
+            id: String(row.id), ownerId: String(row.owner_id), name: row.name, market: row.market, broker: row.broker,
+            sortOrder: row.sort_order, createdAt: row.created_at, deletedAt: row.deleted_at,
+            cashFlows: row.cash_flows.map(flow => readCashFlow(flow, String(row.id))),
+            snapshots: row.snapshots.map(snapshot => readAccountSnapshot(snapshot, String(row.id))),
+            annualSnapshots: row.annual_snapshots.map(snapshot => ({
+                snapshotYear: assetNumber(snapshot.snapshot_year), totalAssets: assetNumber(snapshot.total_assets_twd)
+            })),
+            valuations: row.valuations.map(valuation => ({ ...valuation, account_id: String(row.id) }))
+        })) ?? null,
         owners: owners.map(row => ({
             id: String(row.id),
             name: typeof row.name === 'string' ? row.name : '',
@@ -12107,23 +12156,7 @@ async function loadAssets() {
             sortOrder: assetNumber(row.sort_order) ?? 0,
             updatedAt: String(row.updated_at ?? '')
         })),
-        cashFlows: cashFlows === null ? null : cashFlows.map(row => ({
-            id: String(row.id),
-            accountId: String(row.account_id),
-            flowDate: String(row.flow_date ?? ''),
-            direction: row.direction === 'withdrawal'
-                ? 'withdrawal'
-                : row.direction === 'deposit' ? 'deposit' : '',
-            amount: assetNumber(row.amount),
-            currency: String(row.currency ?? ''),
-            fxRate: assetNumber(row.fx_rate),
-            fxDate: row.fx_date == null ? null : String(row.fx_date),
-            fxSource: String(row.fx_source ?? ''),
-            amountTwd: assetNumber(row.amount_twd),
-            note: typeof row.note === 'string' ? row.note : '',
-            createdAt: String(row.created_at ?? ''),
-            updatedAt: String(row.updated_at ?? '')
-        })),
+        cashFlows: cashFlows === null ? null : cashFlows.map(row => readCashFlow(row)),
         valueSnapshots: valueSnapshots === null ? null : valueSnapshots.map(row => ({
             ownerId: String(row.owner_id),
             snapshotDate: String(row.snapshot_date ?? ''),
@@ -12134,16 +12167,7 @@ async function loadAssets() {
             unrealized: assetNumber(row.unrealized_twd),
             updatedAt: String(row.updated_at ?? '')
         })),
-        accountValueSnapshots: accountValueSnapshots === null ? null : accountValueSnapshots.map(row => ({
-            accountId: String(row.account_id),
-            snapshotDate: String(row.snapshot_date ?? ''),
-            totalValue: assetNumber(row.total_value_twd),
-            marketValue: assetNumber(row.market_value_twd),
-            cash: assetNumber(row.cash_twd),
-            cost: assetNumber(row.cost_twd),
-            unrealized: assetNumber(row.unrealized_twd),
-            updatedAt: String(row.updated_at ?? '')
-        })),
+        accountValueSnapshots: accountValueSnapshots?.map(row => readAccountSnapshot(row)) ?? null,
         annualSnapshots: annualSnapshots === null ? null : annualSnapshots.map(row => ({
             id: String(row.id),
             ownerId: row.owner_id === null || row.owner_id === undefined ? '' : String(row.owner_id),
@@ -12179,6 +12203,8 @@ function loadAssetAnnualPreviewData() {
     const currentYear = Number(today.slice(0, 4));
     const ownerId = 'local-preview-frank';
     const accountId = 'local-preview-taiwan';
+    assetAccountCreatedDates = new Map();
+    assetArchivedAccounts = [];
     const holdingSeeds = [
         ['1303', '南亞', 202, 40_959, 48_228, 1.6],
         ['1560', '中砂', 30, 20_819, 21_690, .8],
@@ -12590,6 +12616,8 @@ async function refreshAssets() {
         assetValueSnapshotsAvailable = data.valueSnapshots !== null;
         assetAccountValueSnapshotRows = data.accountValueSnapshots ?? [];
         assetAccountValueSnapshotsAvailable = data.accountValueSnapshots !== null;
+        assetAccountCreatedDates = data.accountCreatedDates;
+        assetArchivedAccounts = data.archivedAccounts;
         assetAnnualSnapshotRows = data.annualSnapshots ?? [];
         assetAnnualSnapshotsAvailable = data.annualSnapshots !== null;
         assetYearEndUsdTwdRates = data.yearEndRates;
@@ -14499,6 +14527,7 @@ function makeAssetOwnerControls(owner) {
     select.addEventListener('change', () => {
         discardAssetScreenshotDraft();
         assetSelectedOwnerId = select.value;
+        assetAccountTableYear = null;
         assetEditorMode = '';
         assetActionNotice = '';
         renderAssetsDashboard();
@@ -14644,7 +14673,27 @@ function makeAssetAccountTable(owner, views) {
     headingRow.className = 'asset-dashboard-config-heading';
     const heading = document.createElement('h2');
     heading.textContent = '帳戶配置與資料時間';
-    headingRow.append(heading, makeAssetOwnerControls(owner));
+    const headingMain = document.createElement('div');
+    headingMain.className = 'asset-section-heading-main';
+    const yearLabel = document.createElement('label');
+    yearLabel.className = 'asset-account-table-year';
+    const yearSelect = document.createElement('select');
+    yearSelect.setAttribute('aria-label', '帳戶配置年度');
+    const periods = assetAccountTablePeriods(owner, views);
+    const years = assetAccountTableYears(periods).map(String);
+
+    for (const year of ['', ...years]) {
+        const option = document.createElement('option');
+        option.value = year;
+        option.textContent = year || 'All';
+        yearSelect.append(option);
+    }
+
+    yearSelect.value = assetAccountTableYear === '' || years.includes(assetAccountTableYear)
+        ? assetAccountTableYear : years[0];
+    yearLabel.append('年度', yearSelect);
+    headingMain.append(heading, yearLabel);
+    headingRow.append(headingMain, makeAssetOwnerControls(owner));
     section.append(headingRow);
 
     const notice = makeAssetNotice();
@@ -14653,70 +14702,83 @@ function makeAssetAccountTable(owner, views) {
         section.append(notice);
     }
 
+    const archiveNotice = document.createElement('p');
+    archiveNotice.className = 'asset-action-notice';
+    archiveNotice.textContent = '暫時無法讀取已刪減帳戶的年度資料。';
+    section.append(archiveNotice);
+
     const table = document.createElement('table');
     table.className = 'asset-preview-table';
     const body = document.createElement('tbody');
+    const head = assetTableHead(['帳戶', '市場／券商', '資產總值', '未實現損益', '現金', '入金成本', '總獲利', '資料時間']);
+    const [accountHeading, , totalHeading, unrealizedHeading, cashHeading, fundingHeading, profitHeading, timeHeading] = head.querySelectorAll('th');
+    const renderYear = () => {
+        const annual = yearSelect.value !== '';
+        const year = Number(yearSelect.value);
+        const visible = annual ? assetAccountTableAnnualRows(periods, year) : views.map(view => ({ view }));
+        archiveNotice.hidden = !annual || assetArchivedAccounts !== null;
+        accountHeading.title = annual ? '以所選年度的期末帳戶名單為準，當年度顯示目前名單。' : '';
+        totalHeading.title = unrealizedHeading.title = annual ? '所選年度最後一筆帳戶日快照。' : '';
+        timeHeading.title = annual ? '最後一筆帳戶日快照的市場日期。' : '';
+        cashHeading.title = annual ? '當年顯示目前現金，歷史年度採年底現金。' : '';
+        fundingHeading.title = annual ? '所選年度的入金減出金。' : '';
+        profitHeading.title = annual ? '期末資產減去年底資產，再扣除同期間淨入金。' : '';
 
-    for (const view of views) {
-        const row = document.createElement('tr');
-        const accountCell = document.createElement('td');
-        accountCell.append(assetButton(
-            view.name || '（未命名帳戶）',
-            'asset-account-link',
-            () => openAssetAccount(view.id)));
-        row.append(accountCell);
-
-        const totalProfit = assetTotalProfitFor(view);
-
-        const cells = [
-            { content: [view.market, view.broker].filter(text => text !== '').join('／') || '—' },
-            {
-                content: view.market === '美股'
-                    ? assetDualCurrencyValue(view.twdTotalValue, view.totalValue)
-                    : assetAccountTotalText(view)
-            },
-            {
-                content: assetUnrealizedDualCurrency(view.twdUnrealized, view.twdCost, view.unrealized, view.market),
-                className: assetSignClass(view.unrealized)
-            },
-            { content: assetMarketCurrencyValue(view.twdCash, view.cash, view.market) },
-            {
-                content: assetMarketCurrencyValue(view.twdFundingCost, view.fundingCost, view.market),
-                className: assetSignClass(view.fundingCost)
-            },
-            {
-                content: assetMarketCurrencyValue(totalProfit.twd, totalProfit.native, view.market, true),
-                className: assetSignClass(totalProfit.native)
-            },
-            { content: assetTimeText(view.updatedAt) }
-        ];
-
-        for (const cell of cells) {
-            const element = document.createElement('td');
-
-            if (typeof Node !== 'undefined' && cell.content instanceof Node) {
-                element.append(cell.content);
-            } else {
-                element.textContent = cell.content;
-            }
-
-            if (cell.className) {
-                element.className = cell.className;
-            }
-
-            row.append(element);
+        if (visible.length === 0) {
+            body.replaceChildren(assetEmptyRow(8, annual ? '這位使用者在所選年度期末沒有帳戶。'
+                : '這位使用者還沒有帳戶。按「＋ 新增帳戶」建立第一個。'));
+            return;
         }
 
-        body.append(row);
-    }
+        body.replaceChildren(...visible.map(period => {
+            const { view, deleted, latestSnapshot } = period;
+            const row = document.createElement('tr');
+            const name = view.name || '（未命名帳戶）';
+            const accountCell = document.createElement('td');
+            if (deleted) {
+                const archivedName = document.createElement('strong');
+                archivedName.textContent = name;
+                accountCell.append(archivedName);
+            } else {
+                accountCell.append(assetButton(name, 'asset-account-link', () => openAssetAccount(view.id)));
+            }
+            row.append(accountCell);
 
-    if (views.length === 0) {
-        body.append(assetEmptyRow(8, '這位使用者還沒有帳戶。按「＋ 新增帳戶」建立第一個。'));
-    }
+            const amounts = annual ? assetAccountTableAnnualAmounts(period, year) : null;
+            const totalProfit = annual ? null : assetTotalProfitFor(view);
+            const cells = [
+                [view.market, view.broker].filter(Boolean).join('／') || '—',
+                annual ? assetCurrency(latestSnapshot?.totalValue) : view.market === '美股'
+                    ? assetDualCurrencyValue(view.twdTotalValue, view.totalValue) : assetAccountTotalText(view),
+                annual ? assetUnrealizedText(latestSnapshot?.unrealized, latestSnapshot?.cost)
+                    : assetUnrealizedDualCurrency(view.twdUnrealized, view.twdCost, view.unrealized, view.market),
+                annual ? (amounts.cashNative === null ? assetCurrency(amounts.cashTwd)
+                    : assetMarketCurrencyValue(amounts.cashTwd, amounts.cashNative, view.market))
+                    : assetMarketCurrencyValue(view.twdCash, view.cash, view.market),
+                annual ? assetAccountTableAnnualFundingText(view.market, amounts.funding)
+                    : assetMarketCurrencyValue(view.twdFundingCost, view.fundingCost, view.market),
+                annual ? assetAnnualPreviewSignedText(amounts.gain)
+                    : assetMarketCurrencyValue(totalProfit.twd, totalProfit.native, view.market, true),
+                annual ? latestSnapshot?.snapshotDate.replaceAll('-', '/') ?? '—' : assetTimeText(view.updatedAt)
+            ];
 
-    table.append(
-        assetTableHead(['帳戶', '市場／券商', '資產總值', '未實現損益', '現金', '入金成本', '總獲利', '資料時間']),
-        body);
+            for (const content of cells) {
+                const cell = document.createElement('td');
+                cell.append(content);
+                row.append(cell);
+            }
+            row.children[3].className = assetSignClass(annual ? latestSnapshot?.unrealized : view.unrealized);
+            row.children[6].className = assetSignClass(annual ? amounts.gain : totalProfit.native);
+            if (annual && latestSnapshot?.updatedAt) row.children[7].title = `快照更新 ${assetTimeText(latestSnapshot.updatedAt)}（台北時間）`;
+            return row;
+        }));
+    };
+    renderYear();
+    yearSelect.addEventListener('change', () => {
+        assetAccountTableYear = yearSelect.value;
+        renderYear();
+    });
+    table.append(head, body);
     section.append(table);
 
     const editor = makeAssetEditor(owner);

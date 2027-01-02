@@ -2086,6 +2086,7 @@ body {
 
 .asset-dashboard-config-heading {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 18px;
@@ -2120,12 +2121,20 @@ body {
     gap: 8px;
 }
 
-.asset-dashboard-user-controls label {
+.asset-account-table-year {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.asset-dashboard-user-controls label,
+.asset-account-table-year {
     color: var(--text-muted);
     font-size: 13px;
 }
 
 .asset-dashboard-user-controls select,
+.asset-account-table-year select,
 .asset-editor-form input,
 .asset-editor-form select,
 .asset-annual-preview-add-form input,
@@ -6515,6 +6524,10 @@ body.revenue-kline-preview-active .kline-popover {
         justify-content: flex-start;
     }
 
+    .asset-dashboard-config-heading .asset-section-heading-main {
+        flex-wrap: wrap;
+    }
+
     .asset-section-actions {
         justify-content: flex-start;
     }
@@ -6663,6 +6676,14 @@ body.revenue-kline-preview-active .kline-popover {
         display: block;
         overflow-x: auto;
         white-space: nowrap;
+    }
+
+    .asset-dashboard-config-card .asset-preview-table :is(th, td):first-child {
+        min-width: 6em;
+    }
+
+    .asset-dashboard-config-card .asset-preview-table :is(th, td):nth-child(2) {
+        min-width: 7em;
     }
 
     .page-header h1 {

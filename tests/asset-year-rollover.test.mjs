@@ -44,6 +44,7 @@ function page(today, state = {}, usToday = today) {
     const context = {
         TAIPEI_DATE: { format: () => today }, NEW_YORK_DATE: { format: () => usToday },
         assetAnnualSnapshotRows: [], assetAccountValueSnapshotRows: [], assetAccountValueSnapshotsAvailable: true,
+        assetAccountCreatedDates: new Map(), assetArchivedAccounts: [],
         assetValueSnapshotRows: [], assetValueSnapshotsAvailable: true, assetPerformanceValuationRows: [],
         assetCashFlowAvailable: true, assetCashFlowAdjusted: true, assetLatestUsdTwdRate: null,
         assetYearEndUsdTwdRates: null, assetTrendMode: 'profit', assetTrendPeriodByKey: new Map(),
@@ -165,6 +166,68 @@ test('12/31 是週末時，美股年底取最後一個平日，台股仍取 12/3
     const context = page('2029-01-02', { assetAccountValueSnapshotRows: [
         snapshot('a', '2028-12-31', 100), snapshot('b', '2028-12-28', 1), snapshot('b', '2028-12-29', 200)] });
     assert.equal(context.assetPerformanceYearEnd([accounts()[0], usAccount(0)], 2028).value, 300);
+});
+
+test('帳戶表年度只計同期金流，現金與損益各自保留缺值', () => {
+    const state = yearEndState();
+    state.assetAccountValueSnapshotRows.find(row => row.accountId === 'a' && row.snapshotDate === '2026-12-31').cash = 150;
+    const view = {
+        ...account('a', '台股存股', 1700, [flow('2024-12-31', 500), flow('2026-03-01', 100),
+            flow('2027-01-01', 50), flow('2027-02-01', 200)]),
+        cash: 40, twdCash: 40
+    };
+    const context = page('2027-01-02', state);
+    const periods = context.assetAccountTablePeriods({ id: 'o' }, [view]);
+    const amounts = year => context.assetAccountTableAnnualAmounts(context.assetAccountTableAnnualRows(periods, year)[0], year);
+
+    assert.deepEqual([...context.assetAccountTableYears(periods)], [2027, 2026, 2025, 2024]);
+    assert.deepEqual([amounts(2027).cashTwd, amounts(2027).funding.twdNet, Math.round(amounts(2027).gain)], [40, 50, 150]);
+    assert.deepEqual([amounts(2026).cashTwd, amounts(2026).funding.twdNet, Math.round(amounts(2026).gain)], [150, 100, 400]);
+    assert.deepEqual([amounts(2025).cashTwd, amounts(2025).funding.twdNet, amounts(2025).gain], [null, 0, null]);
+    context.assetCashFlowAdjusted = false;
+    assert.equal(Math.round(amounts(2026).gain), 400);
+});
+
+test('帳戶表保留美股原幣金流，缺固定匯率時台幣金流與損益留空', () => {
+    const view = { ...usAccount(2700), cashFlows: [{ ...flow('2026-12-30', null), amount: 10, currency: 'USD' }] };
+    const state = yearEndState();
+    state.assetAccountValueSnapshotRows.find(row => row.accountId === 'b' && row.snapshotDate === '2026-12-31').cash = 315;
+    const context = page('2027-01-02', state);
+    const historicalPeriod = context.assetAccountTablePeriods({ id: 'o' }, [view]);
+    const history = context.assetAccountTableAnnualAmounts(context.assetAccountTableAnnualRows(historicalPeriod, 2026)[0], 2026);
+
+    assert.deepEqual([history.cashTwd, history.cashNative], [315, null]);
+    assert.deepEqual([history.funding.nativeNet, history.funding.twdNet, history.gain], [10, null, null]);
+    const beforeUsNewYear = page('2027-01-01', state, '2026-12-31');
+    const periods = beforeUsNewYear.assetAccountTablePeriods({ id: 'o' }, [view]);
+    assert.equal(beforeUsNewYear.assetAccountTableAnnualAmounts(beforeUsNewYear.assetAccountTableAnnualRows(periods, 2027)[0], 2027).gain, 0);
+});
+
+test('帳戶表沿用年度期末名單，資料日期取最新市場快照而非更新時間', () => {
+    const stable = account('a', '存股', 2000);
+    const added = account('b', '美股', 3000);
+    const old = account('c', '舊帳戶', 200);
+    const removed = { ...account('d', '舊台股帳戶', 400, [flow('2025-03-01', 100), flow('2026-10-13', 30)]),
+        createdAt: '2025-01-01T00:00:00Z', deletedAt: '2026-10-30T00:00:00Z',
+        snapshots: [{ ...snapshot('d', '2025-12-31', 200), cash: 40 }, snapshot('d', '2026-09-30', 400)],
+        annualSnapshots: [manual('d', 2025, 200)], valuations: [] };
+    const context = page('2027-01-02', {
+        TAIPEI_DATE: new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei' }),
+        assetAccountCreatedDates: new Map([['a', '2025-04-01T00:00:00Z'], ['b', '2026-06-01T00:00:00Z']]),
+        assetArchivedAccounts: [removed, { ...removed, id: 'foreign', ownerId: 'another' }],
+        assetAccountValueSnapshotRows: [{ ...snapshot('a', '2026-12-30', 1000), updatedAt: '2027-01-02T03:00:00Z' },
+            { ...snapshot('a', '2026-12-29', 900), updatedAt: '2027-01-02T09:00:00Z' }, snapshot('c', '2026-06-10', 200)]
+    });
+    context.assetMarketToday = () => '2027-01-02';
+    const periods = context.assetAccountTablePeriods({ id: 'o' }, [stable, added, old]);
+    const rowsFor = year => context.assetAccountTableAnnualRows(periods, year);
+    const accountsAndDates = year => Array.from(rowsFor(year), row => [row.view.id, row.latestSnapshot?.snapshotDate]);
+
+    assert.deepEqual(accountsAndDates(2027), [['a', undefined], ['b', undefined], ['c', undefined]]);
+    assert.deepEqual(accountsAndDates(2026), [['a', '2026-12-30'], ['b', undefined], ['c', '2026-06-10']]);
+    assert.deepEqual(accountsAndDates(2025), [['a', undefined], ['d', '2025-12-31']]);
+    const archive = context.assetAccountTableAnnualAmounts(rowsFor(2025).at(-1), 2025);
+    assert.deepEqual([archive.cashTwd, archive.funding.twdNet, archive.gain], [40, 100, 100]);
 });
 
 test('缺月底快照的月份顯示缺值，不拿月中的數字當月底；長週末仍算月底', () => {

@@ -38,7 +38,9 @@ STOCK_REVIEW = 'asset_stock_review'
 VALUATION_PROTECTED = (*LEGACY_PROTECTED, PERFORMANCE_VALUATIONS)
 REVIEW_PROTECTED = (*VALUATION_PROTECTED, STOCK_REVIEW)
 ASSET_SNAPSHOTS = ('asset_value_snapshots', 'asset_account_value_snapshots', 'asset_snapshot_jobs')
-PROTECTED = (*REVIEW_PROTECTED, *ASSET_SNAPSHOTS)
+ASSET_ACCOUNT_ARCHIVE = 'asset_account_archive'
+SNAPSHOT_PROTECTED = (*REVIEW_PROTECTED, *ASSET_SNAPSHOTS)
+PROTECTED = (*SNAPSHOT_PROTECTED, ASSET_ACCOUNT_ARCHIVE)
 # material_events 不在 pg_dump 裡，但有自己的每日檔案（見 export_material_events），不是不備份。
 MATERIAL_EVENTS = 'material_events'
 OMITTED = ('daily_quotes', 'intraday_quotes', 'intraday_runs', 'intraday_topic_heat',
@@ -375,7 +377,8 @@ def create(directory):
             and not exists(select 1 from pg_depend d where d.classid='pg_class'::regclass
               and d.objid=c.oid and d.deptype='e');"""))
         protected_tables = (*LEGACY_PROTECTED, *(name for name in (PERFORMANCE_VALUATIONS, STOCK_REVIEW) if name in tables),
-                            *(name for name in ASSET_SNAPSHOTS if ASSET_SNAPSHOTS[-1] in tables and name in tables))
+                            *(name for name in ASSET_SNAPSHOTS if ASSET_SNAPSHOTS[-1] in tables and name in tables),
+                            *(name for name in (ASSET_ACCOUNT_ARCHIVE,) if name in tables))
         public_tables = sorted(set(tables) - set(OMITTED + PRIVATE + protected_tables))
         audit_rls(public, public_tables + [MATERIAL_EVENTS])
         audit_rls(protected, protected_tables)
@@ -459,7 +462,8 @@ def validate(path, max_age=None, decrypt=False):
         if digest(data) != info['sha256'] or len(data) != info['bytes']:
             raise ValueError('backup file digest/size mismatch')
         content[name] = data
-    if set(manifest['protectedRows']) not in (set(LEGACY_PROTECTED), set(VALUATION_PROTECTED), set(REVIEW_PROTECTED), set(PROTECTED)):
+    if set(manifest['protectedRows']) not in (set(LEGACY_PROTECTED), set(VALUATION_PROTECTED), set(REVIEW_PROTECTED),
+                                             set(SNAPSHOT_PROTECTED), set(PROTECTED)):
         raise ValueError('protected table coverage mismatch')
     if manifest.get('materialEvents'):
         verify_material_chain(path.parent, manifest['materialEvents'])

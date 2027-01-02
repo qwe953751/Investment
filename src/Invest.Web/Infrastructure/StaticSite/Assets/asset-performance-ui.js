@@ -14,11 +14,11 @@ function assetPerformanceFlow(flow, view) {
     };
 }
 
-function assetPerformanceCompute(views, windows, adjusted = true) {
+function assetPerformanceCompute(views, windows, adjusted = true, available = assetCashFlowAvailable) {
     return AssetPerformance.calculate({
         windows,
         adjusted,
-        available: assetCashFlowAvailable,
+        available,
         flows: views.flatMap(view => view.cashFlows.map(flow => assetPerformanceFlow(flow, view)))
     });
 }
@@ -116,6 +116,93 @@ function assetPerformanceHistoryYears(views, rows, currentYear) {
         view.cashFlows.some(flow => Number(flow.flowDate.slice(0, 4)) < currentYear));
     if (started) years.add(currentYear - 1);
     return years;
+}
+
+function assetAccountTablePeriods(owner, views) {
+    const activeIds = new Set(views.map(view => view.id));
+    const archived = (assetArchivedAccounts ?? []).filter(view => view.ownerId === owner.id && !activeIds.has(view.id));
+    return [...views, ...archived].map(view => {
+        const deleted = Boolean(view.deletedAt);
+        const createdAt = deleted ? view.createdAt : assetAccountCreatedDates.get(view.id);
+        const openedDate = createdAt ? TAIPEI_DATE.format(new Date(createdAt)) : '';
+        const closedDate = deleted ? TAIPEI_DATE.format(new Date(view.deletedAt)) : '';
+        const snapshots = deleted ? view.snapshots : assetAccountValueSnapshotRows.filter(row => row.accountId === view.id);
+        const annualSnapshots = deleted ? view.annualSnapshots
+            : assetAnnualSnapshotRows.filter(row => row.accountId === view.id && !row.ownerId);
+        const valuations = deleted ? view.valuations
+            : (assetPerformanceValuationRows ?? []).filter(row => row.account_id === view.id);
+        const firstKnownDate = openedDate || [
+            closedDate,
+            view.updatedAt ? TAIPEI_DATE.format(new Date(view.updatedAt)) : '',
+            ...snapshots.map(row => row.snapshotDate),
+            ...annualSnapshots.map(row => `${row.snapshotYear}-12-31`),
+            ...valuations.map(row => row.valuation_date),
+            ...view.cashFlows.map(flow => flow.flowDate)
+        ].filter(date => /^\d{4}-\d{2}-\d{2}$/.test(date)).sort()[0] || assetMarketToday();
+
+        return { view, deleted, openedDate, closedDate, firstKnownDate, snapshots, annualSnapshots, valuations };
+    }).sort((left, right) => (left.view.sortOrder ?? 0) - (right.view.sortOrder ?? 0));
+}
+
+function assetAccountTableYears(periods) {
+    const currentYear = Number(assetMarketToday().slice(0, 4));
+    const firstYear = Math.max(2000, Math.min(currentYear, ...periods.map(period => Number(period.firstKnownDate.slice(0, 4)))));
+    return Array.from({ length: currentYear - firstYear + 1 }, (_, index) => currentYear - index);
+}
+
+function assetAccountTableAnnualRows(periods, year) {
+    const today = assetMarketToday();
+    const yearEnd = `${year}-12-31`;
+    const asOf = today < yearEnd ? today : yearEnd;
+    return periods.filter(period => period.firstKnownDate <= asOf
+        && (!period.closedDate || period.closedDate > asOf)).map(period => {
+        let latestSnapshot = null;
+        const marketToday = assetMarketToday(period.view.market);
+        for (const snapshot of period.snapshots) {
+            if (snapshot.snapshotDate.startsWith(`${year}-`) && snapshot.snapshotDate <= marketToday
+                && (!latestSnapshot || snapshot.snapshotDate > latestSnapshot.snapshotDate)) {
+                latestSnapshot = snapshot;
+            }
+        }
+        return { ...period, latestSnapshot };
+    });
+}
+
+function assetAccountTableAnnualAmounts(period, year) {
+    const { view, deleted, openedDate, snapshots, annualSnapshots, valuations } = period;
+    const today = assetMarketToday(view.market);
+    const marketYear = Number(today.slice(0, 4));
+    const available = deleted || assetCashFlowAvailable;
+    const funding = assetPerformanceFundingFor(view, year, today, available);
+    if (year > marketYear) {
+        return { cashTwd: null, cashNative: null, funding, gain: 0 };
+    }
+
+    const current = !deleted && year === marketYear;
+    const start = `${year - 1}-12-31`;
+    const end = current ? today : `${year}-12-31`;
+    const yearEndSnapshot = year => snapshots.find(row => row.snapshotDate === assetPerformanceYearEndDate(view, year));
+    const yearEnd = year => assetNumber(annualSnapshots.find(row => row.snapshotYear === year)?.totalAssets
+        ?? yearEndSnapshot(year)?.totalValue ?? valuations.find(point => point.valuation_date === `${year}-12-31`)?.net_value_twd);
+    const initial = openedDate.startsWith(`${year}-`) ? 0 : yearEnd(year - 1);
+    const final = current ? (view.incomplete ? null : view.twdTotalValue) : yearEnd(year);
+    const [performance] = assetPerformanceCompute([view], [{ start, end, initial, final }], true, available);
+
+    return {
+        cashTwd: current ? view.twdCash : assetNumber(yearEndSnapshot(year)?.cash),
+        cashNative: current ? view.cash : null,
+        funding,
+        gain: performance.gain
+    };
+}
+
+function assetAccountTableAnnualFundingText(market, funding) {
+    const twd = assetAnnualPreviewSignedText(funding.twdNet);
+    if (market !== '美股') return twd;
+
+    const value = assetDualCurrencyValue(funding.twdNet, funding.nativeNet, true);
+    value.firstElementChild.textContent = twd;
+    return value;
 }
 
 function assetPerformanceMissingNote(view, year, missing) {
@@ -406,12 +493,11 @@ renderAssetsDashboard=function(){
         card.querySelector('.asset-preview-metric-value')?.classList.remove('positive','negative','unchanged');
         if(card.textContent.includes('—'))card.title='至少一筆金流缺少歷史匯率；原幣金額保留，台幣總額不使用目前匯率回推。';
     }
-    page.querySelectorAll('.asset-dashboard-config-card tbody tr').forEach(row=>row.children[5]?.classList.remove('positive','negative','unchanged'));
 };
 
-function assetPerformanceFundingFor(view,year=null) {
+function assetPerformanceFundingFor(view,year=null,asOf=TAIPEI_DATE.format(new Date()),available=assetCashFlowAvailable) {
     return AssetPerformance.funding(assetPerformanceViews(view).flatMap(v=>v.cashFlows.map(flow=>assetPerformanceFlow(flow,v))),
-        TAIPEI_DATE.format(new Date()),year,assetCashFlowAvailable);
+        asOf,year,available);
 }
 const assetPerformanceFormalAccountView=assetAccountView;
 assetAccountView=function(account){
