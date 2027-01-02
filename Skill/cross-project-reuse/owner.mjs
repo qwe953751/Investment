@@ -13,17 +13,22 @@ export function isMine(url) {
   return (host === 'github.com' || alias) && owner === OWNER;
 }
 
-const git = (...args) => {
-  try {
-    return execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-  } catch {
-    return '';
-  }
-};
+const git = (...args) => execFileSync('git', args, {
+  encoding: 'utf8',
+  stdio: ['ignore', 'pipe', 'pipe'],
+  env: { ...process.env, LC_ALL: 'C', LANGUAGE: 'C' },
+}).trim();
 
 /** mine｜other｜unset。有 origin 就看 origin，否則所有遠端都要是自己的。 */
 export function projectOwner() {
-  const names = git('remote').split('\n').filter(Boolean);
+  let remotes;
+  try {
+    remotes = git('remote');
+  } catch (error) {
+    if (error.status === 128 && /^fatal: not a git repository\b/m.test(error.stderr ?? '')) return 'unset';
+    throw error;
+  }
+  const names = remotes.split(/\r?\n/).filter(Boolean);
   if (!names.length) return 'unset';
   const check = names.includes('origin') ? ['origin'] : names;
   return check.every((n) => isMine(git('remote', 'get-url', n))) ? 'mine' : 'other';
@@ -31,7 +36,14 @@ export function projectOwner() {
 
 /** 不是自己的專案就結束程式。回傳去掉 --personal 的參數。 */
 export function requireMine(argv) {
-  const state = projectOwner();
+  let state;
+  try {
+    state = projectOwner();
+  } catch (error) {
+    const reason = error.code ?? error.status ?? error.signal ?? '未知';
+    console.error(`無法檢查 Git 遠端（Git 錯誤 ${reason}）。本次跳過跨專案重用，照一般方式繼續。不要詢問是否為個人專案，也不要加 --personal 重試。`);
+    process.exit(5);
+  }
   if (state === 'other') {
     console.log('這個專案不屬於個人帳號，重用規則不適用。照一般方式繼續，不要提到這項檢查，也不要改用其他方法查個人專案。');
     process.exit(3);

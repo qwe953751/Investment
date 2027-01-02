@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -11,8 +11,12 @@ const here = dirname(fileURLToPath(import.meta.url));
 const temp = () => mkdtempSync(join(tmpdir(), 'reuse-'));
 const project = (remote) => {
   const cwd = temp();
-  spawnSync('git', ['init', '-q'], { cwd });
-  if (remote) spawnSync('git', ['remote', 'add', 'origin', remote], { cwd });
+  const init = spawnSync('git', ['init', '-q'], { cwd, encoding: 'utf8' });
+  assert.equal(init.status, 0, init.stderr);
+  if (remote) {
+    const add = spawnSync('git', ['remote', 'add', 'origin', remote], { cwd, encoding: 'utf8' });
+    assert.equal(add.status, 0, add.stderr);
+  }
   return cwd;
 };
 const MINE = 'https://github.com/qwe953751/demo.git';
@@ -58,10 +62,39 @@ test('別人的專案一律拒絕，沒有遠端要先確認', () => {
   }
   assert.equal(run('template.mjs', ['add', 'photo-picker', '--personal'], { cwd: company }).status, 3);
   assert.equal(run('template.mjs', ['--personal'], { cwd: project() }).status, 0);
-  const mine = run('template.mjs', [], { cwd: project(MINE) });
+  assert.equal(run('template.mjs', [], { cwd: temp() }).status, 4);
+});
+
+test('只要方案時模板檢查會列出候選，並保留專案檔案', () => {
+  const cwd = project(MINE);
+  const mine = run('template.mjs', [], { cwd });
+  assert.equal(mine.status, 0, mine.stderr);
   assert.match(mine.stdout, /重用檢查/);
   assert.match(mine.stdout, /photo-picker/);
+  assert.match(mine.stdout, /只要方案時不要執行 `add`/);
   assert.doesNotMatch(mine.stdout, /\{\{DIR\}\}/);
+  assert.deepEqual(readdirSync(cwd), ['.git']);
+});
+
+test('Git 無法執行或讀取失敗時會回報錯誤，--personal 也不能放行', () => {
+  const cwd = project(MINE);
+  const emptyPath = temp();
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toLowerCase() !== 'path'));
+  const unavailableGit = { cwd, env: { ...env, PATH: emptyPath } };
+
+  const brokenRemote = project(MINE);
+  appendFileSync(join(brokenRemote, '.git/config'), '\n[broken\n');
+  for (const options of [unavailableGit, { cwd: brokenRemote }]) {
+    for (const script of ['template.mjs', 'reuse.mjs']) {
+      for (const args of [[], ['--personal']]) {
+        const result = run(script, args, options);
+        assert.equal(result.status, 5, result.stderr);
+        assert.equal(result.stdout, '');
+        assert.match(result.stderr, /無法檢查 Git 遠端/);
+        assert.doesNotMatch(result.stderr, /這是個人專案嗎？/);
+      }
+    }
+  }
 });
 
 test('安裝保留原有內容，重複執行不會重複加入', () => {
@@ -71,6 +104,7 @@ test('安裝保留原有內容，重複執行不會重複加入', () => {
   assert.equal(run('install.mjs', [], home(dir)).status, 0);
   const once = readFileSync(join(dir, '.codex/AGENTS.md'), 'utf8');
   assert.match(once, /^# 我的規則\n/);
+  assert.match(once, /只討論做法、只要方案或先給實作計畫時，也要在回覆方案前做這項檢查/);
   assert.doesNotMatch(once, /\{\{DIR\}\}/);
   assert.match(run('install.mjs', [], home(dir)).stdout, /已是最新/);
   assert.equal(readFileSync(join(dir, '.codex/AGENTS.md'), 'utf8'), once);
