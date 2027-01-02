@@ -1,7 +1,7 @@
 # 全域指令（不是 skill）
 
 這份不做成 skill，因為 skill 只在描述符合任務時才載入，下面這些卻是**每一句回覆都要遵守**。
-把〈A〉貼進 `~/.claude/CLAUDE.md` 和 `~/.codex/AGENTS.md`（兩邊放同一份）；〈B〉只貼進 `~/.claude/CLAUDE.md`。
+將〈A〉的共用指令加入 `~/.claude/CLAUDE.md` 和 `~/.codex/AGENTS.md`。將〈B〉加入 `~/.claude/CLAUDE.md`，將〈C〉加入 `~/.codex/AGENTS.md`。
 
 來源：Invest 專案 2026-08～12 的使用者回饋與記憶筆記，2026-12-06 整理。
 
@@ -64,4 +64,16 @@
 - token 一律經 stdin 交給 curl（`printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | curl -K - …`），不放進命令參數；
   stdin 被 token 佔用時，POST body 改用 `--data-binary @檔案`。
 - 使用者已開 bypass 權限模式時，不要在文字裡問「可以執行嗎」；被拒過的同類呼叫不要原樣重試。
+```
+
+---
+
+## C. 只貼 Codex（`~/.codex/AGENTS.md`）
+
+```markdown
+## 跨專案搜尋與重用
+
+- 開始實作新功能前，根據當前需求自行推導搜尋詞、同義詞與可能的程式符號。透過 GitHub 工具列出 `qwe953751` 帳號下當下可讀取的 repo，搜尋目前專案及其他 repo 的原始碼與測試。
+- 若程式碼搜尋沒有命中、只涵蓋部分 repo 或索引尚未更新，查閱相關候選 repo 的檔案樹、原始碼與測試。可用已授權的本機 checkout 補查。若有存取限制，在實作計畫中說明查找範圍。
+- 找到相容的實作時優先沿用，並在實作計畫列出來源 repo、檔案與需要調整的部分。若找到的實作不適用，簡述原因後再實作。
 ```
